@@ -1,0 +1,1635 @@
+{
+  "components": {
+    "schemas": {
+      "BlockerView": {
+        "properties": {
+          "detail": {},
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "BreakageView": {
+        "properties": {
+          "failing": {},
+          "last_passed": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "failing",
+          "last_passed"
+        ],
+        "type": "object"
+      },
+      "Change": {
+        "properties": {
+          "at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor"
+          },
+          "known": {
+            "type": "boolean"
+          },
+          "payload": {
+            "additionalProperties": {},
+            "type": "object"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "segment_id": {
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "target": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "schema",
+          "type",
+          "at",
+          "target",
+          "segment_id",
+          "known",
+          "payload"
+        ],
+        "type": "object"
+      },
+      "ChangePage": {
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor"
+          },
+          "event_schema": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/Change"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "$ref": "#/components/schemas/Cursor"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "supported_schema": {
+            "type": "string"
+          },
+          "unsupported_event_id": {
+            "type": [
+              "null",
+              "integer"
+            ]
+          }
+        },
+        "required": [
+          "schema",
+          "cursor",
+          "next_cursor",
+          "has_more",
+          "event_schema",
+          "supported_schema",
+          "unsupported_event_id",
+          "events"
+        ],
+        "type": "object"
+      },
+      "Cursor": {
+        "format": "int64",
+        "type": "integer"
+      },
+      "FleetEntry": {
+        "properties": {
+          "broken": {
+            "type": "boolean"
+          },
+          "cursor": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed_segments": {
+            "type": "integer"
+          },
+          "head": {
+            "type": "string"
+          },
+          "next_base": {
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "open_segments": {
+            "type": "integer"
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "source",
+          "phase",
+          "cursor",
+          "head",
+          "next_base",
+          "open_segments",
+          "failed_segments",
+          "broken",
+          "paused",
+          "observed_at"
+        ],
+        "type": "object"
+      },
+      "FleetView": {
+        "properties": {
+          "schema": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/FleetEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema",
+          "targets"
+        ],
+        "type": "object"
+      },
+      "PausedView": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Problem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ReportError": {
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "cause"
+        ],
+        "type": "object"
+      },
+      "ReportTotals": {
+        "properties": {
+          "breakage_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "check_failed": {
+            "type": "integer"
+          },
+          "check_passed": {
+            "type": "integer"
+          },
+          "check_runs": {
+            "type": "integer"
+          },
+          "first_pass": {
+            "type": "number"
+          },
+          "first_pass_denominator": {
+            "type": "integer"
+          },
+          "first_pass_numerator": {
+            "type": "integer"
+          },
+          "landed": {
+            "type": "integer"
+          },
+          "median_time_to_land_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "open_breakages": {
+            "type": "integer"
+          },
+          "retries": {
+            "type": "integer"
+          },
+          "urgent_inserts": {
+            "type": "integer"
+          },
+          "voided_by_reason": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "landed",
+          "voided_by_reason",
+          "check_runs",
+          "check_passed",
+          "check_failed",
+          "first_pass_numerator",
+          "first_pass_denominator",
+          "median_time_to_land_seconds",
+          "open_breakages",
+          "breakage_seconds",
+          "retries",
+          "urgent_inserts"
+        ],
+        "type": "object"
+      },
+      "ReportView": {
+        "properties": {
+          "errors": {
+            "items": {
+              "$ref": "#/components/schemas/ReportError"
+            },
+            "type": "array"
+          },
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/TargetReport"
+            },
+            "type": "array"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "total": {
+            "$ref": "#/components/schemas/ReportTotals"
+          }
+        },
+        "required": [
+          "schema",
+          "from",
+          "to",
+          "targets",
+          "total",
+          "errors"
+        ],
+        "type": "object"
+      },
+      "ResourceView": {
+        "properties": {
+          "available": {
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "busy": {
+            "type": "integer"
+          },
+          "in_progress": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "max_concurrent_jobs": {
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "online": {
+            "type": "integer"
+          },
+          "pending": {
+            "type": "integer"
+          },
+          "pool": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pool",
+          "kind",
+          "online",
+          "busy",
+          "pending",
+          "max_concurrent_jobs",
+          "in_progress",
+          "available"
+        ],
+        "type": "object"
+      },
+      "SegmentView": {
+        "properties": {
+          "accepted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "age_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "base": {
+            "type": "string"
+          },
+          "blocker": {
+            "$ref": "#/components/schemas/BlockerView"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "failure": {},
+          "head": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "requested_by": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "position",
+          "kind",
+          "branch",
+          "base",
+          "head",
+          "state",
+          "phase",
+          "tag",
+          "requested_by",
+          "accepted_at",
+          "age_seconds",
+          "blocker",
+          "failure"
+        ],
+        "type": "object"
+      },
+      "TargetReport": {
+        "properties": {
+          "breakages": {
+            "items": {
+              "$ref": "#/components/schemas/reportBreakage"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "$ref": "#/components/schemas/reportChecks"
+          },
+          "has_more": {},
+          "landed": {
+            "items": {
+              "$ref": "#/components/schemas/reportLanded"
+            },
+            "type": "array"
+          },
+          "performance": {},
+          "rates": {
+            "$ref": "#/components/schemas/reportRates"
+          },
+          "retries": {
+            "type": "integer"
+          },
+          "target": {
+            "type": "string"
+          },
+          "urgent_inserts": {
+            "type": "integer"
+          },
+          "voided": {
+            "items": {
+              "$ref": "#/components/schemas/reportVoided"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target",
+          "landed",
+          "voided",
+          "checks",
+          "rates",
+          "breakages",
+          "retries",
+          "urgent_inserts",
+          "performance",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "TrainView": {
+        "properties": {
+          "breakage": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BreakageView"
+              }
+            ]
+          },
+          "cursor": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "head": {
+            "type": "string"
+          },
+          "next_base": {
+            "type": "string"
+          },
+          "observed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "paused": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PausedView"
+              }
+            ]
+          },
+          "phase": {
+            "type": "string"
+          },
+          "resources": {
+            "items": {
+              "$ref": "#/components/schemas/ResourceView"
+            },
+            "type": "array"
+          },
+          "schema": {
+            "type": "string"
+          },
+          "segments": {
+            "items": {
+              "$ref": "#/components/schemas/SegmentView"
+            },
+            "type": "array"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "target",
+          "cursor",
+          "observed_at",
+          "head",
+          "next_base",
+          "phase",
+          "segments",
+          "breakage",
+          "paused",
+          "resources"
+        ],
+        "type": "object"
+      },
+      "conflictProblem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "max_targets": {
+            "description": "The configured maximum number of registered targets",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "cursorExpiredProblem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "latest_cursor": {
+            "description": "The target's latest event cursor",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "oldest_supported_cursor": {
+            "description": "The oldest event cursor still retained",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "invalidRequestProblem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "allowed": {
+            "description": "The values or range the parameter accepts",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "allowed_targets": {
+            "description": "The target patterns the service accepts",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "field": {
+            "description": "The request parameter that was rejected",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "latest_cursor": {
+            "description": "The target's latest event cursor",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "target": {
+            "description": "The target branch that was rejected",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "reportBreakage": {
+        "properties": {
+          "closed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "failing": {},
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "failing"
+        ],
+        "type": "object"
+      },
+      "reportChecks": {
+        "properties": {
+          "failed": {
+            "type": "integer"
+          },
+          "median_run_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "passed": {
+            "type": "integer"
+          },
+          "runs": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs",
+          "passed",
+          "failed",
+          "median_run_seconds"
+        ],
+        "type": "object"
+      },
+      "reportLanded": {
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "duration_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "head": {
+            "type": "string"
+          },
+          "landed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "segment_id": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "segment_id",
+          "base",
+          "head",
+          "landed_at",
+          "duration_seconds"
+        ],
+        "type": "object"
+      },
+      "reportRates": {
+        "properties": {
+          "first_pass": {
+            "type": "number"
+          },
+          "first_pass_denominator": {
+            "type": "integer"
+          },
+          "first_pass_numerator": {
+            "type": "integer"
+          },
+          "median_time_to_land_seconds": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "first_pass_numerator",
+          "first_pass_denominator",
+          "median_time_to_land_seconds"
+        ],
+        "type": "object"
+      },
+      "reportUnavailableProblem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "errors": {
+            "description": "The individual target failures",
+            "items": {
+              "$ref": "#/components/schemas/ReportError"
+            },
+            "type": "array"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "reportVoided": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "reason_detail": {
+            "type": "string"
+          },
+          "segment_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "voided_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "reason",
+          "reason_detail",
+          "voided_at"
+        ],
+        "type": "object"
+      },
+      "unsupportedAcceptProblem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "supported_schemas": {
+            "description": "The observe API schemas this service supports",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "merge-train",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/observe/metrics": {
+      "get": {
+        "description": "Collects the observe metrics from the train snapshots, reports, in-process histograms, and counters and renders Prometheus text format.",
+        "operationId": "observe.metrics",
+        "parameters": [
+          {
+            "description": "The target branch name; omitted means every target",
+            "in": "query",
+            "name": "target",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The observe API media type and version",
+            "in": "header",
+            "name": "Accept",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The current metrics in Prometheus text format",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/invalidRequestProblem"
+                }
+              }
+            },
+            "description": "The request carries an invalid parameter, target, or cursor"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unsupportedAcceptProblem"
+                }
+              }
+            },
+            "description": "The requested observe API version is not supported"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/conflictProblem"
+                }
+              }
+            },
+            "description": "The train dependency reported a conflict"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The observe train endpoint is not configured"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The train dependency is unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Render the current Prometheus metrics"
+      }
+    },
+    "/observe/report": {
+      "get": {
+        "description": "Projects train.report into a single-target or cross-target report with aggregate totals.",
+        "operationId": "observe.report",
+        "parameters": [
+          {
+            "description": "The target branch name; omitted means every target",
+            "in": "query",
+            "name": "target",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The RFC 3339 window start; omitted means observe.report-window",
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The observe API media type and version",
+            "in": "header",
+            "name": "Accept",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportView"
+                }
+              }
+            },
+            "description": "The report",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/invalidRequestProblem"
+                }
+              }
+            },
+            "description": "The request carries an invalid parameter, target, or cursor"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unsupportedAcceptProblem"
+                }
+              }
+            },
+            "description": "The requested observe API version is not supported"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/conflictProblem"
+                }
+              }
+            },
+            "description": "The train dependency reported a conflict"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The observe train endpoint is not configured"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/reportUnavailableProblem"
+                }
+              }
+            },
+            "description": "The train dependency is unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Read a target or fleet report"
+      }
+    },
+    "/observe/trains": {
+      "get": {
+        "description": "Projects train.config and each known target's train.status into a fleet summary ordered by target name.",
+        "operationId": "observe.trains",
+        "parameters": [
+          {
+            "description": "The observe API media type and version",
+            "in": "header",
+            "name": "Accept",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FleetView"
+                }
+              }
+            },
+            "description": "The fleet summary",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/invalidRequestProblem"
+                }
+              }
+            },
+            "description": "The request carries an invalid parameter, target, or cursor"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unsupportedAcceptProblem"
+                }
+              }
+            },
+            "description": "The requested observe API version is not supported"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/conflictProblem"
+                }
+              }
+            },
+            "description": "The train dependency reported a conflict"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The observe train endpoint is not configured"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The train dependency is unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "List the known targets and their train summaries"
+      }
+    },
+    "/observe/trains/{target}": {
+      "get": {
+        "description": "Projects one target's train.status into the current train view, with conditional ETag support.",
+        "operationId": "observe.train",
+        "parameters": [
+          {
+            "description": "The target branch name, with / encoded as ~",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The observe API media type and version",
+            "in": "header",
+            "name": "Accept",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The entity tag of the last train view",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrainView"
+                }
+              }
+            },
+            "description": "The target's current train view",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The target view's entity tag.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Cursor": {
+                "description": "The target's event cursor at the snapshot.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The target's train view matches the supplied entity tag",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "The target view's entity tag.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Cursor": {
+                "description": "The target's event cursor at the snapshot.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/invalidRequestProblem"
+                }
+              }
+            },
+            "description": "The request carries an invalid parameter, target, or cursor"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unsupportedAcceptProblem"
+                }
+              }
+            },
+            "description": "The requested observe API version is not supported"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/conflictProblem"
+                }
+              }
+            },
+            "description": "The train dependency reported a conflict"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The observe train endpoint is not configured"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The train dependency is unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Read one target's current train view"
+      }
+    },
+    "/observe/trains/{target}/changes": {
+      "get": {
+        "description": "Projects train.events into a cursor-ordered change page with event schema validation, long polling, and pagination.",
+        "operationId": "observe.changes",
+        "parameters": [
+          {
+            "description": "The cursor to continue after",
+            "in": "query",
+            "name": "cursor",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The longest wait in seconds, from 0 to 30",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The target branch name, with / encoded as ~",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The observe API media type and version",
+            "in": "header",
+            "name": "Accept",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChangePage"
+                }
+              }
+            },
+            "description": "The target's event change page",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: observe responses are snapshots.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Cursor": {
+                "description": "The change page's next cursor.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Observe-Schema": {
+                "description": "The observe API schema version.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/invalidRequestProblem"
+                }
+              }
+            },
+            "description": "The request carries an invalid parameter, target, or cursor"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "406": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/unsupportedAcceptProblem"
+                }
+              }
+            },
+            "description": "The requested observe API version is not supported"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/conflictProblem"
+                }
+              }
+            },
+            "description": "The train dependency reported a conflict"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/cursorExpiredProblem"
+                }
+              }
+            },
+            "description": "The event cursor is earlier than the retained event range"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The observe train endpoint is not configured"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The train dependency is unavailable",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "summary": "Read one target's event change page"
+      }
+    }
+  }
+}
