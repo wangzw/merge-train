@@ -44,6 +44,8 @@ type segmentRow struct {
 	AcceptReason    string     `gorm:"column:accept_reason"`
 	FailedAt        *time.Time `gorm:"column:failed_at"`
 	DiffFiles       string     `gorm:"column:diff_files"`
+	CheckWaitCount  int        `gorm:"column:check_wait_count"`
+	CheckWaitNames  string     `gorm:"column:check_wait_names"`
 }
 
 // TableName returns the segments table name.

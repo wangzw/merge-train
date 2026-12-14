@@ -239,6 +239,8 @@ func (s *store) updateSegment(db *gorm.DB, row segmentRow) error {
 		"accept_reason":    row.AcceptReason,
 		"failed_at":        timeValue(row.FailedAt),
 		"diff_files":       row.DiffFiles,
+		"check_wait_count": row.CheckWaitCount,
+		"check_wait_names": row.CheckWaitNames,
 	}
 	res := s.handle(db).Table("segments").Where("id = ?", row.ID).Updates(updates)
 	if res.Error != nil {

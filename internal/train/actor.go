@@ -16,6 +16,8 @@ const actorMailboxCapacity = 64
 
 var errActorStopped = errors.New("train: target actor is stopped")
 
+var errActorMailboxFull = errors.New("train: target actor mailbox is full")
+
 var errTargetUnavailable = errors.New("train: target is not available")
 
 type commitResult struct {
@@ -233,6 +235,32 @@ func (a *targetActor) eventSignal() <-chan struct{} {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.eventCh
+}
+
+// submit queues fn on the actor goroutine without waiting for it to run.
+func (a *targetActor) submit(fn func() error) error {
+	if a == nil {
+		return errActorStopped
+	}
+	if fn == nil {
+		return nil
+	}
+	task := actorTask{fn: fn, done: make(chan error, 1)}
+	a.mu.Lock()
+	if a.stopping || a.stopped {
+		a.mu.Unlock()
+		return errActorStopped
+	}
+	if len(a.queue) >= actorMailboxCapacity {
+		a.mu.Unlock()
+		return errActorMailboxFull
+	}
+	a.queue = append(a.queue, task)
+	a.pending++
+	a.noteActivity()
+	a.broadcastChangeLocked()
+	a.mu.Unlock()
+	return nil
 }
 
 // run executes fn on the actor goroutine. Calls made from the actor itself run

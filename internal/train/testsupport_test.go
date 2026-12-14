@@ -626,6 +626,11 @@ func (f *fakeGitHub) CloseCheckRequest(ctx context.Context, number int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closedPRs = append(f.closedPRs, number)
+	for branch, ref := range f.prs {
+		if ref.Number == number {
+			delete(f.prs, branch)
+		}
+	}
 	return nil
 }
 

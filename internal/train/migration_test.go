@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	speedconfig "github.com/vislake/speed/pkg/config"
 	jsonformat "github.com/vislake/speed/pkg/config/format/json"
@@ -179,7 +180,10 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 		wantRecords := []struct {
 			Module string `gorm:"column:module"`
 			File   string `gorm:"column:file"`
-		}{{Module: ModuleName, File: "0001_init.sql"}}
+		}{
+			{Module: ModuleName, File: "0001_init.sql"},
+			{Module: ModuleName, File: "0002_check_runs_segment.sql"},
+		}
 		if !reflect.DeepEqual(records, wantRecords) {
 			t.Errorf("applied migration records = %+v, want %+v", records, wantRecords)
 		}
@@ -194,14 +198,14 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 		"segments": {
 			"id", "repo", "target", "branch", "kind", "base", "head", "tag", "requested_by",
 			"state", "check_pr", "accepted_at", "ended", "why", "accepted_failure",
-			"accept_reason", "failed_at", "diff_files",
+			"accept_reason", "failed_at", "diff_files", "check_wait_count", "check_wait_names",
 		},
 		"runs": {
 			"id", "segment_id", "github_run_id", "run_attempt", "url", "started", "ended",
 			"verdict", "demand_json", "conclusion", "failed_jobs", "failed_tests",
 		},
 		"check_runs": {
-			"id", "run_id", "check_run_id", "name", "app_id", "conclusion", "state",
+			"id", "run_id", "segment_id", "check_run_id", "name", "app_id", "conclusion", "state",
 			"started", "completed",
 		},
 		"failures": {
@@ -240,6 +244,12 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 	if column := columnsOf("failures")["run_id"]; column.NotNull != 0 {
 		t.Errorf("failures.run_id is NOT NULL, want nullable for commit status failures")
 	}
+	if column := columnsOf("check_runs")["run_id"]; column.NotNull != 0 {
+		t.Errorf("check_runs.run_id is NOT NULL, want nullable for non-Actions check runs")
+	}
+	if column := columnsOf("check_runs")["segment_id"]; column.NotNull == 0 {
+		t.Errorf("check_runs.segment_id is nullable, want NOT NULL")
+	}
 	if column := columnsOf("events")["id"]; column.PK != 1 {
 		t.Errorf("events.id is not the primary key: %+v", column)
 	}
@@ -262,6 +272,9 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 		{"runs", []string{"started"}, false, false},
 		{"runs", []string{"ended"}, false, false},
 		{"check_runs", []string{"run_id", "check_run_id"}, true, false},
+		{"check_runs", []string{"check_run_id"}, true, false},
+		{"check_runs", []string{"segment_id"}, false, false},
+		{"check_runs", []string{"run_id"}, false, false},
 		{"check_runs", []string{"name", "completed"}, false, false},
 		{"failures", []string{"run_id"}, false, false},
 		{"failures", []string{"segment_id"}, false, false},
@@ -292,6 +305,7 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 	}{
 		{"runs", "segment_id", "segments", "id"},
 		{"check_runs", "run_id", "runs", "id"},
+		{"check_runs", "segment_id", "segments", "id"},
 		{"failures", "segment_id", "segments", "id"},
 		{"failures", "run_id", "runs", "id"},
 	}
@@ -319,5 +333,85 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 	}
 	if foreignKeysOn != 1 {
 		t.Fatalf("foreign_keys = %d, want 1 for the migration test connection", foreignKeysOn)
+	}
+}
+
+// TestMigration0002BackfillsCheckRunsSegment checks upgrading existing check_runs backfills segment_id and cascades deletes.
+func TestMigration0002BackfillsCheckRunsSegment(t *testing.T) {
+	dsn := filepath.Join(t.TempDir(), "upgrade.db") + "?_pragma=foreign_keys(1)"
+	db, err := gorm.Open(sqlite.Dialector(dsn), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("opening upgrade database: %v", err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatalf("reaching upgrade pool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	resource := migrationsResource()
+	apply := func(name string) {
+		raw, err := fs.ReadFile(resource.FS, "sqlite/"+name)
+		if err != nil {
+			t.Fatalf("reading migration %s: %v", name, err)
+		}
+		for _, statement := range strings.Split(string(raw), ";") {
+			statement = strings.TrimSpace(statement)
+			if statement == "" {
+				continue
+			}
+			if err := db.Exec(statement).Error; err != nil {
+				t.Fatalf("applying %s statement %q: %v", name, statement, err)
+			}
+		}
+	}
+	apply("0001_init.sql")
+	branch := "train/main/upgrade"
+	if err := db.Exec(`INSERT INTO segments (repo, target, branch, kind, base, head, requested_by, state, accepted_at)
+		VALUES ('acme/app', 'main', ?, 'segment', 'base', 'head', 'tester', 'checking', '2026-12-14T09:00:00Z')`, branch).Error; err != nil {
+		t.Fatalf("inserting legacy segment: %v", err)
+	}
+	var segID int64
+	if err := db.Raw("SELECT id FROM segments WHERE branch = ?", branch).Scan(&segID).Error; err != nil || segID == 0 {
+		t.Fatalf("loading legacy segment: id=%d err=%v", segID, err)
+	}
+	if err := db.Exec(`INSERT INTO runs (segment_id, github_run_id, run_attempt) VALUES (?, 8001, 1)`, segID).Error; err != nil {
+		t.Fatalf("inserting legacy run: %v", err)
+	}
+	var runID int64
+	if err := db.Raw("SELECT id FROM runs WHERE github_run_id = 8001").Scan(&runID).Error; err != nil || runID == 0 {
+		t.Fatalf("loading legacy run: id=%d err=%v", runID, err)
+	}
+	if err := db.Exec(`INSERT INTO check_runs (run_id, check_run_id, name, app_id, conclusion, state, started, completed)
+		VALUES (?, 7101, 'unit', 1, 'failure', 'completed', '2026-12-14T08:58:40Z', '2026-12-14T09:00:00Z')`, runID).Error; err != nil {
+		t.Fatalf("inserting legacy check run: %v", err)
+	}
+	apply("0002_check_runs_segment.sql")
+
+	var backfilled struct {
+		RunID      *int64 `gorm:"column:run_id"`
+		SegmentID  int64  `gorm:"column:segment_id"`
+		CheckRunID int64  `gorm:"column:check_run_id"`
+		Name       string `gorm:"column:name"`
+	}
+	if err := db.Raw("SELECT run_id, segment_id, check_run_id, name FROM check_runs WHERE check_run_id = 7101").Take(&backfilled).Error; err != nil {
+		t.Fatalf("loading backfilled check run: %v", err)
+	}
+	if backfilled.RunID == nil || *backfilled.RunID != runID || backfilled.SegmentID != segID || backfilled.Name != "unit" {
+		t.Fatalf("backfilled check run = %+v, want run %d segment %d name unit", backfilled, runID, segID)
+	}
+	if err := db.Exec(`INSERT INTO check_runs (run_id, segment_id, check_run_id, name, app_id, conclusion, state, started, completed)
+		VALUES (NULL, ?, 7102, 'external', 42, 'success', 'completed', '2026-12-14T08:58:40Z', '2026-12-14T09:00:00Z')`, segID).Error; err != nil {
+		t.Fatalf("inserting non-Actions check run: %v", err)
+	}
+	if err := db.Exec("DELETE FROM segments WHERE id = ?", segID).Error; err != nil {
+		t.Fatalf("deleting segment for cascade: %v", err)
+	}
+	var remaining int64
+	if err := db.Raw("SELECT COUNT(*) FROM check_runs WHERE segment_id = ?", segID).Scan(&remaining).Error; err != nil {
+		t.Fatalf("counting cascaded check runs: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("check runs after segment delete = %d, want 0", remaining)
 	}
 }

@@ -587,6 +587,7 @@ func TestCancelCascadeFirstMiddleLastAndFailed(t *testing.T) {
 func TestCancelQueuesPendingActionsWithoutBranchDeletion(t *testing.T) {
 	env := newActorTestEnv(t, nil)
 	env.start(t)
+	env.svc.pendingActionHook = &recordingVoidHooks{}
 	const (
 		targetHead  = "target-head"
 		reason      = "withdrawing the queued work"

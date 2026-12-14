@@ -183,7 +183,8 @@ func storeTestAppend(t *testing.T, db *gorm.DB, st *store, repo, target string, 
 
 type storeTestCheckRun struct {
 	ID         int64      `gorm:"column:id;primaryKey;autoIncrement"`
-	RunID      int64      `gorm:"column:run_id"`
+	RunID      *int64     `gorm:"column:run_id"`
+	SegmentID  int64      `gorm:"column:segment_id"`
 	CheckRunID int64      `gorm:"column:check_run_id"`
 	Name       string     `gorm:"column:name"`
 	AppID      int64      `gorm:"column:app_id"`
@@ -677,8 +678,8 @@ func TestStoreForeignKeyCascades(t *testing.T) {
 	if err := storeTestCreateRun(db, &runB); err != nil {
 		t.Fatalf("inserting runB: %v", err)
 	}
-	checkA := storeTestCheckRun{RunID: runA.ID, CheckRunID: 501, Name: "unit", AppID: 15368, Conclusion: "failure"}
-	checkB := storeTestCheckRun{RunID: runB.ID, CheckRunID: 502, Name: "unit", AppID: 15368, Conclusion: "success"}
+	checkA := storeTestCheckRun{RunID: int64Ptr(runA.ID), SegmentID: segmentA.ID, CheckRunID: 501, Name: "unit", AppID: 15368, Conclusion: "failure"}
+	checkB := storeTestCheckRun{RunID: int64Ptr(runB.ID), SegmentID: segmentB.ID, CheckRunID: 502, Name: "unit", AppID: 15368, Conclusion: "success"}
 	if err := storeTestCreateCheckRun(db, &checkA); err != nil {
 		t.Fatalf("inserting checkA: %v", err)
 	}
@@ -816,19 +817,36 @@ func TestStoreUniqueConstraints(t *testing.T) {
 		t.Errorf("inserting a different github_run_id with the same attempt: %v", err)
 	}
 
-	check1 := storeTestCheckRun{RunID: run1.ID, CheckRunID: 6001, Name: "unit"}
+	check1 := storeTestCheckRun{RunID: int64Ptr(run1.ID), SegmentID: first.ID, CheckRunID: 6001, Name: "unit"}
 	if err := storeTestCreateCheckRun(db, &check1); err != nil {
 		t.Fatalf("inserting check1: %v", err)
 	}
-	if err := storeTestCreateCheckRun(db, &storeTestCheckRun{RunID: run1.ID, CheckRunID: 6001, Name: "unit"}); err == nil {
+	if err := storeTestCreateCheckRun(db, &storeTestCheckRun{RunID: int64Ptr(run1.ID), SegmentID: first.ID, CheckRunID: 6001, Name: "unit"}); err == nil {
 		t.Error("inserting a duplicate (run_id, check_run_id) succeeded, want a unique error")
 	}
 	var otherRun runRow
 	if err := db.Where("github_run_id = ? AND run_attempt = ?", 8001, 2).Take(&otherRun).Error; err != nil {
 		t.Fatalf("finding the second run: %v", err)
 	}
-	if err := storeTestCreateCheckRun(db, &storeTestCheckRun{RunID: otherRun.ID, CheckRunID: 6001, Name: "unit"}); err != nil {
-		t.Errorf("inserting the same check_run_id under another run: %v", err)
+	if err := storeTestCreateCheckRun(db, &storeTestCheckRun{RunID: int64Ptr(otherRun.ID), SegmentID: first.ID, CheckRunID: 6001, Name: "unit"}); err == nil {
+		t.Error("inserting the same check_run_id under another run succeeded, want a unique error")
+	}
+	nonAction := storeTestCheckRun{SegmentID: first.ID, CheckRunID: 6002, Name: "external"}
+	if err := storeTestCreateCheckRun(db, &nonAction); err != nil {
+		t.Errorf("inserting a non-Actions check run with nil run_id: %v", err)
+	}
+	if err := storeTestCreateCheckRun(db, &storeTestCheckRun{SegmentID: 99999, CheckRunID: 6003, Name: "orphan"}); err == nil {
+		t.Error("inserting a check run for a missing segment succeeded, want foreign key error")
+	}
+	if err := storeTestDeleteSegment(db, first.ID); err != nil {
+		t.Fatalf("deleting segment with check runs: %v", err)
+	}
+	var remaining int64
+	if err := db.Table("check_runs").Where("segment_id = ?", first.ID).Count(&remaining).Error; err != nil {
+		t.Fatalf("counting check runs after segment delete: %v", err)
+	}
+	if remaining != 0 {
+		t.Errorf("check runs after segment delete = %d, want 0", remaining)
 	}
 }
 
