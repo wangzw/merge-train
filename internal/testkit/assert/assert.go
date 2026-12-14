@@ -3,11 +3,13 @@ package assert
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +31,102 @@ type Event struct {
 	// SegmentID is the merge segment ID the event refers to, or nil when the
 	// event is not segment-specific.
 	SegmentID *int64
-	// Fields holds event-specific attributes.
+	// SchemaVersion is the major version of the event payload schema.
+	SchemaVersion int
+	// Fields holds event-specific attributes other than the envelope fields.
 	Fields map[string]any
+}
+
+// UnmarshalJSON decodes a flattened event object into the envelope fields and
+// the remaining attributes in Fields.
+func (e *Event) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	decoded := Event{Fields: map[string]any{}}
+	decode := func(key string, dst any) error {
+		value, ok := raw[key]
+		if !ok {
+			return nil
+		}
+		if err := json.Unmarshal(value, dst); err != nil {
+			return fmt.Errorf("testkit: decode event field %q: %w", key, err)
+		}
+		return nil
+	}
+	if err := decode("id", &decoded.ID); err != nil {
+		return err
+	}
+	if err := decode("type", &decoded.Type); err != nil {
+		return err
+	}
+	if err := decode("at", &decoded.At); err != nil {
+		return err
+	}
+	if err := decode("target", &decoded.Target); err != nil {
+		return err
+	}
+	if err := decode("segment_id", &decoded.SegmentID); err != nil {
+		return err
+	}
+	if err := decode("schema_version", &decoded.SchemaVersion); err != nil {
+		return err
+	}
+	for key, value := range raw {
+		switch key {
+		case "id", "type", "at", "target", "segment_id", "schema_version":
+			continue
+		}
+		var field any
+		if err := json.Unmarshal(value, &field); err != nil {
+			return fmt.Errorf("testkit: decode event field %q: %w", key, err)
+		}
+		decoded.Fields[key] = field
+	}
+	*e = decoded
+	return nil
+}
+
+type diagnosticsEntry struct {
+	provider func() string
+}
+
+var diagnosticsProviders = struct {
+	sync.RWMutex
+	byTest map[*testing.T]*diagnosticsEntry
+}{byTest: make(map[*testing.T]*diagnosticsEntry)}
+
+// RegisterDiagnostics associates a diagnostics provider with t and returns a
+// function that removes it.
+func RegisterDiagnostics(t *testing.T, provider func() string) func() {
+	if t == nil || provider == nil {
+		return func() {}
+	}
+	entry := &diagnosticsEntry{provider: provider}
+	diagnosticsProviders.Lock()
+	diagnosticsProviders.byTest[t] = entry
+	diagnosticsProviders.Unlock()
+	return func() {
+		diagnosticsProviders.Lock()
+		if diagnosticsProviders.byTest[t] == entry {
+			delete(diagnosticsProviders.byTest, t)
+		}
+		diagnosticsProviders.Unlock()
+	}
+}
+
+func diagnosticsFor(t *testing.T) func() string {
+	if t == nil {
+		return nil
+	}
+	diagnosticsProviders.RLock()
+	entry := diagnosticsProviders.byTest[t]
+	diagnosticsProviders.RUnlock()
+	if entry == nil {
+		return nil
+	}
+	return entry.provider
 }
 
 // SegmentStateSource supplies the current state of a merge segment.
@@ -49,6 +145,9 @@ func Eventually(t *testing.T, timeout time.Duration, cond func() bool) {
 // timeout failure message.
 func EventuallyWith(t *testing.T, timeout time.Duration, cond func() bool, diagnostics func() string) {
 	t.Helper()
+	if diagnostics == nil {
+		diagnostics = diagnosticsFor(t)
+	}
 	ok, message := eventually(timeout, pollInterval, cond, diagnostics, time.Now, time.Sleep)
 	if !ok {
 		t.Fatalf("%s", message)

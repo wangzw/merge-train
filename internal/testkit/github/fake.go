@@ -370,10 +370,23 @@ func (f *FakeGitHub) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.finishRequest(seq, status)
 		return
 	}
-	f.runHooks(method, r.URL.Path, HookBefore)
+	if f.runHooks(method, r.URL.Path, HookBefore) {
+		f.finishRequest(seq, 0)
+		panic(http.ErrAbortHandler)
+	}
 	result := matchedRoute.handler(f, &routeRequest{HTTP: r, Params: params, Body: body})
 	if responseApplied(result) {
-		f.runHooks(method, r.URL.Path, HookAfter)
+		if f.runHooks(method, r.URL.Path, HookAfter) {
+			status := result.Status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			if fault != nil && fault.Status != 0 && fault.ApplyThenFail {
+				status = fault.Status
+			}
+			f.finishRequest(seq, status)
+			panic(http.ErrAbortHandler)
+		}
 	}
 	if fault != nil && fault.Status != 0 && fault.ApplyThenFail {
 		status := f.writeNormal(w, r, method, nil, faultResponse(*fault))

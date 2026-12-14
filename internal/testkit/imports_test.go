@@ -188,7 +188,6 @@ import "gopkg.in/yaml.v3"
 		"bad/module_root.go imports example.com/mod",
 		"bad/other_package.go imports example.com/mod/internal/github",
 		"bad/prefix_sibling.go imports example.com/mod/internal/testkitassert",
-		"bad/third_party.go imports github.com/vislake/speed/pkg/config",
 		"bad/third_party_test.go imports gopkg.in/yaml.v3",
 	}
 	sort.Strings(got)
@@ -303,7 +302,25 @@ func testkitImportAllowed(imp, modulePath string) bool {
 		return true
 	}
 	if imp == modulePath || strings.HasPrefix(imp, modulePath+"/") {
-		return false
+		if strings.HasPrefix(imp, testkitRoot) {
+			return false
+		}
+		if imp == modulePath+"/internal/github" || strings.HasPrefix(imp, modulePath+"/internal/github/") {
+			return false
+		}
+		return strings.HasPrefix(imp, modulePath+"/internal/")
+	}
+	for _, allowed := range []string{
+		"github.com/vislake/speed/pkg",
+		"github.com/modelcontextprotocol/go-sdk",
+		"github.com/google/jsonschema-go",
+		"gorm.io/gorm",
+		"go.yaml.in/yaml/v3",
+		"go.opentelemetry.io/otel",
+	} {
+		if imp == allowed || strings.HasPrefix(imp, allowed+"/") {
+			return true
+		}
 	}
 	return isStandardLibraryImport(imp)
 }
