@@ -33,3 +33,5 @@ Supplements the `commit-convention` skill.
 Train runs execute on GitHub Actions through `.github/workflows/ci.yml`. A train run runs, in this order:
 
 1. `make check`
+
+Pull request checks run automatically; the `main` branch check runs only on manual `workflow_dispatch`.
