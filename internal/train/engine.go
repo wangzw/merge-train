@@ -649,6 +649,12 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 				"updated":          now,
 			})
 		})
+		if runErr == nil {
+			current, ok := s.actorByTarget(target)
+			if a.isStopping() || !ok || current != a {
+				runErr = errActorStopped
+			}
+		}
 		if !errors.Is(runErr, errActorStopped) {
 			break
 		}

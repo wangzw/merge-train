@@ -669,6 +669,115 @@ func TestTickTargetMissingRecoveryDuringCleanupHook(t *testing.T) {
 	}
 }
 
+type blockingWatcher struct {
+	entered   chan struct{}
+	release   chan struct{}
+	enterOnce sync.Once
+	blockOnce sync.Once
+}
+
+func newBlockingWatcher() *blockingWatcher {
+	return &blockingWatcher{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *blockingWatcher) enqueue(Event) bool {
+	w.enterOnce.Do(func() { close(w.entered) })
+	<-w.release
+	return true
+}
+
+func (w *blockingWatcher) close() {}
+
+func (w *blockingWatcher) unblock() {
+	w.blockOnce.Do(func() { close(w.release) })
+}
+
+// TestTickTargetMissingRecoveryDuringEventDelivery checks actorFor recovery returns a live actor when its commit task is queued on the retiring actor during target_missing event delivery.
+func TestTickTargetMissingRecoveryDuringEventDelivery(t *testing.T) {
+	env := newActorTestEnv(t, func(cfg *Config, gh *fakeGitHub) {
+		gh.setBranch("main", "head-0")
+	})
+	env.start(t)
+	ctx := context.Background()
+	oldActor := env.defaultActor(t)
+
+	watcher := newBlockingWatcher()
+	t.Cleanup(watcher.unblock)
+	if _, ok := oldActor.subscribeWatch(ctx, watcher); !ok {
+		t.Fatal("subscribeWatch returned false")
+	}
+
+	env.gh.removeBranch("main")
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- env.svc.TickNow(ctx, "main")
+	}()
+	select {
+	case <-watcher.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("target_missing event delivery did not start")
+	}
+
+	env.gh.setBranch("main", "back-head")
+	var recovered *targetActor
+	var recoverErr error
+	recoverDone := make(chan struct{})
+	go func() {
+		actor, perr := env.svc.actorFor(ctx, "main", targetAutoRegister)
+		recovered = actor
+		if perr != nil {
+			recoverErr = perr
+		}
+		close(recoverDone)
+	}()
+	waitForActorPending(t, oldActor, 2)
+	watcher.unblock()
+
+	select {
+	case err := <-tickDone:
+		if err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("TickNow did not finish after event delivery release")
+	}
+	select {
+	case <-recoverDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("actorFor recovery did not finish")
+	}
+	if recoverErr != nil {
+		t.Fatalf("actorFor recovery: %v", recoverErr)
+	}
+	if recovered == nil {
+		t.Fatal("actorFor recovery returned no actor")
+	}
+	if recovered == oldActor {
+		t.Errorf("recovered actor reused the retiring actor")
+	}
+	if recovered.isStopping() {
+		t.Errorf("recovered actor is stopping")
+	}
+	if current, ok := env.svc.actorByTarget("main"); !ok || current != recovered {
+		t.Errorf("current target actor = %v (registered=%v), want recovered actor %v", current, ok, recovered)
+	}
+	row, found, err := env.svc.store.targetByKey(env.db, env.repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading recovered target: found=%v err=%v", found, err)
+	}
+	if row.InvalidAt != nil || row.TargetHead != "back-head" || row.NextBase != "back-head" || row.LastLandedHead != "back-head" {
+		t.Errorf("recovered target row = %+v, want back-head baseline with invalid_at cleared", row)
+	}
+	runCtx, cancelRun := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRun()
+	if err := recovered.run(runCtx, func() error { return nil }); err != nil {
+		t.Errorf("operation on recovered actor error = %v, want nil", err)
+	}
+	if events := tickEvents(t, env, "main"); len(events) != 1 || events[0].Type != "target_missing" {
+		t.Errorf("events after recovery = %+v, want one target_missing", events)
+	}
+}
+
 // TestTickTargetExternalChange checks external target head changes update the target, void segments and emit target_changed_externally.
 func TestTickTargetExternalChange(t *testing.T) {
 	t.Run("voids all segments and updates baseline", func(t *testing.T) {
