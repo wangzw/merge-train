@@ -1,0 +1,25 @@
+name: Feature request
+description: Add or change externally visible behavior
+type: feature
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What is wanted, and why.
+    validations:
+      required: false
+  - type: input
+    id: origin
+    attributes:
+      label: Origin
+      description: If this was found while working on another issue, enter that issue's number. Leave empty for a sub-issue.
+    validations:
+      required: false
+  - type: textarea
+    id: done
+    attributes:
+      label: Completion criteria
+      description: The conditions that must be met for this to count as done.
+    validations:
+      required: true

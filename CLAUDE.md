@@ -10,3 +10,26 @@
 - glossary: docs/glossary.md
 - references: docs/references.md
 - language: zh-CN
+
+## Commit Convention
+
+Supplements the `commit-convention` skill.
+
+### Scopes
+
+- `host`: `cmd/merge-train`, `internal/host`, `internal/version`
+- `github`: `internal/github`
+- `train`: `internal/train`
+- `observe`: `internal/observe`
+- `testing`: `internal/testkit`
+- `metrics`: `internal/metrics`
+- `contracts`: `internal/clock`, `internal/modcontract`, `internal/problem`
+- `docs`: `docs/`
+- `repo`: repository-level configuration, guidance and standards (`CLAUDE.md`, `.gitignore`, `Makefile`, `.github/`)
+- `deps`: dependency updates
+
+## Merge Train
+
+A train run runs, in this order:
+
+1. `make check`

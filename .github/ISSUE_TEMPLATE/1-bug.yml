@@ -1,0 +1,46 @@
+name: Bug report
+description: Actual behavior does not match the established expectation
+type: bug
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: The actual behavior, and anything else worth noting.
+    validations:
+      required: false
+  - type: input
+    id: origin
+    attributes:
+      label: Origin
+      description: If this was found while working on another issue, enter that issue's number. Leave empty for a sub-issue.
+    validations:
+      required: false
+  - type: input
+    id: affected-version
+    attributes:
+      label: Affected version
+      description: If the bug is in unreleased code, enter the affected commit ID.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Steps that reproduce the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: The environment in which the bug was reproduced.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Completion criteria
+      description: Describe the expected behavior. A test that reproduces the bug is required by the issue type and need not be listed.
+    validations:
+      required: true

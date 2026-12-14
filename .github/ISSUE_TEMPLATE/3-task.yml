@@ -1,0 +1,25 @@
+name: Task
+description: Work that does not change externally visible behavior, such as refactoring, dependency upgrades, or build configuration
+type: task
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: What needs to be done, and why.
+    validations:
+      required: false
+  - type: input
+    id: origin
+    attributes:
+      label: Origin
+      description: If this was found while working on another issue, enter that issue's number. Leave empty for a sub-issue.
+    validations:
+      required: false
+  - type: textarea
+    id: done
+    attributes:
+      label: Completion criteria
+      description: The conditions that must be met for this to count as done, such as the deliverables.
+    validations:
+      required: true
