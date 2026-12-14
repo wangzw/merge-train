@@ -156,7 +156,7 @@ func RequireRequests(t *testing.T, f *FakeGitHub, want []Request)
 
 `Repo` 构造提交图。`Commit` 在指定分支上写入文件并提交，返回提交 SHA；`Merge` 生成 merge commit，供拒绝用例使用；`Push` 把分支推到 bare 远端；`DeleteBranch` 删除本地与远端分支；`ForcePush` 与 `ResetBranch` 改写远端历史，供分支变化与外部改动用例；`Worktree` 为并发会话创建独立 clone。提交的作者、提交者与时间戳使用 fixture 常量，同一 fixture 在任意机器上产生相同 SHA。
 
-`Clock` 实现 `train` 与 `github` 的时钟接口。`Advance` 推进时间并唤醒到期的等待者；`After` 返回受控的定时通道。L1 与 L2 用 `Advance` 驱动轮询、退避、`failure_timeout` 与保留期清理，不使用 `time.Sleep`；L3 真实进程不接受外部时钟注入，时间相关用例在 L2 运行，L3 只验证真实时间下的正常路径与短时限。
+`Clock` 实现 `train` 与 `github` 的时钟接口。`Advance` 推进时间并唤醒到期的等待者；`After` 返回受控的定时通道。L1 与 L2 用 `Advance` 驱动轮询、退避、`failure-timeout` 与保留期清理，不使用 `time.Sleep`；L3 真实进程不接受外部时钟注入，时间相关用例在 L2 运行，L3 只验证真实时间下的正常路径与短时限。
 
 稳定性：`internal/testkit` 的 Go 类型与函数只在测试内使用，不承诺给生产代码。所有测试套件与 `testkit` 在同一变更里更新。fake GitHub 的端点表是契约；`train` 新增 GitHub 调用时，必须在同一变更里补 handler、补端点表并补覆盖映射。`Harness`、`FakeGitHub`、`Repo`、`Clock` 的并发安全由实现保证，断言方法读取快照；`ReadOnlyDB()` 是只读断言辅助，生产路径不读取测试数据库。
 
@@ -334,10 +334,10 @@ fake GitHub 的 check-run 只有五个状态。`failed` 合并 `failure`、`time
 | 非快进落地 | L3 | REQ-landing-004 | fake 在落地 PATCH 前推进 target，服务收到 422 后 target 不变、不覆盖已有提交，合并段保持 passed 并在后续对账中处理；以 fake 请求记录与快照断言 | 未实现 |
 | 分支保护拒绝落地 | L1 | — | 保护规则拒绝 ref 更新时返回 branch-protected；段保持 passed、blocked_by=branch_protected，target 不变 | 未实现 |
 | required checks 来源与身份 | L1 | REQ-checking-002、REQ-checking-003 | 分支保护与 ruleset 取并集；单来源可用；绑定 app 的检查只由同 AppID 的 check-run 满足；未绑定 app 的检查可由 commit status 满足 | 未实现 |
-| 资源调度与跨 target 协调 | L1 到 L3 | — | self-hosted 按 online - busy - pending，hosted 按 max_concurrent_jobs - in_progress - pending；pending 只在 job 进入相应占用计数后转 visible，排队时仍计入；两个 target 同时争用同一容量时不超卖，urgent 优先、其余按 accepted_at；`demand` 按 pool 记录，job 多 label 命中多个 pool 或 runner 带多个已配置 pool label 时记 `pool_conflict` 并阻断；pending 超过 3 个周期释放；启动失败或作废释放预约；重启从 checking 段重建预约；资源不足时不启动检查，释放后启动 | 未实现 |
-| 失败超时 | L2 | REQ-checking-009 | 时钟推进过 failure_timeout，失败段与后续段作废，reason=timeout | 未实现 |
+| 资源调度与跨 target 协调 | L1 到 L3 | — | self-hosted 按 online - busy - pending，hosted 按 max-concurrent-jobs - in_progress - pending；pending 只在 job 进入相应占用计数后转 visible，排队时仍计入；两个 target 同时争用同一容量时不超卖，urgent 优先、其余按 accepted_at；`demand` 按 pool 记录，job 多 label 命中多个 pool 或 runner 带多个已配置 pool label 时记 `pool_conflict` 并阻断；pending 超过 3 个周期释放；启动失败或作废释放预约；重启从 checking 段重建预约；资源不足时不启动检查，释放后启动 | 未实现 |
+| 失败超时 | L2 | REQ-checking-009 | 时钟推进过 failure-timeout，失败段与后续段作废，reason=timeout | 未实现 |
 | 暂停与恢复 | L3 | REQ-targets-006、REQ-targets-007、REQ-targets-008、REQ-targets-009 | pause 停接收含 urgent、新检查与落地，正在运行的检查继续完成并记录结果；重复 pause 幂等不重复事件；resume 恢复；resume 在断枝时返回 broken 且不解除断枝 | 未实现 |
-| target 声明与动态注册 | L3 | REQ-targets-001、REQ-targets-002、REQ-targets-003、REQ-targets-004、REQ-targets-005 | default_target 必填且匹配 allowed_targets；省略 default 远端不存在仍可启动；模式外拒绝并回带模式；首次 status、submit 或 watch 自动注册，超过 max_targets 返回 conflict；分支删除后记录保留、未落地段作废、watch 结束、预约释放，再次查询返回不存在；分支重新出现后恢复 | 未实现 |
+| target 声明与动态注册 | L3 | REQ-targets-001、REQ-targets-002、REQ-targets-003、REQ-targets-004、REQ-targets-005 | default-target 必填且匹配 allowed-targets；省略 default 远端不存在仍可启动；模式外拒绝并回带模式；首次 status、submit 或 watch 自动注册，超过 max-targets 返回 conflict；分支删除后记录保留、未落地段作废、watch 结束、预约释放，再次查询返回不存在；分支重新出现后恢复 | 未实现 |
 | 可观测性 | L2 | REQ-observability-001、REQ-observability-002、REQ-observability-003、REQ-observability-004、REQ-observability-005、REQ-observability-006、REQ-observability-007、REQ-observability-008 | 快照字段齐全；每段 blocked_by 按优先级；事件增量无重无漏，`limit`、`until`、`has_more`、`next_cursor` 与 512 KiB 页预算分页正确；报告含落地、作废、检查与断枝；config 区分配置与自动注册且不含凭据；sync 返回 cursor；不支持推送或推送断开时也能拉取保留期内全部事件 | 未实现 |
 | 性能指标与 MCP 导出 | L3 | REQ-observability-004、REQ-observability-005 | 一次 retry 重跑两个 run 时 `retries=1` 且有 `segment_retry_requested` 事件；urgent 提交后 `urgent_inserts=1`；`train.report` 的 `landed` 带 `base`、`rates` 带 first_pass 分子分母与 `median_time_to_land_seconds`、`duration_seconds=landed_at-accepted_at`；`performance` 含固定分桶直方图与按 required check 名称分组的 `jobs`，MCP 调用 `train.report` 与 HTTP 结果一致；`limit` 与 `has_more` 截断正确；`observe.metrics` 输出直方图 `_bucket`、`_sum`、`_count`；接口耗时不含长轮询等待与 `train.watch` 流式调用，等待单独记入 events wait；GitHub 请求与 tick 耗时按标签记录；进程直方图在重启后归零 | 未实现 |
 | MCP 推送与重连 | L3 | REQ-observability-004、REQ-observability-008 | 带进度令牌与 2026-07-28 协议调用 `train.watch` 收到 ready 与后续事件，每条事件成为一条进度通知，cursor 取 data.id；缺少令牌或旧协议返回错误结果；注册与 ready 原子，并发提交在 ready 后只到达一次；关闭请求、取消、写出失败与排空后不再收到推送，且有活动 watcher 时 `Stop` 在 `drain-timeout` 内完成；缓冲满结束该流而不静默丢帧，客户端重连后回读；尾部丢帧且之后无事件时，流结束触发重连；把 `mcp.max-event-bytes` 调小，推送报错后仍能用 `train.events` 翻页补齐；`cursor-expired` 后把 `last_seen` 重置为 `train.status.cursor`，再次重连不再过期；未注册 target 首次 watch 自动注册；target 删除后 watch 结束；多 watcher 与跨 target 互不干扰；`train.watch` 不进入接口耗时直方图 | 未实现 |
@@ -346,7 +346,7 @@ fake GitHub 的 check-run 只有五个状态。`failed` 合并 `failure`、`time
 | 数据保留与清理 | L2 | REQ-observability-003、REQ-observability-008、REQ-observability-009 | 注入时钟推进超过保留期后，已结束段及其 runs、check_runs、failures、完成 actions 与旧 events 被分批清理；未落地段与 pending 动作保留；30 天报告仍完整；旧 cursor 返回 `cursor-expired` 与 `oldest_supported_cursor`，当前 cursor 正常；observe.changes 透传该错误；保留期清空后新事件 id 继续增长，`targets.last_cursor` 不回退 | 未实现 |
 | 崩溃恢复 | L3 | REQ-operations-007 | 在落地、检查请求创建、cancel 与 rerun 的 fake 请求边界杀进程并重启；不重复落地，不丢已接收段；pending action 分别对账：land/close/delete/cancel 查远端状态，rerun 比较 RunAttempt 与 MayHaveSucceeded 后补发或补记；cancel/rerun 不产生重复事件 | 未实现 |
 | 入口同源 | L2 | REQ-operations-004 | 普通 operation 经 HTTP 与 MCP 结果一致，problem document 原样；`train.watch` 单独断言 HTTP SSE 的每条事件对应一条 `notifications/progress`，调用结束为空成功结果；没有只给 MCP 的旁路 | 未实现 |
-| 配置重读 | L2 | REQ-operations-005 | 修改 allowed_targets 或并发上限并重启后新配置生效；未重启时旧配置仍然生效 | 未实现 |
+| 配置重读 | L2 | REQ-operations-005 | 修改 allowed-targets 或并发上限并重启后新配置生效；未重启时旧配置仍然生效 | 未实现 |
 | 项目隔离与单实例 | L3 | REQ-operations-001、REQ-operations-002、REQ-operations-003、REQ-operations-006、REQ-operations-009 | 进程常驻；daemon.lock 拒绝第二实例；运行文件在 .merge-train 内；非回环地址不可连；调用方不持有 GitHub 凭据 | 未实现 |
 | 数据库约束与迁移 | L1 | REQ-operations-007 | 同一分支跨 target 不能有两条未落地合并段；check-run 唯一约束阻止重复记录；删除合并段级联删除 runs、check_runs 与 failures；`events.id` 与 `targets.last_cursor` 在清理后不回退 | 未实现 |
 | 宿主生命周期 | L3 | REQ-operations-001、REQ-operations-002、REQ-operations-003、REQ-operations-005、REQ-operations-006 | setup 生成模板、端口分配、`--force`、`.mcp.json` 合并；config-error 矩阵（write-timeout、max-result/event 下限、DSN、前缀、端点、github 坐标）；migrate 前备份与 fingerprint、备份保留；launchd/systemd 生成与卸载；lock-held 不改写文件；有序停机在 drain-timeout 内完成 | 未实现 |

@@ -13,7 +13,7 @@ merge-train 为每个纳入管理的 git 项目运行一个常驻进程，替该
 | 概念 | 关系 | 生命周期与范围 |
 |---|---|---|
 | 项目 | 拥有一个 git 仓库与一个 `.merge-train/` 目录；每个项目一个服务实例 | 长期存在；搬迁时随目录移动 |
-| target 分支 | 火车的落地目标；一个项目可有多个 | 通常长期存在；匹配 `allowed_targets` 的临时集成分支可注册、用完即删；`targets` 记录保留 |
+| target 分支 | 火车的落地目标；一个项目可有多个 | 通常长期存在；匹配 `allowed-targets` 的临时集成分支可注册、用完即删；`targets` 记录保留 |
 | 合并火车 | 某个 target 按接收顺序排列的合并段序列 | 随 target 存在；合并段全部落地或作废后为空 |
 | 合并段 | 会话构建并提交的线性分支；检查与落地的单位 | 从接收到落地或作废 |
 | 下一基点 | 下一个合并段应基于的提交；已接收未落地部分的末端，队列空时等于 target head | 随接收前进；cancel、timeout、branch_changed 等作废回退到前一个未落地段 head 或 target head，urgent 插入设为 urgent head，外部改动设为新 target head |
@@ -171,7 +171,7 @@ SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同
 
 ### 失败与降级
 
-GitHub 不可达或返回 5xx 时，当前 tick 不推进状态，按指数退避重试；已持久化的合并段保持原状态。触发 rate limit 时读取响应头的重置时间，等到窗口打开再请求。检查运行失败后，服务把合并段置为 `failed`，收集失败证据放进 `train.status`，等待调用方选择 `train.retry`、`train.accept` 或 `train.cancel`；服务不判断原因。失败合并段超过 `failure_timeout` 没有动作时，作废整段与后续合并段。选择 cancel 或超时作废时按 `ADR-no-bisection` 作废整个合并段，后续合并段一并作废，下一基点回退，会话基于新的下一基点重新提交。target 自身检查失败时直接进入断枝，暂停接收普通合并段与启动普通检查，urgent 合并段仍可提交并检查，已在检查的普通段继续落地但不直接关闭断枝；只有 target head 从断枝打开时前进且新 head 的 required checks 全部通过才退出断枝。会话构建合并段与提交的冲突由 `train.status` 与 409 应答驱动重试，服务不解决冲突。
+GitHub 不可达或返回 5xx 时，当前 tick 不推进状态，按指数退避重试；已持久化的合并段保持原状态。触发 rate limit 时读取响应头的重置时间，等到窗口打开再请求。检查运行失败后，服务把合并段置为 `failed`，收集失败证据放进 `train.status`，等待调用方选择 `train.retry`、`train.accept` 或 `train.cancel`；服务不判断原因。失败合并段超过 `failure-timeout` 没有动作时，作废整段与后续合并段。选择 cancel 或超时作废时按 `ADR-no-bisection` 作废整个合并段，后续合并段一并作废，下一基点回退，会话基于新的下一基点重新提交。target 自身检查失败时直接进入断枝，暂停接收普通合并段与启动普通检查，urgent 合并段仍可提交并检查，已在检查的普通段继续落地但不直接关闭断枝；只有 target head 从断枝打开时前进且新 head 的 required checks 全部通过才退出断枝。会话构建合并段与提交的冲突由 `train.status` 与 409 应答驱动重试，服务不解决冲突。
 
 ### 可观测性
 
@@ -183,7 +183,7 @@ GitHub 不可达或返回 5xx 时，当前 tick 不推进状态，按指数退�
 
 ### 安全边界
 
-GitHub token 的最小权限是仓库内容写、pull request 写、checks 读、commit statuses 读、actions 读写、administration 读；commit statuses 读用于读取提交上的状态检查，administration 读用于读取分支保护与 ruleset 的 required checks，也用于自动发现 self-hosted runner。服务只在合并段落地后删除提交时登记的 `train/<target>/` 分支；作废的合并段分支由会话清理。服务只更新 `allowed_targets` 匹配且已注册的 target。服务对项目仓库只做读取与 ref 更新；构建合并段的会话使用项目仓库或 `.merge-train/worktrees/`，不切换用户当前的 checkout，不删除用户分支。落地是唯一的 target 写操作，且要求快进；服务总是尝试落地，目标分支受保护时 GitHub 拒绝更新，返回 `branch-protected`，由调用方处理权限。提交记录必填 `requested_by`，所有操作写入事件流供审计。
+GitHub token 的最小权限是仓库内容写、pull request 写、checks 读、commit statuses 读、actions 读写、administration 读；commit statuses 读用于读取提交上的状态检查，administration 读用于读取分支保护与 ruleset 的 required checks，也用于自动发现 self-hosted runner。服务只在合并段落地后删除提交时登记的 `train/<target>/` 分支；作废的合并段分支由会话清理。服务只更新 `allowed-targets` 匹配且已注册的 target。服务对项目仓库只做读取与 ref 更新；构建合并段的会话使用项目仓库或 `.merge-train/worktrees/`，不切换用户当前的 checkout，不删除用户分支。落地是唯一的 target 写操作，且要求快进；服务总是尝试落地，目标分支受保护时 GitHub 拒绝更新，返回 `branch-protected`，由调用方处理权限。提交记录必填 `requested_by`，所有操作写入事件流供审计。
 
 ## 架构不变量
 
@@ -192,7 +192,7 @@ GitHub token 的最小权限是仓库内容写、pull request 写、checks 读�
 3. 一个项目的运行文件只在 `.merge-train/` 内。全局目录不承载项目运行文件；项目根的 `.mcp.json` 与用户目录的 launchd plist/systemd unit 是集成配置，不属于运行数据。项目根搬迁后需重新运行 `setup` 生成新 `slug` 的托管配置并移除旧项，旧文件不会自动随目录移动。
 4. 同一项目同时只有一个服务实例，实例由 `.merge-train/daemon.lock` 的文件锁判定。
 5. 服务不构建合并段、不做 rebase、不做 cherry-pick；合并段由会话构建，服务只校验线性关系。
-6. 普通提交的线性校验只有三项：合并段分支的远端 head 等于提交的 head；base 等于下一基点；head 是 base 的线性后代且路径上没有 merge commit。接收还要求 target 匹配 `allowed_targets`、分支存在且以 `train/<target>/` 开头、同一分支跨 target 没有未落地合并段、未达到容量（urgent 按作废后剩余段数计算）、target 未暂停（普通段另要求未断枝）。urgent 提交的 base 是 target head 或某个未落地合并段的 head。
+6. 普通提交的线性校验只有三项：合并段分支的远端 head 等于提交的 head；base 等于下一基点；head 是 base 的线性后代且路径上没有 merge commit。接收还要求 target 匹配 `allowed-targets`、分支存在且以 `train/<target>/` 开头、同一分支跨 target 没有未落地合并段、未达到容量（urgent 按作废后剩余段数计算）、target 未暂停（普通段另要求未断枝）。urgent 提交的 base 是 target head 或某个未落地合并段的 head。
 7. MCP 工具与 HTTP operation 同源，不存在只提供给 MCP 的旁路，也没有第二套状态读取路径。
 8. 失败合并段不做二分；调用方选择 cancel 时，整段作废，后续合并段一并作废，下一基点回退。
 9. 服务只监听回环地址（`127.0.0.1` 或 `::1`）。远程访问必须同时引入认证模块并取消 operation 的公开声明。

@@ -58,7 +58,7 @@ observe 端点不推送。会话事件由 train 的 `train.watch` MCP 推送工�
 
 所有端点都是 GET，声明为公开，路径前缀为 `/api/v1/observe`。请求与应答为 JSON，指标端点除外。错误使用 speed 的 problem document，`type` 为 `urn:merge-train:` 加错误码，不新增错误码。
 
-observe 的每个请求在处理时经 `http.Dispatcher` 分派一个进程内 GET 到 train 的 operation。分派目标是 `observe.train_endpoint` 指定的端，默认 `api`。分派请求继承调用方请求的上下文，调用方断开时 train 的长轮询随之取消。observe 自身不读取 SQLite、不查询 GitHub、不写任何表；分派的 `train.status` 首次注册 target 时由 train 读取远端 head 并写 `targets`，这是 train 的行为，不构成 observe 的写路径。
+observe 的每个请求在处理时经 `http.Dispatcher` 分派一个进程内 GET 到 train 的 operation。分派目标是 `observe.train-endpoint` 指定的端，默认 `api`。分派请求继承调用方请求的上下文，调用方断开时 train 的长轮询随之取消。observe 自身不读取 SQLite、不查询 GitHub、不写任何表；分派的 `train.status` 首次注册 target 时由 train 读取远端 head 并写 `targets`，这是 train 的行为，不构成 observe 的写路径。
 
 observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读取 operation；dashboard 与 CLI 走本文的 HTTP 端点。底层状态与报告仍经 train 的 MCP 工具可用，系统能力继续满足 MCP 与 HTTP 双入口的要求（REQ-operations-004）；observe 只增加 dashboard 需要的投影，不增加第二套 MCP 工具。
 
@@ -117,7 +117,7 @@ observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读�
 
 ### `observe.train`
 
-返回一个 target 的当前视图。observe 直接分派 `train.status(target)`；target 不匹配 `allowed_targets` 时返回 `invalid-request` 400，远端分支不存在时返回 `not-found` 404。
+返回一个 target 的当前视图。observe 直接分派 `train.status(target)`；target 不匹配 `allowed-targets` 时返回 `invalid-request` 400，远端分支不存在时返回 `not-found` 404。
 
 `TrainView`：
 
@@ -228,7 +228,7 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 
 ### `observe.report`
 
-返回一个 target 或全部 target 的报告。`target` 省略时聚合 `train.config` 中的全部 target。`since` 为 RFC3339 时间，省略时取当前时间减去 `observe.report_window`；早于 30 天前或晚于当前时间返回 `invalid-request` 400。
+返回一个 target 或全部 target 的报告。`target` 省略时聚合 `train.config` 中的全部 target。`since` 为 RFC3339 时间，省略时取当前时间减去 `observe.report-window`；早于 30 天前或晚于当前时间返回 `invalid-request` 400。
 
 `ReportView`：
 
@@ -332,7 +332,7 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 
 OpenTelemetry 映射：gauge 映射为可观察 gauge，counter 映射为可观察 counter；进程内直方图由记录器的 `RecordHistogram` 直接写入带相同桶边界的同步 OTel Histogram 仪器，不在收集回调里重放累计桶。30 天窗口的报告直方图只在 Prometheus 文本输出，不写入 OTel 回调，避免窗口快照被重复累加。仪器作用域名为 `merge-train/observe`，属性名与标签名相同。observe 从注册表取 `speed` observability 模块交付的 `MeterProvider`，为 gauge 与 counter 注册收集回调；该能力缺席时跳过 OpenTelemetry 注册，Prometheus 端点仍按本文计算并输出。
 
-Prometheus 文本由同一个收集函数生成，不依赖 OpenTelemetry 导出器。每个指标输出一行 `# HELP` 与一行 `# TYPE`，随后输出样本；直方图输出 `_bucket`（带 `le` 标签，最后一条为 `+Inf`）、`_sum` 与 `_count`；标签值按 Prometheus 文本格式转义；浮点数用最短往返表示，整数不带小数点。target 过滤与 `observe.train` 使用同一校验：不匹配 `allowed_targets` 返回 400，不存在返回 404。单个 target 收集失败时省略该 target 的样本并写日志；target 集合非空且全部收集失败时返回 `dependency-unavailable` 503；target 集合为空时返回 200 空文本。`train.config` 读取失败时返回 `dependency-unavailable` 503。
+Prometheus 文本由同一个收集函数生成，不依赖 OpenTelemetry 导出器。每个指标输出一行 `# HELP` 与一行 `# TYPE`，随后输出样本；直方图输出 `_bucket`（带 `le` 标签，最后一条为 `+Inf`）、`_sum` 与 `_count`；标签值按 Prometheus 文本格式转义；浮点数用最短往返表示，整数不带小数点。target 过滤与 `observe.train` 使用同一校验：不匹配 `allowed-targets` 返回 400，不存在返回 404。单个 target 收集失败时省略该 target 的样本并写日志；target 集合非空且全部收集失败时返回 `dependency-unavailable` 503；target 集合为空时返回 200 空文本。`train.config` 读取失败时返回 `dependency-unavailable` 503。
 
 ### 日志字段
 
@@ -371,13 +371,13 @@ observe 写出的记录：
 
 | 键 | 默认 | 含义 |
 |---|---|---|
-| `observe.train_endpoint` | `api` | 承载 train operation 的 speed http 端名 |
-| `observe.page_size` | `200` | 变更页单次返回的最大事件数，最大 1000 |
-| `observe.report_window` | `24h` | `observe.report` 省略 `since` 时的默认窗口，取 1h 到 29d |
+| `observe.train-endpoint` | `api` | 承载 train operation 的 speed http 端名 |
+| `observe.page-size` | `200` | 变更页单次返回的最大事件数，最大 1000 |
+| `observe.report-window` | `24h` | `observe.report` 省略 `since` 时的默认窗口，取 1h 到 29d |
 | `observe.metrics` | `true` | 是否注册指标端点 |
-| `observe.metrics_timeout` | `2s` | 指标收集单次分派的超时 |
+| `observe.metrics-timeout` | `2s` | 指标收集单次分派的超时 |
 
-配置在启动时校验：`train_endpoint` 非空且指向已声明的端点，`page_size` 取 1 到 1000，`report_window` 取 1h 到 29d，`metrics_timeout` 大于 0。任一不满足时以 `config-error` 终止启动。`metrics` 为 false 时不注册指标端点，请求由 speed http 返回 404。
+配置在启动时校验：`train-endpoint` 非空且指向已声明的端点，`page-size` 取 1 到 1000，`report-window` 取 1h 到 29d，`metrics-timeout` 大于 0。任一不满足时以 `config-error` 终止启动。`metrics` 为 false 时不注册指标端点，请求由 speed http 返回 404。
 
 ## 依赖
 
@@ -485,7 +485,7 @@ type HistogramSample struct {
 - `Change.Cursor` 在一次变更页内严格递增；`ChangePage.NextCursor` 等于最后一个已交付事件的 cursor，没有事件时等于请求的 cursor。
 - `TrainView.Cursor` 等于同一时刻 `train.status.cursor`；`TrainView.ObservedAt` 等于 `train.status.observed_at`。两者与 `train.status` 的对应字段在同一分派结果内取得，不跨两次读取拼接。
 - `Change.Payload["schema_version"]` 为正整数；原事件缺失该字段时按 1 读取；非正整数按不支持主版本处理。`Change.Schema` 由主版本决定，当前固定为 `merge-train.observe.event/v1`。
-- `MetricSample.Name` 取自指标定义表，`Labels` 的键取自该表声明的标签集合；标签值不包含合并段 id、提交 SHA 或自由文本，避免无界基数。`target` 标签的数量由 `train.max_targets` 限定。检查或 job 名称不进入 Prometheus 标签，只保留在报告 JSON 与 MCP 结果中。
+- `MetricSample.Name` 取自指标定义表，`Labels` 的键取自该表声明的标签集合；标签值不包含合并段 id、提交 SHA 或自由文本，避免无界基数。`target` 标签的数量由 `train.max-targets` 限定。检查或 job 名称不进入 Prometheus 标签，只保留在报告 JSON 与 MCP 结果中。
 - `HistogramSample.Bounds` 取指标定义表的固定分桶，`Counts` 按上界累计；`Count` 等于最后一项，也等于 `+Inf` 桶计数。
 - `ReportView.Total` 的计数等于 `targets` 中对应字段之和；`median_time_to_land_seconds` 由汇总的 `landed[].duration_seconds` 计算，不由各 target 的中位数再平均。
 
@@ -515,7 +515,7 @@ type Reader interface {
 ```
 
 - `RecordHistogram` 按指标定义表校验指标名、标签键与标签值；未知名称、未知标签或非法值丢弃样本，不 panic，不阻塞调用方。合法样本同时写入进程内累计桶与可用的同步 OTel Histogram 仪器，OTel 不通过收集回调重放桶。
-- 记录器按指标名与标签组合保存累计桶计数与和，并发安全；标签组合数由固定枚举与 `allowed_targets` 限定，`train.max_targets` 限制动态 target 记录总数；检查或 job 名称不进入记录器。
+- 记录器按指标名与标签组合保存累计桶计数与和，并发安全；标签组合数由固定枚举与 `allowed-targets` 限定，`train.max-targets` 限制动态 target 记录总数；检查或 job 名称不进入记录器。
 - `Histograms` 返回按指标名与标签排序的副本；进程内直方图随进程生命周期，重启后归零。
 - observe 在 serve 装配时向 `api` 端点注册 `StageObserve` 观察中间件。中间件只记录已注册 operation 路由：MCP 传输层、静态路由与 `train.watch` 跳过，MCP 工具调用重放的 operation 路由计一次；observe 通过 speed http 的内部调度选项发起分派，该选项在请求上下文打标记，公开请求头不能伪造，带标记的内部请求跳过。中间件在上下文中放入一个可变的 wait 计量器，`train.events` 与 `observe.changes` 的 handler 向它累加实际等待秒数；中间件从总耗时扣除后记入 operation 耗时，等待时长单独记入 events wait。
 - `observe.metrics` 为 false 时宿主注入空实现；train 与 github 收到 nil 或空实现时跳过记录，行为不变。
@@ -555,12 +555,12 @@ type Reader interface {
 1. 解析 `cursor` 前先分派 `train.status(target)` 取当前最新事件位置 `latest`。`cursor` 省略时以 `latest` 为起点，立即返回空事件数组；提供 `cursor` 时继续下一步。
 2. 校验 `cursor` 为不小于 0 的整数。`cursor` 大于 `latest` 时返回 `invalid-request` 400，附 `latest_cursor`。
 3. 解析 `wait`。低于 0 或高于 30 时返回 `invalid-request` 400。
-4. 分派 `train.events?since=<cursor>&wait=<wait>&limit=<observe.page_size>`。请求上下文继承调用方上下文。train 返回 `cursor-expired` 时，observe 原样返回 410，附 `oldest_supported_cursor` 与 `latest_cursor`；train 的 `has_more` 只表示还有未返回的事件，observe 按自己的 `page_size` 截断并设置本页 `has_more`。
+4. 分派 `train.events?since=<cursor>&wait=<wait>&limit=<observe.page-size>`。请求上下文继承调用方上下文。train 返回 `cursor-expired` 时，observe 原样返回 410，附 `oldest_supported_cursor` 与 `latest_cursor`；train 的 `has_more` 只表示还有未返回的事件，observe 按自己的 `page-size` 截断并设置本页 `has_more`。
 5. 对每条事件：
    - 读取 `payload.schema_version`，缺失按 1；不是正整数时与大于 1 同等处理。
    - 主版本大于 1 时停止本页，已映射的兼容前缀事件照常放进 `events` 并以 200 返回；`unsupported_event_id` 为该事件 id，`event_schema` 记为 `merge-train.observe.event/v<主版本>`（无法解析时为 `null`），`supported_schema=merge-train.observe.event/v1`，`has_more=true`，`next_cursor` 为最后一个兼容事件的 cursor；首个事件即不支持时 `next_cursor` 等于请求的 `cursor`，`events` 为空。调用方据此升级后从同一 cursor 重试。
    - 主版本等于 1 时映射为 `Change`；`type` 不在 v1 事件表内时 `known=false`，`payload` 原样返回。
-6. 按 cursor 升序取前 `observe.page_size` 条。还有未返回的事件时 `has_more=true`，`next_cursor` 为最后一条已返回事件的 cursor；不得跳过未返回的事件推进 cursor。
+6. 按 cursor 升序取前 `observe.page-size` 条。还有未返回的事件时 `has_more=true`，`next_cursor` 为最后一条已返回事件的 cursor；不得跳过未返回的事件推进 cursor。
 7. 没有事件时返回空数组，`next_cursor` 等于请求的 cursor。
 
 cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` 并原样回传。observe 不设独立的事件保留窗口，cursor 的有效范围由 train 的事件保留期决定；保留范围内不因为新事件而跳过中间事件，位置早于保留范围时返回 `cursor-expired`，调用方用当前视图的 cursor 重新开始。
@@ -579,7 +579,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 
 ### 指标计算
 
-1. 对请求涉及的每个 target，在 `observe.metrics_timeout` 内分派 `train.status` 与 `train.report`（省略 `since`，取默认 30 天窗口）。任一失败时记录 `observe.metrics_collect_failed`，跳过该 target。进程内指标记录器不经过分派，直接读取当前快照。
+1. 对请求涉及的每个 target，在 `observe.metrics-timeout` 内分派 `train.status` 与 `train.report`（省略 `since`，取默认 30 天窗口）。任一失败时记录 `observe.metrics_collect_failed`，跳过该 target。进程内指标记录器不经过分派，直接读取当前快照。
 2. 从 `TrainView` 计算 gauge：未落地合并段数、队列深度、阻塞分布、断枝、暂停、最老合并段年龄、可用资源、最近观测时间。
 3. 从 `TargetReport` 计算 30 天窗口的 gauge：首轮通过率、合并中位耗时、已落地数、按原因作废数、检查运行数、重试操作数、urgent 插入数。
 4. 把 `TargetReport.performance.histograms` 转成 `HistogramSample`，添加 `target` 标签；把进程内指标记录器的 operation、长轮询等待、GitHub 请求与 tick 直方图转成同样的样本。`target` 过滤只影响带 `target` 标签的样本，全局直方图照常输出。
@@ -591,7 +591,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 
 | 条件 | problem `type` | HTTP | 应答附加字段 | 行为 |
 |---|---|---|---|---|
-| `target` 不匹配 `allowed_targets` | `urn:merge-train:invalid-request` | 400 | `target`、`allowed_targets` | 不改变状态 |
+| `target` 不匹配 `allowed-targets` | `urn:merge-train:invalid-request` | 400 | `target`、`allowed_targets` | 不改变状态 |
 | `target` 远端不存在，或报告未收录该 target | `urn:merge-train:not-found` | 404 | 无 | 不改变状态 |
 | `cursor`、`wait`、`since` 格式或取值不合法 | `urn:merge-train:invalid-request` | 400 | 出错字段与允许范围 | 不改变状态 |
 | `cursor` 大于当前最新 cursor | `urn:merge-train:invalid-request` | 400 | `latest_cursor` | 调用方从视图重新取 cursor |
@@ -601,7 +601,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 | train 快照尚未建立 | `urn:merge-train:dependency-unavailable` | 503 | `Retry-After` | 服务启动后短暂出现，调用方重试 |
 | train 返回 problem document（400、404、410 等） | 原 problem `type` | 原状态码 | 原字段 | 原样透传，不写 `observe.train_read_failed`，不映射 503 |
 | train 分派失败、传输失败或返回 5xx | `urn:merge-train:dependency-unavailable` | 503 | 无内部错误文本 | 写 `observe.train_read_failed`，调用方重试 |
-| `observe.train_endpoint` 未声明或不存在 | `urn:merge-train:config-error` | 500 | 无 | 启动期校验失败；运行期记录端名并返回 500 |
+| `observe.train-endpoint` 未声明或不存在 | `urn:merge-train:config-error` | 500 | 无 | 启动期校验失败；运行期记录端名并返回 500 |
 | 分派遇到 `ErrNotAccepting`（端点停机排空） | `urn:merge-train:dependency-unavailable` | 503 | `Retry-After` | 写日志，调用方重试 |
 | 报告的全部 target 读取失败 | `urn:merge-train:dependency-unavailable` | 503 | `errors` 列出各 target 的失败 | 写日志；部分失败时仍返回 200 |
 | 指标的全部 target 收集失败 | `urn:merge-train:dependency-unavailable` | 503 | 无 | 写日志；部分失败时仍返回 200 文本 |
@@ -610,7 +610,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 | `If-None-Match` 命中 | 无 | 304 | 无 | 不返回应答体 |
 | 未知事件类型 | 无 | 200 | `known=false`、原 `payload` | 兼容变更，原样交付 |
 | `payload.schema_version` 缺失 | 无 | 200 | 按 1 处理 | 兼容旧事件 |
-| 单页事件超过 `page_size` | 无 | 200 | `has_more=true`、`next_cursor` | 调用方立即用 `next_cursor` 继续 |
+| 单页事件超过 `page-size` | 无 | 200 | `has_more=true`、`next_cursor` | 调用方立即用 `next_cursor` 继续 |
 
 错误码只使用架构已定义的集合：train 读取失败映射为 `dependency-unavailable` 503，事件位置早于保留范围映射为 `cursor-expired` 410。`supported_schemas` 的当前取值为 `["merge-train.observe/v1"]`。
 
@@ -620,7 +620,7 @@ observe 不持有可变共享状态，也不加锁。每个请求独立构造自
 
 长轮询占一个处理协程与一次 train 分派，等待上限为 30 秒。调用方断开时，请求上下文取消，分派请求随之结束。http listener 的 drain timeout 必须大于 30 秒，否则停机时会截断仍在等待的变更页请求；这一约束与 [train 模块](design-train.md)的 `train.events` 相同。
 
-指标收集在 OpenTelemetry 回调或 Prometheus 请求中执行，使用 `observe.metrics_timeout` 限时，不等待长轮询。收集失败只影响该次观测值，不阻塞后续请求。
+指标收集在 OpenTelemetry 回调或 Prometheus 请求中执行，使用 `observe.metrics-timeout` 限时，不等待长轮询。收集失败只影响该次观测值，不阻塞后续请求。
 
 observe 没有写事务。它不打开数据库连接，不更新任何表，不创建或删除分支，也不直接触发 GitHub；分派的 `train.status` 首次注册 target 时由 train 执行远端读取与记录创建。投影的输入是 train 读取 operation 的一次应答；train 在同一时刻的快照是它的读一致性边界。
 

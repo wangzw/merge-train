@@ -115,8 +115,8 @@
 | `github.repo` | 必填 | GitHub 仓库名；train 构造 github 客户端时读取。 |
 | `github.base-url` | `https://api.github.com` | GitHub REST 根地址；train 读取并构造客户端。生产保持默认，sandbox 端到端测试指向 fake。 |
 | `observability.*` | 由 speed observability 判定 | OpenTelemetry 导出配置；缺省时模块不导出，指标端点仍由 observe 提供。 |
-| `observe.*` | 由 observe 模块判定 | `train_endpoint`、`page_size`、`report_window`、`metrics` 与 `metrics_timeout`；键与校验规则见 [observe 模块](design-observe.md) 的配置一节。 |
-| `train.*` | 由 train 模块判定 | `default_target`、`allowed_targets`、容量、轮询与失败超时等（REQ-targets-001、REQ-targets-002）。 |
+| `observe.*` | 由 observe 模块判定 | `train-endpoint`、`page-size`、`report-window`、`metrics` 与 `metrics-timeout`；键与校验规则见 [observe 模块](design-observe.md) 的配置一节。 |
+| `train.*` | 由 train 模块判定 | `default-target`、`allowed-targets`、容量、轮询与失败超时等（REQ-targets-001、REQ-targets-002）。 |
 
 `setup` 生成的项目配置模板：
 
@@ -164,17 +164,17 @@ github:
   repo: project
   base-url: https://api.github.com
 observe:
-  train_endpoint: api
-  page_size: 200
-  report_window: 24h
+  train-endpoint: api
+  page-size: 200
+  report-window: 24h
   metrics: true
-  metrics_timeout: 2s
+  metrics-timeout: 2s
 train:
-  default_target: main
-  allowed_targets: [main]
-  train_capacity: 8
-  poll_interval: 20s
-  failure_timeout: 30m
+  default-target: main
+  allowed-targets: [main]
+  train-capacity: 8
+  poll-interval: 20s
+  failure-timeout: 30m
 ```
 
 项目配置里的相对路径都以项目根为基准。数据库定位符解析后的文件必须在运行目录内；日志的文件输出必须在 `.merge-train/logs/` 内。两个约束把运行文件留在项目内。
