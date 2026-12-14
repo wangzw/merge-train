@@ -30,6 +30,6 @@ Supplements the `commit-convention` skill.
 
 ## Merge Train
 
-A train run runs, in this order:
+Train runs execute on GitHub Actions through `.github/workflows/ci.yml`. A train run runs, in this order:
 
 1. `make check`
