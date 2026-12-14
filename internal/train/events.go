@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/wangzw/merge-train/internal/metrics"
 	"github.com/wangzw/merge-train/internal/problem"
 )
@@ -41,7 +43,7 @@ func (s *Service) Events(ctx context.Context, in EventsRequest) (EventsResponse,
 	// the read and the wait.
 	signal := actor.eventSignal()
 
-	oldest, latest, perr := s.eventsBounds(in.Target)
+	oldest, latest, perr := s.eventsBounds(s.db, in.Target)
 	if perr != nil {
 		return EventsResponse{}, perr
 	}
@@ -73,22 +75,41 @@ func (s *Service) Events(ctx context.Context, in EventsRequest) (EventsResponse,
 		if err := ctx.Err(); err != nil {
 			return EventsResponse{}, err
 		}
-		oldest, latest, perr = s.eventsBounds(in.Target)
-		if perr != nil {
-			return EventsResponse{}, perr
+		var (
+			loopLatest  int64
+			page        EventsResponse
+			loopProblem *problem.Error
+		)
+		txErr := s.db.Transaction(func(tx *gorm.DB) error {
+			oldest, latest, boundsProblem := s.eventsBounds(tx, in.Target)
+			if boundsProblem != nil {
+				loopProblem = boundsProblem
+				return nil
+			}
+			loopLatest = latest
+			if params.since < oldest {
+				loopProblem = newCursorExpiredProblem(oldest, latest)
+				return nil
+			}
+			if params.since > latest {
+				loopProblem = eventsInvalidSinceProblem(latest)
+				return nil
+			}
+			var pageProblem *problem.Error
+			page, pageProblem = s.eventsPage(tx, in.Target, params)
+			if pageProblem != nil {
+				loopProblem = pageProblem
+			}
+			return nil
+		})
+		if txErr != nil {
+			return EventsResponse{}, newStoreProblem(s, "reading events", txErr)
 		}
-		if params.since < oldest {
-			return EventsResponse{}, newCursorExpiredProblem(oldest, latest)
-		}
-		if params.since > latest {
-			return EventsResponse{}, eventsInvalidSinceProblem(latest)
-		}
-		page, perr := s.eventsPage(in.Target, params)
-		if perr != nil {
-			return EventsResponse{}, perr
+		if loopProblem != nil {
+			return EventsResponse{}, loopProblem
 		}
 		if len(page.Events) > 0 || params.waitSeconds == 0 || timedOut ||
-			(params.untilProvided && latest >= params.until) {
+			(params.untilProvided && loopLatest >= params.until) {
 			return page, nil
 		}
 		if actorStopped {
@@ -163,23 +184,23 @@ func eventsInvalidSinceProblem(latest int64) *problem.Error {
 	})
 }
 
-func (s *Service) eventsBounds(target string) (oldest, latest int64, perr *problem.Error) {
+func (s *Service) eventsBounds(db *gorm.DB, target string) (oldest, latest int64, perr *problem.Error) {
 	repo := s.repoKey()
-	row, found, err := s.store.targetByKey(s.db, repo, target)
+	row, found, err := s.store.targetByKey(db, repo, target)
 	if err != nil {
 		return 0, 0, newStoreProblem(s, "loading target", err)
 	}
 	if !found || row.InvalidAt != nil {
 		return 0, 0, newNotFoundProblem("target not found", "target is not registered or is invalid")
 	}
-	oldest, latest, err = s.store.eventBounds(s.db, repo, target)
+	oldest, latest, err = s.store.eventBounds(db, repo, target)
 	if err != nil {
 		return 0, 0, newStoreProblem(s, "reading event bounds", err)
 	}
 	return oldest, latest, nil
 }
 
-func (s *Service) eventsPage(target string, params eventsParams) (EventsResponse, *problem.Error) {
+func (s *Service) eventsPage(db *gorm.DB, target string, params eventsParams) (EventsResponse, *problem.Error) {
 	empty := EventsResponse{Events: []Event{}, NextCursor: params.since, HasMore: false}
 	var fetched []Event
 	if !params.untilProvided || params.until > 0 {
@@ -187,7 +208,7 @@ func (s *Service) eventsPage(target string, params eventsParams) (EventsResponse
 		if params.untilProvided {
 			until = params.until
 		}
-		events, err := s.store.eventsAfter(s.db, s.repoKey(), target, params.since, until, params.limit+1)
+		events, err := s.store.eventsAfter(db, s.repoKey(), target, params.since, until, params.limit+1)
 		if err != nil {
 			return empty, newStoreProblem(s, "reading events", err)
 		}
