@@ -1,0 +1,128 @@
+package train
+
+import (
+	"log/slog"
+	"os"
+	"time"
+
+	"gorm.io/gorm"
+
+	"github.com/wangzw/merge-train/internal/clock"
+	"github.com/wangzw/merge-train/internal/github"
+	"github.com/wangzw/merge-train/internal/metrics"
+)
+
+// Options configures a train Service.
+type Options struct {
+	// Config is the train configuration.
+	Config Config
+	// RepoRoot is the repository root used for git validation.
+	RepoRoot string
+	// DB is the project database handle.
+	DB *gorm.DB
+	// Logger receives service logs; nil uses slog.Default.
+	Logger *slog.Logger
+	// Clock supplies time; nil uses clock.Real.
+	Clock clock.Clock
+	// Recorder receives metric samples; nil uses metrics.NewNoop.
+	Recorder metrics.Recorder
+	// GitHub replaces the per-target client built from configuration; nil builds a github.Factory.
+	GitHub github.Client
+	// GitHubToken overrides MERGE_TRAIN_GITHUB_TOKEN when GitHub is nil.
+	GitHubToken string
+}
+
+// Service holds the train module state shared by the HTTP, MCP and test entry points.
+type Service struct {
+	cfg           Config
+	repoRoot      string
+	db            *gorm.DB
+	store         *store
+	logger        *slog.Logger
+	clock         clock.Clock
+	recorder      metrics.Recorder
+	githubClient  github.Client
+	githubFactory github.Factory
+}
+
+// New builds a Service from opts, applying defaults for nil dependencies.
+// It returns *problem.ConfigError for invalid configuration and the github.New error when GitHub client construction fails.
+func New(opts Options) (*Service, error) {
+	cfg := normalizeConfig(opts.Config)
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.Real()
+	}
+	var recorder metrics.Recorder
+	if opts.Recorder != nil {
+		recorder = opts.Recorder
+	} else {
+		recorder, _ = metrics.NewNoop()
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	svc := &Service{
+		cfg:      cfg,
+		repoRoot: opts.RepoRoot,
+		db:       opts.DB,
+		logger:   logger,
+		clock:    clk,
+		recorder: recorder,
+	}
+	if opts.DB != nil {
+		svc.store = newStore(opts.DB)
+	}
+
+	if opts.GitHub != nil {
+		svc.githubClient = opts.GitHub
+		return svc, nil
+	}
+
+	token := opts.GitHubToken
+	if token == "" {
+		token = os.Getenv(githubTokenEnv)
+	}
+	factory, err := github.New(github.Config{
+		Owner:      cfg.GitHub.Owner,
+		Repo:       cfg.GitHub.Repo,
+		BaseURL:    cfg.GitHub.BaseURL,
+		Token:      token,
+		Now:        clk.Now,
+		After:      clk.After,
+		BackoffMax: githubBackoffMax(cfg.PollInterval),
+		Recorder:   recorder,
+	})
+	if err != nil {
+		return nil, err
+	}
+	svc.githubFactory = factory
+	return svc, nil
+}
+
+func (s *Service) githubFor(target string) github.Client {
+	if s == nil {
+		return nil
+	}
+	if s.githubClient != nil {
+		return s.githubClient
+	}
+	if s.githubFactory != nil {
+		return s.githubFactory.View(target)
+	}
+	return nil
+}
+
+func githubBackoffMax(pollInterval time.Duration) time.Duration {
+	const cap = 20 * time.Second
+	if pollInterval > cap {
+		return cap
+	}
+	return pollInterval
+}
