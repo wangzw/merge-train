@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -13,7 +14,10 @@ import (
 	"github.com/wangzw/merge-train/internal/testkit"
 )
 
-const observeOTelTestScope = "merge-train/observe"
+const (
+	observeOTelTestScope           = "merge-train/observe"
+	observeOTelTestRecordingWindow = 15 * time.Second
+)
 
 var observeOTelTestReportHistogramNames = []string{
 	"merge_train_check_run_duration_seconds",
@@ -37,12 +41,7 @@ func observeOTelTestProvider(t *testing.T) (*sdkmetric.MeterProvider, *sdkmetric
 	return provider, reader
 }
 
-func observeOTelTestCollect(t *testing.T, reader *sdkmetric.ManualReader) map[string]metricdata.Metrics {
-	t.Helper()
-	var collected metricdata.ResourceMetrics
-	if err := reader.Collect(context.Background(), &collected); err != nil {
-		t.Fatalf("collect OTel metrics: %v", err)
-	}
+func observeOTelTestScopeMetrics(collected metricdata.ResourceMetrics) (map[string]metricdata.Metrics, bool) {
 	foundScope := false
 	metrics := map[string]metricdata.Metrics{}
 	for _, scope := range collected.ScopeMetrics {
@@ -54,10 +53,68 @@ func observeOTelTestCollect(t *testing.T, reader *sdkmetric.ManualReader) map[st
 			metrics[metric.Name] = metric
 		}
 	}
-	if !foundScope {
-		t.Fatalf("collected metrics lack scope %q: %+v", observeOTelTestScope, collected)
-	}
+	return metrics, foundScope
+}
+
+func observeOTelTestCollectWhen(t *testing.T, reader *sdkmetric.ManualReader, ready func(map[string]metricdata.Metrics) bool) map[string]metricdata.Metrics {
+	t.Helper()
+	var metrics map[string]metricdata.Metrics
+	testkit.Eventually(t, observeOTelTestRecordingWindow, func() bool {
+		var collected metricdata.ResourceMetrics
+		if err := reader.Collect(context.Background(), &collected); err != nil {
+			return false
+		}
+		var foundScope bool
+		metrics, foundScope = observeOTelTestScopeMetrics(collected)
+		return foundScope && ready(metrics)
+	})
 	return metrics
+}
+
+func observeOTelTestLabelsMatch(set attribute.Set, labels map[string]string) bool {
+	if set.Len() != len(labels) {
+		return false
+	}
+	for _, keyValue := range set.ToSlice() {
+		if keyValue.Value.Type() != attribute.STRING || labels[string(keyValue.Key)] != keyValue.Value.AsString() {
+			return false
+		}
+	}
+	return true
+}
+
+func observeOTelTestCounterReady(metrics map[string]metricdata.Metrics, name string, labels map[string]string, want int64) bool {
+	metric, ok := metrics[name]
+	if !ok {
+		return false
+	}
+	sum, ok := metric.Data.(metricdata.Sum[int64])
+	if !ok {
+		return false
+	}
+	for _, point := range sum.DataPoints {
+		if observeOTelTestLabelsMatch(point.Attributes, labels) && point.Value >= want {
+			return true
+		}
+	}
+	return false
+}
+
+func observeOTelTestHistogramReady(metrics map[string]metricdata.Metrics, name string, labels map[string]string, want uint64) bool {
+	metric, ok := metrics[name]
+	if !ok {
+		return false
+	}
+	histogram, ok := metric.Data.(metricdata.Histogram[float64])
+	if !ok {
+		return false
+	}
+	for _, point := range histogram.DataPoints {
+		if observeOTelTestLabelsMatch(point.Attributes, labels) && point.Count >= want {
+			return true
+		}
+	}
+	return false
 }
 
 func observeOTelTestAttributes(t *testing.T, set attribute.Set) map[string]string {
@@ -185,7 +242,18 @@ func TestObserveOTelCallbacksAndSyncHistograms(t *testing.T) {
 	changesResponse := observeTestObserveGet(t, h, "/api/v1/observe/trains/main/changes?cursor=0&wait=0", nil)
 	observeTestRequireStatus(t, changesResponse, http.StatusOK)
 
-	metrics := observeOTelTestCollect(t, reader)
+	metrics := observeOTelTestCollectWhen(t, reader, func(metrics map[string]metricdata.Metrics) bool {
+		return observeOTelTestCounterReady(metrics, "observe_requests_total",
+			map[string]string{"operation": "observe.train", "status": "200"}, 1) &&
+			observeOTelTestCounterReady(metrics, "observe_requests_total",
+				map[string]string{"operation": "observe.changes", "status": "200"}, 1) &&
+			observeOTelTestHistogramReady(metrics, "merge_train_operation_duration_seconds",
+				map[string]string{"operation": "observe.train", "status": "200"}, 1) &&
+			observeOTelTestHistogramReady(metrics, "merge_train_operation_duration_seconds",
+				map[string]string{"operation": "observe.changes", "status": "200"}, 1) &&
+			observeOTelTestHistogramReady(metrics, "merge_train_events_wait_seconds",
+				map[string]string{"operation": "observe.changes"}, 1)
+	})
 	for _, name := range observeOTelTestReportHistogramNames {
 		if _, present := metrics[name]; present {
 			t.Errorf("OTel collection contains report histogram %s", name)
@@ -281,7 +349,12 @@ func TestObserveOTelCallbacksAndSyncHistograms(t *testing.T) {
 		}
 	}
 
-	afterMetrics := observeOTelTestCollect(t, reader)
+	afterMetrics := observeOTelTestCollectWhen(t, reader, func(metrics map[string]metricdata.Metrics) bool {
+		return observeOTelTestCounterReady(metrics, "observe_requests_total",
+			map[string]string{"operation": "observe.metrics", "status": "200"}, 1) &&
+			observeOTelTestHistogramReady(metrics, "merge_train_operation_duration_seconds",
+				map[string]string{"operation": "observe.metrics", "status": "200"}, 1)
+	})
 	for _, name := range observeOTelTestReportHistogramNames {
 		if _, present := afterMetrics[name]; present {
 			t.Errorf("OTel collection after metrics request contains report histogram %s", name)
