@@ -330,12 +330,12 @@ func TestTickPipelineStageOrdering(t *testing.T) {
 	t.Run("timeout voids before landing", func(t *testing.T) {
 		env := newActorTestEnv(t, nil)
 		pipelineSeedTargetRow(t, env, "main", "head-0", nil)
+		env.start(t)
 		failedSeg := pipelineSeedSegmentRow(t, env, "main", "train/main/fail", "head-0", "head-1", "segment", "failed", nil, func(row *segmentRow) {
 			failedAt := env.now.Add(-time.Hour)
 			row.FailedAt = &failedAt
 		})
 		pipelineSeedSegmentRow(t, env, "main", "train/main/pass", "head-1", "head-2", "segment", "passed", nil, nil)
-		env.start(t)
 		env.svc.arb.Submit(segmentCandidate{
 			Target: "main", SegmentID: int(failedSeg.ID), Kind: "segment",
 			AcceptedAt: env.now, Pools: map[string]int{arbiterHostedPool: 1},
@@ -516,6 +516,9 @@ func TestTickPipelineCrossTargetAdmission(t *testing.T) {
 	if err := env.svc.TickNow(context.Background(), "main"); err != nil {
 		t.Fatalf("TickNow: %v", err)
 	}
+	if err := env.svc.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
 	gotMain, _, _ := env.svc.store.segmentByID(env.db, mainSeg.ID)
 	gotOther, _, _ := env.svc.store.segmentByID(env.db, otherSeg.ID)
 	if gotMain.State != "checking" || gotOther.State != "checking" {
@@ -616,6 +619,10 @@ func TestTickPipelineStartupSnapshotRebuildAndReconcile(t *testing.T) {
 		t.Fatalf("inserting segment: %v", err)
 	}
 	gh.setBranch(seg.Branch, seg.Head)
+	gh.setJobs(902,
+		github.Job{ID: 1, RunID: 902, Name: "unit", Status: "in_progress", Labels: []string{"ubuntu-latest"}},
+		github.Job{ID: 2, RunID: 902, Name: "native", Status: "in_progress", Labels: []string{"self-hosted", "linux"}},
+	)
 	run := runRow{
 		SegmentID: seg.ID, GitHubRunID: 902, RunAttempt: 1, URL: "https://example.test/runs/902",
 		Started: supportTimePtr(supportTestTime), DemandJSON: `{"hosted":1,"linux":1}`,
@@ -847,6 +854,23 @@ func TestTickPipelineWiring(t *testing.T) {
 	waitForGoroutineGone(t, "(*Service).tickerLoop")
 	waitForGoroutineGone(t, "(*cleanupLoop).loop")
 	waitForGoroutineGone(t, "(*capacityPoller).loop")
+	waitForGoroutineGone(t, "(*actionExecutor).workerLoop")
+}
+
+// TestServiceStopStopsHookKickedActionExecutorBeforeStart checks Stop tears down a worker started by post-commit hooks before Start.
+func TestServiceStopStopsHookKickedActionExecutorBeforeStart(t *testing.T) {
+	env := newActorTestEnv(t, nil)
+	if env.svc.pendingActionHook == nil {
+		t.Fatal("pendingActionHook is nil")
+	}
+	if err := env.svc.pendingActionHook.PendingActions(context.Background(), "main", []int64{1}); err != nil {
+		t.Fatalf("PendingActions: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := env.svc.Stop(ctx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
 	waitForGoroutineGone(t, "(*actionExecutor).workerLoop")
 }
 
@@ -1145,9 +1169,9 @@ func TestStatusSnapshotConcreteSourceFields(t *testing.T) {
 			run := runRow{SegmentID: seg.ID, GitHubRunID: 903, RunAttempt: 1, Started: supportTimePtr(env.now)}
 			supportInsertRun(t, env.db, env.svc.store, &run)
 			for _, row := range []*checkRunRow{
-				{RunID: run.ID, CheckRunID: 1, Name: "unit", State: "in_progress"},
-				{RunID: run.ID, CheckRunID: 2, Name: "lint", State: "completed", Conclusion: "success"},
-				{RunID: run.ID, CheckRunID: 3, Name: "race", State: "queued"},
+				{RunID: int64Ptr(run.ID), SegmentID: seg.ID, CheckRunID: 1, Name: "unit", State: "in_progress"},
+				{RunID: int64Ptr(run.ID), SegmentID: seg.ID, CheckRunID: 2, Name: "lint", State: "completed", Conclusion: "success"},
+				{RunID: int64Ptr(run.ID), SegmentID: seg.ID, CheckRunID: 3, Name: "race", State: "queued"},
 			} {
 				if err := env.svc.store.insertCheckRun(env.db, row); err != nil {
 					t.Fatalf("inserting check run: %v", err)
@@ -1242,5 +1266,320 @@ func TestStatusSnapshotObservedAtAndCursorUpdate(t *testing.T) {
 	}
 	if !reflect.DeepEqual(resp.Segments[0].Failure.DiffFiles, []string{"change.txt"}) {
 		t.Errorf("failure diff files = %v, want [change.txt]", resp.Segments[0].Failure.DiffFiles)
+	}
+}
+
+// TestStatusWaitingForCheckPersistsRequiredPendingInfo checks waiting_for_check includes missing check runs and pending statuses.
+func TestStatusWaitingForCheckPersistsRequiredPendingInfo(t *testing.T) {
+	t.Run("missing check run and pending commit status", func(t *testing.T) {
+		env := newActorTestEnv(t, nil)
+		statusTestSeedTarget(t, env, nil)
+		seg := statusTestSeedSegment(t, env, "train/main/wait-status", func(row *segmentRow) {
+			row.State = "checking"
+		})
+		env.gh.setRequiredChecks("main", github.RequiredChecks{
+			All: false,
+			Checks: []github.RequiredCheck{
+				{Context: "unit", AppID: 1},
+				{Context: "lint", AppID: 1},
+				{Context: "ci/status", AppID: 0},
+			},
+		})
+		started := env.now.Add(-time.Minute)
+		ended := env.now.Add(-30 * time.Second)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6201, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8200, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+		})
+		env.gh.setCommitStatuses(seg.Head, github.CommitStatus{Context: "ci/status", State: "pending", CreatedAt: env.now})
+		actor := env.defaultActor(t)
+		st, err := actor.committedTickState(env.now)
+		if err != nil {
+			t.Fatalf("building tick state: %v", err)
+		}
+		if err := stagePollChecks(context.Background(), env.svc, env.svc.arb, env.svc.act, actor, st, env.now); err != nil {
+			t.Fatalf("stagePollChecks() error = %v", err)
+		}
+		if got, _, err := env.svc.store.segmentByID(env.db, seg.ID); err != nil || got.State != "checking" {
+			t.Fatalf("segment after poll = %+v err=%v, want checking", got, err)
+		}
+		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if len(resp.Segments) != 1 {
+			t.Fatalf("segments = %+v, want one", resp.Segments)
+		}
+		got := resp.Segments[0]
+		detail := ""
+		if got.BlockedDetail != nil {
+			detail = *got.BlockedDetail
+		}
+		if got.BlockedBy != "waiting_for_check" || detail != "2 required checks pending: lint, ci/status" {
+			t.Fatalf("segment block = %s/%q, want waiting_for_check with lint and ci/status", got.BlockedBy, detail)
+		}
+	})
+
+	t.Run("pending non-Actions check run", func(t *testing.T) {
+		env := newActorTestEnv(t, nil)
+		statusTestSeedTarget(t, env, nil)
+		seg := statusTestSeedSegment(t, env, "train/main/wait-non-actions", func(row *segmentRow) {
+			row.State = "checking"
+		})
+		env.gh.setRequiredChecks("main", github.RequiredChecks{
+			All:    false,
+			Checks: []github.RequiredCheck{{Context: "external", AppID: 42}},
+		})
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6301, Name: "external", AppID: 42, Status: "in_progress",
+			CheckSuiteID: 8300, HeadSHA: seg.Head, StartedAt: env.now.Add(-time.Minute),
+		})
+		actor := env.defaultActor(t)
+		st, err := actor.committedTickState(env.now)
+		if err != nil {
+			t.Fatalf("building tick state: %v", err)
+		}
+		if err := stagePollChecks(context.Background(), env.svc, env.svc.arb, env.svc.act, actor, st, env.now); err != nil {
+			t.Fatalf("stagePollChecks() error = %v", err)
+		}
+		row, found, err := env.svc.store.checkRunByID(env.db, 6301)
+		if err != nil || !found || row.RunID != nil || row.SegmentID != seg.ID || row.State != "in_progress" {
+			t.Fatalf("stored pending non-Actions check run = %+v found=%v err=%v", row, found, err)
+		}
+		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		got := resp.Segments[0]
+		detail := ""
+		if got.BlockedDetail != nil {
+			detail = *got.BlockedDetail
+		}
+		if got.BlockedBy != "waiting_for_check" || detail != "1 required checks pending: external" {
+			t.Fatalf("segment block = %s/%q, want waiting_for_check with external", got.BlockedBy, detail)
+		}
+	})
+
+	t.Run("required checks not yet created", func(t *testing.T) {
+		env := newActorTestEnv(t, nil)
+		statusTestSeedTarget(t, env, nil)
+		statusTestSeedSegment(t, env, "train/main/wait-missing", func(row *segmentRow) {
+			row.State = "checking"
+		})
+		env.gh.setRequiredChecks("main", github.RequiredChecks{
+			All: false,
+			Checks: []github.RequiredCheck{
+				{Context: "unit", AppID: 1},
+				{Context: "lint", AppID: 1},
+			},
+		})
+		actor := env.defaultActor(t)
+		st, err := actor.committedTickState(env.now)
+		if err != nil {
+			t.Fatalf("building tick state: %v", err)
+		}
+		if err := stagePollChecks(context.Background(), env.svc, env.svc.arb, env.svc.act, actor, st, env.now); err != nil {
+			t.Fatalf("stagePollChecks() error = %v", err)
+		}
+		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if len(resp.Segments) != 1 {
+			t.Fatalf("segments = %+v, want one", resp.Segments)
+		}
+		got := resp.Segments[0]
+		detail := ""
+		if got.BlockedDetail != nil {
+			detail = *got.BlockedDetail
+		}
+		if got.BlockedBy != "waiting_for_check" || detail != "2 required checks pending: unit, lint" {
+			t.Fatalf("segment block = %s/%q, want waiting_for_check with unit and lint", got.BlockedBy, detail)
+		}
+	})
+}
+
+// TestTickPipelineCrossTargetPriority checks one scheduler pass honors global urgent and accepted-time order across targets.
+func TestTickPipelineCrossTargetPriority(t *testing.T) {
+	tests := []struct {
+		name      string
+		aKind     string
+		aAccepted time.Time
+		bKind     string
+		bAccepted time.Time
+	}{
+		{name: "urgent on later target beats normal", aKind: "segment", aAccepted: supportTestTime, bKind: "urgent", bAccepted: supportTestTime},
+		{name: "earlier accepted on later target beats normal", aKind: "segment", aAccepted: supportTestTime, bKind: "segment", bAccepted: supportTestTime.Add(-time.Minute)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			limit := 1
+			env := newActorTestEnv(t, func(cfg *Config, _ *fakeGitHub) {
+				cfg.MaxConcurrentJobs = &limit
+			})
+			env.start(t)
+			pipelineSeedTargetRow(t, env, "integ/a", "head-a0", nil)
+			pipelineSeedTargetRow(t, env, "integ/b", "head-b0", nil)
+			segA := pipelineSeedSegmentRow(t, env, "integ/a", "train/integ/a/one", "head-a0", "head-a1", tt.aKind, "accepted", nil, func(row *segmentRow) {
+				row.AcceptedAt = tt.aAccepted
+			})
+			segB := pipelineSeedSegmentRow(t, env, "integ/b", "train/integ/b/one", "head-b0", "head-b1", tt.bKind, "accepted", nil, func(row *segmentRow) {
+				row.AcceptedAt = tt.bAccepted
+			})
+			if err := env.svc.TickNow(context.Background(), "integ/a"); err != nil {
+				t.Fatalf("TickNow: %v", err)
+			}
+			if err := env.svc.WaitIdle(context.Background()); err != nil {
+				t.Fatalf("WaitIdle: %v", err)
+			}
+			gotA, _, err := env.svc.store.segmentByID(env.db, segA.ID)
+			if err != nil || gotA.State != "accepted" {
+				t.Errorf("first target segment = %+v err=%v; want accepted", gotA, err)
+			}
+			gotB, _, err := env.svc.store.segmentByID(env.db, segB.ID)
+			if err != nil || gotB.State != "checking" || gotB.CheckPR == nil {
+				t.Fatalf("priority target segment = %+v err=%v; want checking with check_pr", gotB, err)
+			}
+			actions := tickActions(t, env, "integ/b")
+			if len(actions) != 1 || actions[0].Kind != actionKindCreateCheckRequest || actions[0].Status != string(actionDone) {
+				t.Errorf("priority target actions = %+v; want one done create_check_request", actions)
+			}
+		})
+	}
+}
+
+// TestTickPipelineBranchProtectedStillSchedulesAccepted checks branch protection during landing still starts later accepted checks.
+func TestTickPipelineBranchProtectedStillSchedulesAccepted(t *testing.T) {
+	env := newActorTestEnv(t, nil)
+	env.start(t)
+	pipelineSeedTargetRow(t, env, "integ/p", "head-0", nil)
+	passed := pipelineSeedSegmentRow(t, env, "integ/p", "train/integ/p/pass", "head-0", "head-1", "segment", "passed", nil, nil)
+	accepted := pipelineSeedSegmentRow(t, env, "integ/p", "train/integ/p/accept", "head-1", "head-2", "segment", "accepted", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(time.Second)
+	})
+	env.svc.githubClient = &pipelineUpdateRefErrorGitHub{
+		fakeGitHub: env.gh,
+		err:        &github.Error{Kind: github.BranchProtected, Status: 422, Message: "required status checks must pass"},
+	}
+	err := env.svc.TickNow(context.Background(), "integ/p")
+	if err == nil {
+		t.Fatal("TickNow succeeded; want branch-protected error")
+	}
+	code, status, _ := problemCode(t, err)
+	if code != "urn:merge-train:branch-protected" || status != 409 {
+		t.Fatalf("TickNow problem = %s/%d; want branch-protected/409", code, status)
+	}
+	if err := env.svc.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+	gotPassed, _, err := env.svc.store.segmentByID(env.db, passed.ID)
+	if err != nil || gotPassed.State != "passed" {
+		t.Errorf("protected segment = %+v err=%v; want passed", gotPassed, err)
+	}
+	gotAccepted, _, err := env.svc.store.segmentByID(env.db, accepted.ID)
+	if err != nil || gotAccepted.State != "checking" || gotAccepted.CheckPR == nil {
+		t.Fatalf("accepted segment = %+v err=%v; want checking with check_pr", gotAccepted, err)
+	}
+	creates := 0
+	for _, action := range tickActions(t, env, "integ/p") {
+		if action.Kind == actionKindCreateCheckRequest {
+			creates++
+		}
+	}
+	if creates != 1 {
+		t.Errorf("create_check_request actions = %d; want 1", creates)
+	}
+}
+
+// TestServiceStartupRunsTickAfterReconcile checks startup executes one complete tick without advancing the clock.
+func TestServiceStartupRunsTickAfterReconcile(t *testing.T) {
+	env := newActorTestEnv(t, nil)
+	pipelineSeedTargetRow(t, env, "main", "head-0", nil)
+	seg := pipelineSeedSegmentRow(t, env, "main", "train/main/startup", "head-0", "head-1", "segment", "accepted", nil, nil)
+	env.start(t)
+	if !env.clk.Now().Equal(env.now) {
+		t.Fatalf("clock advanced to %v; want %v", env.clk.Now(), env.now)
+	}
+	got, _, err := env.svc.store.segmentByID(env.db, seg.ID)
+	if err != nil || got.State != "checking" {
+		t.Fatalf("segment after startup = %+v err=%v; want checking", got, err)
+	}
+	creates := 0
+	for _, action := range tickActions(t, env, "main") {
+		if action.Kind == actionKindCreateCheckRequest {
+			creates++
+		}
+	}
+	if creates != 1 {
+		t.Errorf("create_check_request actions after startup = %d; want 1", creates)
+	}
+}
+
+// TestTickPipelineStartupRebuildKeepsUnverifiedSeedPending checks startup keeps a checking reservation pending when only an unrelated job occupies hosted capacity.
+func TestTickPipelineStartupRebuildKeepsUnverifiedSeedPending(t *testing.T) {
+	cfg := supportTestConfig()
+	cfg.PollInterval = time.Minute
+	limit := 3
+	cfg.MaxConcurrentJobs = &limit
+	gh := newFakeGitHub()
+	gh.setInProgressJobs(1)
+	gh.setBranch("main", "head-0")
+	gh.setBranch("train/main/check", "head-1")
+	gh.setJobs(904, github.Job{ID: 1, RunID: 904, Name: "ci", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	clk := newTestClock(supportTestTime)
+	db := newStoreTestDB(t)
+	svc, err := New(Options{
+		Config:   cfg,
+		RepoRoot: t.TempDir(),
+		DB:       db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Clock:    clk,
+		GitHub:   gh,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Stop(ctx)
+	})
+	repo := svc.repoKey()
+	if err := svc.store.createTarget(db, targetRow{
+		Repo: repo, Target: "main", TargetHead: "head-0", NextBase: "head-0", LastLandedHead: "head-0",
+		ObservedAt: supportTimePtr(supportTestTime), Updated: supportTestTime,
+	}); err != nil {
+		t.Fatalf("creating target: %v", err)
+	}
+	pr := 88
+	seg := segmentRow{
+		Repo: repo, Target: "main", Branch: "train/main/check", Kind: "segment",
+		Base: "head-0", Head: "head-1", RequestedBy: "tester", State: "checking", CheckPR: &pr, AcceptedAt: supportTestTime,
+	}
+	if err := svc.store.insertSegment(db, &seg); err != nil {
+		t.Fatalf("inserting segment: %v", err)
+	}
+	if err := svc.store.insertRun(db, &runRow{
+		SegmentID: seg.ID, GitHubRunID: 904, RunAttempt: 1, URL: "https://example.test/runs/904",
+		Started: supportTimePtr(supportTestTime), DemandJSON: `{"hosted":1}`,
+	}); err != nil {
+		t.Fatalf("inserting run: %v", err)
+	}
+	if err := svc.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	reservation, ok := arbiterTestReservation(svc.arb, "main", int(seg.ID), arbiterHostedPool)
+	if !ok || reservation.State != arbiterPendingState {
+		t.Fatalf("startup reservation = %+v ok=%v; want pending", reservation, ok)
+	}
+	hosted := svc.arb.ResourceView()[arbiterHostedPool]
+	if hosted.Pending != 1 || hosted.Available == nil || *hosted.Available != 1 || hosted.InProgress == nil || *hosted.InProgress != 1 {
+		t.Fatalf("hosted view after startup = %+v; want pending=1 available=1 in_progress=1", hosted)
+	}
+	svc.arb.Submit(segmentCandidate{Target: "main", SegmentID: 1001, Kind: "segment", AcceptedAt: supportTestTime.Add(time.Second), Pools: map[string]int{arbiterHostedPool: 1}})
+	svc.arb.Submit(segmentCandidate{Target: "main", SegmentID: 1002, Kind: "segment", AcceptedAt: supportTestTime.Add(2 * time.Second), Pools: map[string]int{arbiterHostedPool: 1}})
+	results := svc.arb.Admit(supportTestTime.Add(3 * time.Second))
+	if len(results) != 2 || !results[0].Granted || results[1].Granted {
+		t.Fatalf("Admit() after startup = %+v; want only first granted", results)
 	}
 }

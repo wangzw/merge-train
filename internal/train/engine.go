@@ -88,6 +88,7 @@ func (s *Service) Start(ctx context.Context) error {
 		startedExts = append(startedExts, ext)
 	}
 
+	startupTick := s.startupWorkPending()
 	s.bootstrapRuntime(ctx)
 
 	runCtx, cancel := context.WithCancel(ctx)
@@ -101,12 +102,36 @@ func (s *Service) Start(ctx context.Context) error {
 	s.started = true
 	s.mu.Unlock()
 
+	if startupTick {
+		s.periodicTick(ctx)
+	}
+
 	go func() {
 		defer close(tickDone)
 		s.tickerLoop(runCtx, tickerReady)
 	}()
 	<-tickerReady
 	return nil
+}
+
+func (s *Service) startupWorkPending() bool {
+	if s == nil || s.db == nil {
+		return false
+	}
+	var openSegments int64
+	if err := s.db.Table("segments").Where("repo = ? AND ended IS NULL", s.repoKey()).Count(&openSegments).Error; err != nil {
+		s.logWarn("train startup segment scan failed", "error", err)
+		return false
+	}
+	if openSegments > 0 {
+		return true
+	}
+	var pendingActions int64
+	if err := s.db.Table("actions").Where("status = ?", string(actionPending)).Count(&pendingActions).Error; err != nil {
+		s.logWarn("train startup action scan failed", "error", err)
+		return false
+	}
+	return pendingActions > 0
 }
 
 // Stop cancels the ticker, stops background extensions in order, closes target
@@ -126,6 +151,7 @@ func (s *Service) Stop(ctx context.Context) error {
 	if len(s.startedExtensions) > 0 {
 		exts = append([]backgroundService(nil), s.startedExtensions...)
 	}
+	act := s.act
 	cancel := s.tickCancel
 	tickDone := s.tickDone
 	s.mu.Unlock()
@@ -147,16 +173,28 @@ func (s *Service) Stop(ctx context.Context) error {
 			}
 		}
 	}
+	stoppedAct := false
 	if started && extStarted {
 		for _, ext := range exts {
 			if ext == nil {
 				continue
+			}
+			if ext == act {
+				stoppedAct = true
 			}
 			if err := ext.Stop(ctx); err != nil {
 				errs = append(errs, err)
 				if isContextError(err) {
 					drained = false
 				}
+			}
+		}
+	}
+	if act != nil && !stoppedAct {
+		if err := act.Stop(ctx); err != nil {
+			errs = append(errs, err)
+			if isContextError(err) {
+				drained = false
 			}
 		}
 	}
