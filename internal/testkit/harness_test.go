@@ -2,7 +2,10 @@ package testkit
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -272,8 +275,10 @@ func TestHarnessKillRestart(t *testing.T) {
 // TestHarnessWaitCleanup checks clock advancement and retention convergence.
 func TestHarnessWaitCleanup(t *testing.T) {
 	retention := 30 * 24 * time.Hour
+	start := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	h := startHarness(t,
 		WithTier(TierL1),
+		WithClockStart(start),
 		WithTimeout(5*time.Second),
 		WithConfigOverride("train.cleanup-interval", time.Minute),
 		WithConfigOverride("train.history-retention", retention),
@@ -297,6 +302,9 @@ func TestHarnessWaitCleanup(t *testing.T) {
 	}
 	h.Clock().Advance(retention + 24*time.Hour)
 	h.WaitCleanup()
+	if want := start.Add(retention + 24*time.Hour + time.Minute); !h.Clock().Now().Equal(want) {
+		t.Fatalf("clock after WaitCleanup = %v, want %v", h.Clock().Now(), want)
+	}
 	var after int
 	if err := db.QueryRow("SELECT COUNT(*) FROM events").Scan(&after); err != nil {
 		t.Fatalf("counting events after cleanup: %v", err)
@@ -346,7 +354,109 @@ func TestHarnessTierAccessorsAndExplicitFailures(t *testing.T) {
 	if err := l3.waitCleanup(); err == nil || !strings.Contains(err.Error(), "L3") {
 		t.Fatalf("L3 waitCleanup() error = %v, want explicit failure", err)
 	}
-	if err := l3.start(); err == nil {
-		t.Fatal("L3 start() succeeded without a process driver")
+	if l3.Service() != nil {
+		t.Fatal("L3 Service() is non-nil")
 	}
+}
+
+// TestWaitCleanupAdvancesClockOnceAndPollsReadOnly checks WaitCleanup advances the clock once and every poll observes that fixed time without writing.
+func TestWaitCleanupAdvancesClockOnceAndPollsReadOnly(t *testing.T) {
+	start := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	interval := time.Minute
+	h := NewHarness(t,
+		WithTier(TierL1),
+		WithClockStart(start),
+		WithTimeout(2*time.Second),
+		WithConfigOverride("train.cleanup-interval", interval),
+	)
+	probe := &cleanupProbe{clock: h.Clock(), nonzeroQueries: 15}
+	db := sql.OpenDB(probe)
+	h.mu.Lock()
+	h.roDB = db
+	h.mu.Unlock()
+
+	if err := h.waitCleanup(); err != nil {
+		t.Fatalf("waitCleanup() error = %v", err)
+	}
+	want := start.Add(interval)
+	if got := h.Clock().Now(); !got.Equal(want) {
+		t.Fatalf("clock after WaitCleanup = %v, want %v (single cleanup interval advance)", got, want)
+	}
+	if probe.execs != 0 {
+		t.Fatalf("waitCleanup issued %d writes, want read-only polling", probe.execs)
+	}
+	if probe.queries != 18 {
+		t.Fatalf("waitCleanup issued %d count queries, want 18 (six polls of three queries)", probe.queries)
+	}
+	for i, observed := range probe.observed {
+		if !observed.Equal(want) {
+			t.Fatalf("query %d observed clock %v, want fixed %v", i+1, observed, want)
+		}
+	}
+}
+
+type cleanupProbe struct {
+	clock          *Clock
+	nonzeroQueries int
+	queries        int
+	execs          int
+	observed       []time.Time
+}
+
+func (p *cleanupProbe) Connect(context.Context) (driver.Conn, error) {
+	return &cleanupProbeConn{probe: p}, nil
+}
+
+func (p *cleanupProbe) Driver() driver.Driver { return p }
+
+func (p *cleanupProbe) Open(string) (driver.Conn, error) {
+	return p.Connect(context.Background())
+}
+
+type cleanupProbeConn struct {
+	probe *cleanupProbe
+}
+
+func (c *cleanupProbeConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("cleanup probe does not support prepared statements")
+}
+
+func (c *cleanupProbeConn) Close() error { return nil }
+
+func (c *cleanupProbeConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("cleanup probe does not support transactions")
+}
+
+func (c *cleanupProbeConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	p := c.probe
+	p.queries++
+	p.observed = append(p.observed, p.clock.Now())
+	value := int64(0)
+	if p.queries <= p.nonzeroQueries {
+		value = 1
+	}
+	return &cleanupProbeRows{value: value}, nil
+}
+
+func (c *cleanupProbeConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	c.probe.execs++
+	return nil, errors.New("cleanup probe is read-only")
+}
+
+type cleanupProbeRows struct {
+	value    int64
+	returned bool
+}
+
+func (r *cleanupProbeRows) Columns() []string { return []string{"count"} }
+
+func (r *cleanupProbeRows) Close() error { return nil }
+
+func (r *cleanupProbeRows) Next(dest []driver.Value) error {
+	if r.returned {
+		return io.EOF
+	}
+	r.returned = true
+	dest[0] = r.value
+	return nil
 }
