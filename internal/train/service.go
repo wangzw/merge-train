@@ -54,6 +54,8 @@ type Service struct {
 	voidSegmentHook   voidedSegmentHook
 	pendingActionHook pendingActionHook
 	targetMissingHook targetMissingCleanupHook
+	arb               *arbiter
+	act               *actionExecutor
 
 	regMu           sync.Mutex
 	regLocks        map[string]*targetRegistrationLock
@@ -142,6 +144,59 @@ func (s *Service) githubFor(target string) github.Client {
 		return s.githubFactory.View(target)
 	}
 	return nil
+}
+
+func (s *Service) failureArbiter() *arbiter {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	arb := s.arb
+	pending := s.pendingActionHook
+	voiding := s.voidSegmentHook
+	s.mu.Unlock()
+	if arb != nil {
+		return arb
+	}
+	if hook, ok := pending.(*postCommitHooks); ok && hook != nil && hook.arb != nil {
+		return hook.arb
+	}
+	if hook, ok := voiding.(*postCommitHooks); ok && hook != nil && hook.arb != nil {
+		return hook.arb
+	}
+	return nil
+}
+
+func (s *Service) failureActionExecutor() *actionExecutor {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	act := s.act
+	pending := s.pendingActionHook
+	voiding := s.voidSegmentHook
+	s.mu.Unlock()
+	if act != nil {
+		return act
+	}
+	if hook, ok := pending.(*postCommitHooks); ok && hook != nil && hook.act != nil {
+		return hook.act
+	}
+	if hook, ok := voiding.(*postCommitHooks); ok && hook != nil && hook.act != nil {
+		return hook.act
+	}
+	return nil
+}
+
+func (s *Service) attachActionExecutor(x *actionExecutor) {
+	if s == nil || x == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.act == nil {
+		s.act = x
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) repoKey() string {

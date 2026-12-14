@@ -68,6 +68,7 @@ type actionRetryState struct {
 	attempts     int
 	due          time.Time
 	checkAttempt bool
+	uncertain    bool
 }
 
 type actionExecutor struct {
@@ -111,6 +112,7 @@ func newActionExecutor(s *Service) *actionExecutor {
 		x.logger = s.logger
 		x.repo = s.repoKey()
 		x.pollInterval = s.cfg.PollInterval
+		s.attachActionExecutor(x)
 	}
 	if x.clk == nil {
 		x.clk = clock.Real()
@@ -500,7 +502,7 @@ func (x *actionExecutor) processRow(ctx context.Context, row actionRow, reconcil
 		return nil
 	}
 
-	handled, res, out, herr, infraErr := x.precheck(ctx, row, intent, reconcile, prev.checkAttempt)
+	handled, res, out, herr, infraErr := x.precheck(ctx, row, intent, reconcile, prev.checkAttempt, prev.uncertain)
 	if infraErr != nil {
 		x.scheduleRetry(row, prev, infraErr)
 		return infraErr
@@ -530,10 +532,13 @@ func (x *actionExecutor) processRow(ctx context.Context, row actionRow, reconcil
 		return res, out
 	}
 	res, out, herr = x.invokeHandler(ctx, row, handler, custom, resolve)
+	if out == actionPending && row.Kind == actionKindRerunFailedJobs && isMayHaveSucceededError(herr) {
+		prev.uncertain = true
+	}
 	return x.applyOutcome(ctx, row, intent, res, out, herr, prev)
 }
 
-func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent actionIntent, reconcile, checkAttempt bool) (bool, actionResult, actionOutcome, error, error) {
+func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent actionIntent, reconcile, checkAttempt, uncertain bool) (bool, actionResult, actionOutcome, error, error) {
 	switch row.Kind {
 	case actionKindLand:
 		if !reconcile {
@@ -558,6 +563,31 @@ func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent act
 			return true, actionResult{}, "", err, nil
 		}
 		if head == segHead {
+			if intent.SegmentID > 0 && x.store != nil && x.db != nil {
+				seg, found, segErr := x.store.segmentByID(x.db, intent.SegmentID)
+				if segErr != nil {
+					return false, actionResult{}, "", nil, segErr
+				}
+				if found && (seg.Target == "" || seg.Target == target) {
+					switch seg.State {
+					case "landed":
+						if seg.Head == "" || seg.Head == head {
+							if err := x.completeReconciledLanding(ctx, target, seg); err != nil {
+								return false, actionResult{}, "", nil, err
+							}
+						}
+					case "passed":
+						if seg.Ended != nil || (seg.Head != "" && seg.Head != head) {
+							return false, actionResult{}, "", nil, nil
+						}
+						if err := x.completeReconciledLanding(ctx, target, seg); err != nil {
+							return false, actionResult{}, "", nil, err
+						}
+					default:
+						return false, actionResult{}, "", nil, nil
+					}
+				}
+			}
 			return true, actionResult{HeadSHA: head}, actionDone, nil, nil
 		}
 		return false, actionResult{}, "", nil, nil
@@ -622,6 +652,9 @@ func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent act
 		}
 		if intent.PreviousAttempt > 0 && run.RunAttempt > intent.PreviousAttempt {
 			return true, actionResult{RunID: intent.RunID, Attempt: run.RunAttempt}, actionDone, nil, nil
+		}
+		if uncertain {
+			return true, actionResult{RunID: intent.RunID}, actionPending, nil, nil
 		}
 		return false, actionResult{}, "", nil, nil
 	default:
@@ -930,6 +963,22 @@ func isGitHubKind(err error, want github.Kind) bool {
 	return ok && kind == want
 }
 
+func isMayHaveSucceededError(err error) bool {
+	var ghErr *github.Error
+	return errors.As(err, &ghErr) && ghErr != nil && ghErr.MayHaveSucceeded
+}
+
+func decodeActionResult(raw string) actionResult {
+	var res actionResult
+	if strings.TrimSpace(raw) == "" {
+		return res
+	}
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		return actionResult{}
+	}
+	return res
+}
+
 func decodeActionIntent(row actionRow) (actionIntent, error) {
 	var intent actionIntent
 	if strings.TrimSpace(row.Intent) == "" {
@@ -974,6 +1023,22 @@ func (x *actionExecutor) isPending(db *gorm.DB, id int64) bool {
 	return count > 0
 }
 
+func (x *actionExecutor) writePendingResult(ctx context.Context, id int64, res actionResult) error {
+	if x == nil || x.db == nil || id <= 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("encode action %d result: %w", id, err)
+	}
+	return x.db.WithContext(ctx).Table("actions").
+		Where("id = ? AND status = ?", id, string(actionPending)).
+		Update("result", string(raw)).Error
+}
+
 func (x *actionExecutor) writeTerminal(ctx context.Context, id int64, res actionResult, out actionOutcome, now time.Time) error {
 	return x.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		return x.writeTerminalTx(tx, id, res, out, now)
@@ -1002,7 +1067,8 @@ func (x *actionExecutor) scheduleRetry(row actionRow, prev actionRetryState, ret
 	x.retries[row.ID] = actionRetryState{
 		attempts:     attempts,
 		due:          due,
-		checkAttempt: row.Kind == actionKindRerunFailedJobs,
+		checkAttempt: row.Kind == actionKindRerunFailedJobs || prev.checkAttempt,
+		uncertain:    prev.uncertain,
 	}
 	x.broadcastLocked()
 	x.mu.Unlock()
@@ -1026,6 +1092,7 @@ func (x *actionExecutor) ensureRetry(id int64, prev actionRetryState, err error)
 		attempts:     attempts,
 		due:          due,
 		checkAttempt: state.checkAttempt || prev.checkAttempt,
+		uncertain:    state.uncertain || prev.uncertain,
 	}
 	x.broadcastLocked()
 	x.mu.Unlock()

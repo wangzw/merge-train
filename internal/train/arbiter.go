@@ -60,6 +60,7 @@ type reservationSeed struct {
 	State     string
 	RunID     int64
 	CreatedAt time.Time
+	Jobs      []github.Job
 }
 
 // ResourceSnapshot reports one pool's capacity and pending reservations.
@@ -276,7 +277,7 @@ func (a *arbiter) Admit(now time.Time) []admission {
 		}
 		pools := a.resolvePoolsLocked(candidate)
 		blocked := ""
-		if a.conflicts[key] || a.targetHasConflictLocked(candidate.Target) || a.poolsConflictLocked(pools) {
+		if a.conflicts[key] || a.poolsConflictLocked(pools) {
 			blocked = arbiterPoolConflictDetail
 		} else if ok, detail := a.fitsLocked(pools); !ok {
 			blocked = detail
@@ -389,6 +390,43 @@ func (a *arbiter) ObserveJobs(target string, segmentID, runID int64, jobs []gith
 	}
 }
 
+// RestoreReservation registers pending reservations for a segment from pools,
+// falling back to the target's last observed demand when pools is empty.
+func (a *arbiter) RestoreReservation(target string, segmentID int, kind string, acceptedAt time.Time, pools map[string]int, now time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(pools) == 0 && target != "" {
+		if history, ok := a.demandHistory[target]; ok && len(history) > 0 {
+			pools = history
+		}
+	}
+	pools = clonePoolsPreserveNil(pools)
+	for reservationKey := range a.reservations {
+		if reservationKey.Target == target && reservationKey.SegmentID == segmentID {
+			delete(a.reservations, reservationKey)
+		}
+	}
+	for _, pool := range arbiterSortedPoolNames(pools) {
+		demand := pools[pool]
+		if demand <= 0 {
+			continue
+		}
+		a.reservations[arbiterReservationKey{Target: target, SegmentID: segmentID, Pool: pool}] = &arbiterReservation{
+			Demand:    demand,
+			State:     arbiterPendingState,
+			CreatedAt: now.UTC(),
+		}
+	}
+	a.segments[arbiterSegmentKey{Target: target, SegmentID: segmentID}] = arbiterSegmentMeta{
+		Kind:       kind,
+		AcceptedAt: acceptedAt.UTC(),
+		Pools:      clonePoolsPreserveNil(pools),
+	}
+}
+
 func (a *arbiter) Release(target string, segmentID int) {
 	if a == nil {
 		return
@@ -401,7 +439,6 @@ func (a *arbiter) Release(target string, segmentID int) {
 		}
 	}
 	segmentKey := arbiterSegmentKey{Target: target, SegmentID: segmentID}
-	delete(a.segments, segmentKey)
 	delete(a.conflicts, segmentKey)
 	if len(a.queue) > 0 {
 		kept := a.queue[:0]
@@ -452,7 +489,6 @@ func (a *arbiter) ExpirePending(now time.Time, pollInterval time.Duration) []seg
 			}
 		}
 		meta := a.segments[key]
-		delete(a.segments, key)
 		result = append(result, segmentCandidate{
 			Target:     key.Target,
 			SegmentID:  key.SegmentID,
@@ -485,7 +521,7 @@ func (a *arbiter) Rebuild(seeds []reservationSeed, snapshot capacitySnapshot) {
 		if seed.Pool == "" || seed.Demand <= 0 {
 			continue
 		}
-		items = append(items, seedState{seed: seed, visible: seed.State == arbiterVisibleState})
+		items = append(items, seedState{seed: seed})
 	}
 	poolGroups := make(map[string][]int)
 	poolOrder := make([]string, 0)
@@ -497,31 +533,18 @@ func (a *arbiter) Rebuild(seeds []reservationSeed, snapshot capacitySnapshot) {
 		poolGroups[pool] = append(poolGroups[pool], index)
 	}
 	for _, pool := range poolOrder {
-		indices := poolGroups[pool]
 		occupied := a.snapshotOccupancyLocked(pool)
 		visibleDemand := 0
-		for _, index := range indices {
-			if items[index].visible {
-				visibleDemand += items[index].seed.Demand
-			}
-		}
-		for i := len(indices) - 1; i >= 0 && visibleDemand > occupied; i-- {
-			index := indices[i]
-			if !items[index].visible {
+		for _, index := range poolGroups[pool] {
+			item := &items[index]
+			if !a.seedJobVisibleLocked(item.seed) {
 				continue
 			}
-			items[index].visible = false
-			visibleDemand -= items[index].seed.Demand
-		}
-		for _, index := range indices {
-			if items[index].visible {
+			if visibleDemand+item.seed.Demand > occupied {
 				continue
 			}
-			demand := items[index].seed.Demand
-			if visibleDemand+demand <= occupied {
-				items[index].visible = true
-				visibleDemand += demand
-			}
+			item.visible = true
+			visibleDemand += item.seed.Demand
 		}
 	}
 	for _, item := range items {
@@ -540,7 +563,37 @@ func (a *arbiter) Rebuild(seeds []reservationSeed, snapshot capacitySnapshot) {
 			a.demandHistory[seed.Target] = make(map[string]int)
 		}
 		a.demandHistory[seed.Target][seed.Pool] = seed.Demand
+		segmentKey := arbiterSegmentKey{Target: seed.Target, SegmentID: seed.SegmentID}
+		meta := a.segments[segmentKey]
+		if meta.Pools == nil {
+			meta.Pools = make(map[string]int)
+		}
+		if meta.AcceptedAt.IsZero() {
+			meta.AcceptedAt = seed.CreatedAt
+		}
+		meta.Pools[seed.Pool] = seed.Demand
+		a.segments[segmentKey] = meta
 	}
+}
+
+func (a *arbiter) seedJobVisibleLocked(seed reservationSeed) bool {
+	for _, job := range seed.Jobs {
+		pool, ok := a.jobPoolLocked(job)
+		if !ok || pool != seed.Pool {
+			continue
+		}
+		switch pool {
+		case arbiterHostedPool:
+			if (job.Status == arbiterJobQueuedStatus || job.Status == arbiterJobInProgressStatus) && a.snapshot.HostedInProgress > 0 {
+				return true
+			}
+		default:
+			if job.Status == arbiterJobInProgressStatus && a.snapshot.SelfHosted[pool].Busy > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (a *arbiter) ResourceView() map[string]ResourceSnapshot {
@@ -652,15 +705,6 @@ func (a *arbiter) pendingDemandLocked(pool string) int {
 func (a *arbiter) hasReservationsLocked(key arbiterSegmentKey) bool {
 	for reservationKey := range a.reservations {
 		if reservationKey.Target == key.Target && reservationKey.SegmentID == key.SegmentID {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *arbiter) targetHasConflictLocked(target string) bool {
-	for key := range a.conflicts {
-		if key.Target == target {
 			return true
 		}
 	}
