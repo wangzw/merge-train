@@ -1,8 +1,11 @@
 package train
 
 import (
+	"context"
 	"log/slog"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -43,6 +46,27 @@ type Service struct {
 	recorder      metrics.Recorder
 	githubClient  github.Client
 	githubFactory github.Factory
+
+	extensions        []backgroundService
+	tickExtension     tickExtension
+	statusSource      statusSource
+	extensionsStarted bool
+	voidSegmentHook   voidedSegmentHook
+	pendingActionHook pendingActionHook
+	targetMissingHook targetMissingCleanupHook
+
+	regMu           sync.Mutex
+	regLocks        map[string]*targetRegistrationLock
+	reservedTargets map[string]struct{}
+	activity        atomic.Uint64
+	mu              sync.Mutex
+	lifecycleMu     sync.Mutex
+	actors          map[string]*targetActor
+	retiring        map[*targetActor]struct{}
+	started         bool
+	stopping        bool
+	tickCancel      context.CancelFunc
+	tickDone        chan struct{}
 }
 
 // New builds a Service from opts, applying defaults for nil dependencies.
@@ -75,6 +99,7 @@ func New(opts Options) (*Service, error) {
 		logger:   logger,
 		clock:    clk,
 		recorder: recorder,
+		actors:   make(map[string]*targetActor),
 	}
 	if opts.DB != nil {
 		svc.store = newStore(opts.DB)
@@ -117,6 +142,13 @@ func (s *Service) githubFor(target string) github.Client {
 		return s.githubFactory.View(target)
 	}
 	return nil
+}
+
+func (s *Service) repoKey() string {
+	if s == nil {
+		return ""
+	}
+	return s.cfg.GitHub.Owner + "/" + s.cfg.GitHub.Repo
 }
 
 func githubBackoffMax(pollInterval time.Duration) time.Duration {
