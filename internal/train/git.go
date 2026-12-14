@@ -152,6 +152,35 @@ func (g *gitRepo) run(ctx context.Context, args ...string) (string, error) {
 	return text, nil
 }
 
+func (g *gitRepo) diffNameOnly(ctx context.Context, base, head string) ([]string, error) {
+	if g == nil || strings.TrimSpace(g.root) == "" {
+		return []string{}, errors.New("train: repository root is not configured")
+	}
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(head) == "" {
+		return []string{}, errors.New("train: base and head are required for git diff")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := g.run(ctx, "diff", "--name-only", base+".."+head)
+	if err != nil {
+		return []string{}, err
+	}
+	if out == "" {
+		return []string{}, nil
+	}
+	lines := strings.Split(out, "\n")
+	files := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		files = append(files, line)
+	}
+	return files, nil
+}
+
 func (g *gitRepo) exitCode(ctx context.Context, args ...string) (string, int, error) {
 	cmd := g.gitCommand(ctx, args...)
 	out, err := cmd.CombinedOutput()
