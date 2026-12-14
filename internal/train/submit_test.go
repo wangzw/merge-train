@@ -1570,6 +1570,7 @@ func TestSubmitUrgentInsertVoidsEventsAndReplays(t *testing.T) {
 	gh.setBranch("train/main/urgent", urgentHead)
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, fixture.project)
 	actor := submitRegisterTarget(t, svc, gh, "main", fixture.base)
+	svc.pendingActionHook = &recordingVoidHooks{}
 
 	var initial []SubmitResponse
 	for _, req := range []SubmitRequest{
