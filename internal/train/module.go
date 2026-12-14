@@ -83,7 +83,26 @@ func Module() core.Module {
 				Recorder: recorder,
 			})
 		},
-		Init: func(context.Context, *core.Registry, any) error {
+		Init: func(_ context.Context, reg *core.Registry, instance any) error {
+			svc, ok := serviceOf(instance)
+			if !ok {
+				return nil
+			}
+			router, err := core.Resolve[speedhttp.Router](reg)
+			if err != nil {
+				return fmt.Errorf("train: taking up the router: %w", err)
+			}
+			if router == nil {
+				return fmt.Errorf("train: router capability is nil")
+			}
+			endpoint, err := router.Endpoint(trainSpec.Endpoint)
+			if err != nil {
+				return fmt.Errorf("train: resolving the %q endpoint: %w", trainSpec.Endpoint, err)
+			}
+			if endpoint == nil {
+				return fmt.Errorf("train: endpoint %q is nil", trainSpec.Endpoint)
+			}
+			registerRoutes(endpoint, trainSpec, svc)
 			return nil
 		},
 		Start: func(ctx context.Context, _ *core.Registry, instance any) error {
@@ -91,20 +110,14 @@ func Module() core.Module {
 			if !ok {
 				return nil
 			}
-			if runner, ok := any(svc).(interface{ Start(context.Context) error }); ok {
-				return runner.Start(ctx)
-			}
-			return nil
+			return svc.Start(ctx)
 		},
 		Stop: func(ctx context.Context, _ *core.Registry, instance any) error {
 			svc, ok := serviceOf(instance)
 			if !ok {
 				return nil
 			}
-			if runner, ok := any(svc).(interface{ Stop(context.Context) error }); ok {
-				return runner.Stop(ctx)
-			}
-			return nil
+			return svc.Stop(ctx)
 		},
 		Close: func(context.Context, *core.Registry, any) error {
 			return nil
