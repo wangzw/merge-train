@@ -3,33 +3,12 @@ package train
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"time"
 
 	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/github"
 )
-
-func failedCheckInputs(failures []failedCheck) []failedCheckInput {
-	inputs := make([]failedCheckInput, 0, len(failures))
-	for _, failure := range failures {
-		inputs = append(inputs, failedCheckInput{
-			GitHubRunID:   failure.WorkflowRunID,
-			Source:        failure.Source,
-			CheckName:     failure.CheckName,
-			AppID:         failure.AppID,
-			CommitContext: failure.CommitContext,
-			Conclusion:    failure.Conclusion,
-			State:         failure.State,
-			JobName:       failure.JobName,
-			JobID:         failure.JobID,
-			LogURL:        failure.URL,
-			TargetURL:     failure.TargetURL,
-		})
-	}
-	return inputs
-}
 
 func stageBreakage(ctx context.Context, s *Service, a *targetActor, now time.Time) error {
 	if s == nil || s.store == nil || s.db == nil || a == nil {
@@ -78,21 +57,27 @@ func stageBreakage(ctx context.Context, s *Service, a *targetActor, now time.Tim
 }
 
 func handleTargetCheckError(ctx context.Context, s *Service, a *targetActor, err error) error {
+	if err == nil {
+		return nil
+	}
 	if ctxErr(ctx) != nil {
 		return err
 	}
-	var ghErr *github.Error
-	if errors.As(err, &ghErr) && ghErr != nil {
-		if s.logger != nil {
+	kind, ok := github.KindOf(err)
+	if ok && kind == github.GitHub {
+		if s != nil && s.logger != nil && a != nil {
 			s.logger.Warn("train target checks failed; retrying next tick", "target", a.target, "error", err)
 		}
 		return nil
+	}
+	if ok {
+		return problemFromGitHub(err, "", "")
 	}
 	return err
 }
 
 func applyBreakageFailure(ctx context.Context, s *Service, a *targetActor, repo, head string, client github.Client, evaluation checkEvaluation, now time.Time) error {
-	failing, err := buildTargetFailure(ctx, client, failedCheckInputs(evaluation.Failures))
+	failing, err := buildTargetFailure(ctx, client, failedCheckInputs(evaluation.Failures, nil))
 	if err != nil {
 		return err
 	}
@@ -157,11 +142,11 @@ func applyBreakagePassed(ctx context.Context, s *Service, a *targetActor, repo, 
 				updated.Updated = now
 				return s.store.updateTarget(tx, updated)
 			}
-			since := target.BrokenAt.UTC()
-			var fixedBy int64
-			if target.FixSegmentID != nil {
-				fixedBy = *target.FixSegmentID
+			if target.BrokenHead == "" || target.FixSegmentID == nil || *target.FixSegmentID <= 0 {
+				return nil
 			}
+			since := target.BrokenAt.UTC()
+			fixedBy := *target.FixSegmentID
 			updated := target
 			updated.BrokenAt = nil
 			updated.BrokenHead = ""
