@@ -104,8 +104,12 @@ func TestRoutesRegisteredRoutesMatchSpec(t *testing.T) {
 		{trainStatusOperation, http.MethodGet, "/api/v1/trains/:target/status"},
 		{trainSubmitOperation, http.MethodPost, "/api/v1/trains/submit"},
 		{trainCancelOperation, http.MethodPost, "/api/v1/trains/segments/:id/cancel"},
+		{trainRetryOperation, http.MethodPost, "/api/v1/trains/segments/:id/retry"},
+		{trainAcceptOperation, http.MethodPost, "/api/v1/trains/segments/:id/accept"},
 		{trainEventsOperation, http.MethodGet, "/api/v1/trains/:target/events"},
 		{trainWatchOperation, http.MethodGet, "/api/v1/trains/:target/watch"},
+		{trainReportOperation, http.MethodGet, "/api/v1/trains/:target/report"},
+		{trainSyncOperation, http.MethodPost, "/api/v1/trains/:target/sync"},
 		{trainPauseOperation, http.MethodPost, "/api/v1/trains/:target/pause"},
 		{trainResumeOperation, http.MethodPost, "/api/v1/trains/:target/resume"},
 		{trainConfigOperation, http.MethodGet, "/api/v1/trains/config"},
@@ -189,8 +193,8 @@ func TestRoutesModuleInitRegistersRoutes(t *testing.T) {
 		if err := mod.Init(ctx, reg, &Service{}); err != nil {
 			t.Fatalf("Init() error = %v", err)
 		}
-		if len(ep.routes) != 8 {
-			t.Errorf("Init() registered %d routes, want 8: %v", len(ep.routes), integrationRouteKeys(ep.routes))
+		if len(ep.routes) != 12 {
+			t.Errorf("Init() registered %d routes, want 12: %v", len(ep.routes), integrationRouteKeys(ep.routes))
 		}
 	})
 
@@ -1371,6 +1375,20 @@ func TestIntegrationProblemResponses(t *testing.T) {
 		malformed.expectStatus(t, http.StatusBadRequest)
 		doc = malformed.problem(t)
 		integrationProblemString(t, doc, "type", problem.ProblemTypePrefix+errorCodeInvalidRequest)
+
+		for _, endpoint := range []string{
+			"/api/v1/trains/submit",
+			"/api/v1/trains/segments/1/cancel",
+			"/api/v1/trains/segments/1/retry",
+			"/api/v1/trains/segments/1/accept",
+			"/api/v1/trains/main/pause",
+			"/api/v1/trains/main/resume",
+		} {
+			unsupported := h.request(t, http.MethodPost, endpoint, []byte(`{}`), "text/plain")
+			unsupported.expectStatus(t, http.StatusUnsupportedMediaType)
+			doc = unsupported.problem(t)
+			integrationProblemString(t, doc, "type", "about:blank")
+		}
 
 		unknownMember := h.request(t, http.MethodPost, "/api/v1/trains/submit",
 			[]byte(`{"target":"main","branch":"b","head":"h","base":"b","requested_by":"dev","extra":true}`), "application/json")

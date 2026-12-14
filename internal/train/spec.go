@@ -58,11 +58,11 @@ func jsonSuccess(description string) speedhttp.Response {
 }
 
 func baseProblem(status int, description string) speedhttp.Response {
-	return speedhttp.ProblemResponse(status, description)
+	return problem.Response(status, description, nil)
 }
 
 func invalidRequest(description string) speedhttp.Response {
-	return speedhttp.ProblemResponseOf(http.StatusBadRequest, description, problemTypeInvalidRequest)
+	return problem.Response(http.StatusBadRequest, description, nil, problemTypeInvalidRequest)
 }
 
 func invalidRequestTarget(description string) speedhttp.Response {
@@ -98,7 +98,16 @@ func githubError() speedhttp.Response {
 }
 
 func rateLimited() speedhttp.Response {
-	return baseProblem(http.StatusServiceUnavailable, "GitHub rate limit is exhausted; retry after the reset")
+	response := baseProblem(http.StatusServiceUnavailable, "GitHub rate limit is exhausted; retry after the reset")
+	response.Headers = []speedhttp.Header{{
+		Name:        "Retry-After",
+		Description: "The number of seconds to wait before retrying after the GitHub rate limit resets",
+	}}
+	return response
+}
+
+func unsupportedMediaType() speedhttp.Response {
+	return baseProblem(http.StatusUnsupportedMediaType, "The request Content-Type must be application/json")
 }
 
 func internalError() speedhttp.Response {
@@ -138,6 +147,7 @@ var (
 			invalidRequestTarget("A field is missing or invalid, the branch prefix is wrong, or the target is not allowed"),
 			notFound("The target or the segment branch does not exist remotely"),
 			conflict("A conflict or invalid-state refusal: stale base, invalid insert point, non-linear history, branch in flight, capacity, max_targets, paused target or broken target"),
+			unsupportedMediaType(),
 			internalError(),
 			githubError(),
 			rateLimited(),
@@ -155,9 +165,10 @@ var (
 		jsonBody("The cancellation reason and the required requested_by identifier."),
 		[]speedhttp.Response{
 			jsonSuccess("The voided segments, the rolled-back next_base and the latest cursor"),
-			invalidRequest("The reason or requested_by is missing, malformed or too long"),
+			invalidRequest("The reason or requested_by is missing, malformed or too long, or the segment id is not an integer"),
 			notFound("The segment does not exist"),
 			baseProblem(http.StatusConflict, "The segment has already landed or been voided"),
+			unsupportedMediaType(),
 			internalError(),
 		},
 		speedhttp.Public(),
@@ -173,9 +184,10 @@ var (
 		jsonBody("The required requested_by identifier."),
 		[]speedhttp.Response{
 			jsonSuccess("The segment state after accepting the retry and the latest cursor"),
-			invalidRequest("The requested_by field is missing, malformed or too long"),
+			invalidRequest("The requested_by field is missing, malformed or too long, or the segment id is not an integer"),
 			notFound("The segment does not exist"),
 			baseProblem(http.StatusConflict, "The segment is not in a retryable state"),
+			unsupportedMediaType(),
 			internalError(),
 		},
 		speedhttp.Public(),
@@ -191,9 +203,10 @@ var (
 		jsonBody("The acceptance reason and the required requested_by identifier."),
 		[]speedhttp.Response{
 			jsonSuccess("The segment state after accepting the failure and the latest cursor"),
-			invalidRequest("The requested_by or reason is missing, malformed or too long"),
+			invalidRequest("The requested_by or reason is missing, malformed or too long, or the segment id is not an integer"),
 			notFound("The segment does not exist"),
 			baseProblem(http.StatusConflict, "The segment is not in the failed state"),
+			unsupportedMediaType(),
 			internalError(),
 		},
 		speedhttp.Public(),
@@ -291,6 +304,7 @@ var (
 			jsonSuccess("The paused state, start time and reason"),
 			invalidRequestTarget("The target is not allowed, or the reason or requested_by is missing or too long"),
 			notFound("The target is not registered or is invalid"),
+			unsupportedMediaType(),
 			internalError(),
 		},
 		speedhttp.Public(),
@@ -309,6 +323,7 @@ var (
 			invalidRequestTarget("The target is not allowed, requested_by is missing, or the optional reason is too long"),
 			notFound("The target is not registered or is invalid"),
 			baseProblem(http.StatusConflict, "The target is not paused"),
+			unsupportedMediaType(),
 			internalError(),
 		},
 		speedhttp.Public(),

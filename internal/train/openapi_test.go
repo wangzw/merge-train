@@ -339,16 +339,16 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 
 	responseRefs := map[string]map[string]string{
 		"train.status": {"200": "StatusResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "500": "Problem", "502": "Problem", "503": "Problem"},
-		"train.submit": {"200": "SubmitResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "500": "Problem", "502": "Problem", "503": "Problem"},
-		"train.cancel": {"200": "CancelResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "500": "Problem"},
-		"train.retry":  {"200": "RetryResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "500": "Problem"},
-		"train.accept": {"200": "AcceptResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "500": "Problem"},
+		"train.submit": {"200": "SubmitResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "415": "Problem", "500": "Problem", "502": "Problem", "503": "Problem"},
+		"train.cancel": {"200": "CancelResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
+		"train.retry":  {"200": "RetryResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
+		"train.accept": {"200": "AcceptResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.events": {"200": "EventsResponse", "400": "EventsInvalidRequestErrorBody", "404": "Problem", "410": "CursorExpiredErrorBody", "500": "Problem"},
 		"train.watch":  {"400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "500": "Problem", "502": "Problem", "503": "Problem"},
 		"train.report": {"200": "ReportResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "500": "Problem"},
 		"train.sync":   {"200": "SyncResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "Problem", "500": "Problem", "502": "Problem", "503": "Problem", "504": "Problem"},
-		"train.pause":  {"200": "PauseResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "413": "Problem", "500": "Problem"},
-		"train.resume": {"200": "ResumeResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "Problem", "413": "Problem", "500": "Problem"},
+		"train.pause":  {"200": "PauseResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
+		"train.resume": {"200": "ResumeResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.config": {"200": "ConfigResponse", "500": "Problem"},
 	}
 	for id, refs := range responseRefs {

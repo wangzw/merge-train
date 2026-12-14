@@ -2,14 +2,9 @@ package train
 
 import (
 	"context"
-	"strings"
 
 	speedhttp "github.com/vislake/speed/pkg/http"
 )
-
-func decodeTargetPath(raw string) string {
-	return strings.ReplaceAll(raw, "~", "/")
-}
 
 func registerOperation[In, Out any](
 	ep speedhttp.Endpoint,
@@ -21,30 +16,17 @@ func registerOperation[In, Out any](
 }
 
 func registerRoutes(ep speedhttp.Endpoint, spec speedhttp.Spec, svc *Service) {
-	registerOperation(ep, spec, trainStatusOperation, func(ctx context.Context, in StatusRequest) (StatusResponse, error) {
-		in.Target = decodeTargetPath(in.Target)
-		return svc.Status(ctx, in)
-	})
-	registerOperation(ep, spec, trainSubmitOperation, func(ctx context.Context, in SubmitRequest) (SubmitResponse, error) {
-		return svc.Submit(ctx, in)
-	})
-	registerOperation(ep, spec, trainCancelOperation, func(ctx context.Context, in CancelRequest) (CancelResponse, error) {
-		return svc.Cancel(ctx, in)
-	})
-	registerOperation(ep, spec, trainEventsOperation, func(ctx context.Context, in EventsRequest) (EventsResponse, error) {
-		in.Target = decodeTargetPath(in.Target)
-		return svc.Events(ctx, in)
-	})
+	ops := httpOperations{svc: svc}
+	registerOperation(ep, spec, trainStatusOperation, ops.status)
+	registerOperation(ep, spec, trainSubmitOperation, ops.submit)
+	registerOperation(ep, spec, trainCancelOperation, ops.cancel)
+	registerOperation(ep, spec, trainRetryOperation, ops.retry)
+	registerOperation(ep, spec, trainAcceptOperation, ops.accept)
+	registerOperation(ep, spec, trainEventsOperation, ops.events)
 	ep.Route(trainWatchOperation.Method, spec.ResolvePath(trainWatchOperation.Path), newWatchHandler(svc))
-	registerOperation(ep, spec, trainPauseOperation, func(ctx context.Context, in PauseRequest) (PauseResponse, error) {
-		in.Target = decodeTargetPath(in.Target)
-		return svc.Pause(ctx, in)
-	})
-	registerOperation(ep, spec, trainResumeOperation, func(ctx context.Context, in ResumeRequest) (ResumeResponse, error) {
-		in.Target = decodeTargetPath(in.Target)
-		return svc.Resume(ctx, in)
-	})
-	registerOperation(ep, spec, trainConfigOperation, func(ctx context.Context, _ struct{}) (ConfigResponse, error) {
-		return svc.Config(ctx)
-	})
+	registerOperation(ep, spec, trainReportOperation, ops.report)
+	registerOperation(ep, spec, trainSyncOperation, ops.sync)
+	registerOperation(ep, spec, trainPauseOperation, ops.pause)
+	registerOperation(ep, spec, trainResumeOperation, ops.resume)
+	registerOperation(ep, spec, trainConfigOperation, ops.config)
 }

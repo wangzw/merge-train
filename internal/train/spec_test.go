@@ -30,16 +30,16 @@ type specOperationExpectation struct {
 func TestSpecDeclaresOperationsAndAnnotations(t *testing.T) {
 	expected := map[string]specOperationExpectation{
 		"train.status": {http.MethodGet, pathStatus, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.submit": {http.MethodPost, pathSubmit, []int{200, 400, 404, 409, 500, 502, 503}, false, true, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 500}, false, true, false, nil, nil, nil},
-		"train.retry":  {http.MethodPost, pathRetry, []int{200, 400, 404, 409, 500}, false, false, false, nil, nil, nil},
-		"train.accept": {http.MethodPost, pathAccept, []int{200, 400, 404, 409, 500}, false, false, false, nil, nil, nil},
+		"train.submit": {http.MethodPost, pathSubmit, []int{200, 400, 404, 409, 415, 500, 502, 503}, false, true, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
+		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 415, 500}, false, true, false, nil, nil, nil},
+		"train.retry":  {http.MethodPost, pathRetry, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
+		"train.accept": {http.MethodPost, pathAccept, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
 		"train.events": {http.MethodGet, pathEvents, []int{200, 400, 404, 410, 500}, true, false, true, EventsInvalidRequestErrorBody{}, nil, CursorExpiredErrorBody{}},
 		"train.watch":  {http.MethodGet, pathWatch, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
 		"train.report": {http.MethodGet, pathReport, []int{200, 400, 404, 500}, true, false, true, InvalidRequestErrorBody{}, nil, nil},
 		"train.sync":   {http.MethodPost, pathSync, []int{200, 400, 404, 409, 500, 502, 503, 504}, false, false, true, InvalidRequestErrorBody{}, nil, nil},
-		"train.pause":  {http.MethodPost, pathPause, []int{200, 400, 404, 500}, false, false, true, InvalidRequestErrorBody{}, nil, nil},
-		"train.resume": {http.MethodPost, pathResume, []int{200, 400, 404, 409, 500}, false, false, false, InvalidRequestErrorBody{}, nil, nil},
+		"train.pause":  {http.MethodPost, pathPause, []int{200, 400, 404, 415, 500}, false, false, true, InvalidRequestErrorBody{}, nil, nil},
+		"train.resume": {http.MethodPost, pathResume, []int{200, 400, 404, 409, 415, 500}, false, false, false, InvalidRequestErrorBody{}, nil, nil},
 		"train.config": {http.MethodGet, pathConfig, []int{200, 500}, true, false, true, nil, nil, nil},
 	}
 	if len(trainOperations) != len(expected) {

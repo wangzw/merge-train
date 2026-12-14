@@ -1604,7 +1604,7 @@
                 }
               }
             },
-            "description": "The requested_by or reason is missing, malformed or too long"
+            "description": "The requested_by or reason is missing, malformed or too long, or the segment id is not an integer"
           },
           "404": {
             "content": {
@@ -1635,6 +1635,16 @@
               }
             },
             "description": "The request body is over the endpoint's limit"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
           },
           "500": {
             "content": {
@@ -1720,7 +1730,7 @@
                 }
               }
             },
-            "description": "The reason or requested_by is missing, malformed or too long"
+            "description": "The reason or requested_by is missing, malformed or too long, or the segment id is not an integer"
           },
           "404": {
             "content": {
@@ -1751,6 +1761,16 @@
               }
             },
             "description": "The request body is over the endpoint's limit"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
           },
           "500": {
             "content": {
@@ -1831,7 +1851,7 @@
                 }
               }
             },
-            "description": "The requested_by field is missing, malformed or too long"
+            "description": "The requested_by field is missing, malformed or too long, or the segment id is not an integer"
           },
           "404": {
             "content": {
@@ -1862,6 +1882,16 @@
               }
             },
             "description": "The request body is over the endpoint's limit"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
           },
           "500": {
             "content": {
@@ -1998,6 +2028,16 @@
             },
             "description": "The request body is over the endpoint's limit"
           },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
+          },
           "500": {
             "content": {
               "application/problem+json": {
@@ -2026,7 +2066,15 @@
                 }
               }
             },
-            "description": "GitHub rate limit is exhausted; retry after the reset"
+            "description": "GitHub rate limit is exhausted; retry after the reset",
+            "headers": {
+              "Retry-After": {
+                "description": "The number of seconds to wait before retrying after the GitHub rate limit resets",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [],
@@ -2234,6 +2282,16 @@
             },
             "description": "The request body is over the endpoint's limit"
           },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
+          },
           "500": {
             "content": {
               "application/problem+json": {
@@ -2433,6 +2491,16 @@
             },
             "description": "The request body is over the endpoint's limit"
           },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request Content-Type must be application/json"
+          },
           "500": {
             "content": {
               "application/problem+json": {
@@ -2540,7 +2608,15 @@
                 }
               }
             },
-            "description": "GitHub rate limit is exhausted; retry after the reset"
+            "description": "GitHub rate limit is exhausted; retry after the reset",
+            "headers": {
+              "Retry-After": {
+                "description": "The number of seconds to wait before retrying after the GitHub rate limit resets",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [],
@@ -2639,7 +2715,15 @@
                 }
               }
             },
-            "description": "GitHub rate limit is exhausted; retry after the reset"
+            "description": "GitHub rate limit is exhausted; retry after the reset",
+            "headers": {
+              "Retry-After": {
+                "description": "The number of seconds to wait before retrying after the GitHub rate limit resets",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "504": {
             "content": {
@@ -2752,7 +2836,15 @@
                 }
               }
             },
-            "description": "GitHub rate limit is exhausted; retry after the reset"
+            "description": "GitHub rate limit is exhausted; retry after the reset",
+            "headers": {
+              "Retry-After": {
+                "description": "The number of seconds to wait before retrying after the GitHub rate limit resets",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [],
