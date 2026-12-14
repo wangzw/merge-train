@@ -48,6 +48,7 @@ type Service struct {
 	githubFactory github.Factory
 
 	extensions        []backgroundService
+	startedExtensions []backgroundService
 	tickExtension     tickExtension
 	statusSource      statusSource
 	extensionsStarted bool
@@ -61,6 +62,7 @@ type Service struct {
 	regLocks        map[string]*targetRegistrationLock
 	reservedTargets map[string]struct{}
 	activity        atomic.Uint64
+	scheduleMu      sync.Mutex
 	mu              sync.Mutex
 	lifecycleMu     sync.Mutex
 	actors          map[string]*targetActor
@@ -109,6 +111,7 @@ func New(opts Options) (*Service, error) {
 
 	if opts.GitHub != nil {
 		svc.githubClient = opts.GitHub
+		svc.wireRuntime()
 		return svc, nil
 	}
 
@@ -130,7 +133,39 @@ func New(opts Options) (*Service, error) {
 		return nil, err
 	}
 	svc.githubFactory = factory
+	svc.wireRuntime()
 	return svc, nil
+}
+
+func (s *Service) wireRuntime() {
+	if s == nil {
+		return
+	}
+	arb := newArbiter(s.cfg.SelfHostedLabels, s.cfg.MaxConcurrentJobs)
+	act := newActionExecutor(s)
+	act.Register(actionKindCreateCheckRequest, createCheckRequestHandler(s, arb))
+	registerLandHandler(s, act)
+	registerRerunFailedJobsHandler(s, act)
+
+	hook := &postCommitHooks{arb: arb, act: act}
+	s.arb = arb
+	s.act = act
+	s.voidSegmentHook = hook
+	s.pendingActionHook = hook
+	s.targetMissingHook = hook
+	s.tickExtension = &pipelineDeps{
+		svc:            s,
+		arb:            arb,
+		act:            act,
+		repoRoot:       s.repoRoot,
+		failureTimeout: s.cfg.FailureTimeout,
+	}
+	s.statusSource = &serviceStatusSource{svc: s}
+	s.extensions = []backgroundService{
+		newCleanupLoop(s),
+		act,
+		newCapacityPoller(s, arb),
+	}
 }
 
 func (s *Service) githubFor(target string) github.Client {

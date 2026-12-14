@@ -130,10 +130,7 @@ func (s *Service) statusSnapshot(target string) (StatusResponse, error) {
 		}
 	}
 
-	src := s.statusSource
-	if src == nil {
-		src = defaultStatusSource{cfg: s.cfg}
-	}
+	src := s.resolveStatusSource()
 	targetInfo := src.TargetRuntime(row)
 	resources := src.Resources(target)
 	if resources == nil {

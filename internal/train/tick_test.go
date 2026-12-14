@@ -278,6 +278,7 @@ func TestTickTargetMissing(t *testing.T) {
 		signal := actor.eventSignal()
 		ext := &recordingTickExtension{}
 		env.svc.tickExtension = ext
+		env.svc.pendingActionHook = nil
 		env.gh.removeBranch("main")
 
 		if err := env.svc.TickNow(ctx, "main"); err != nil {
@@ -799,6 +800,7 @@ func TestTickTargetExternalChange(t *testing.T) {
 		signal := actor.eventSignal()
 		ext := &recordingTickExtension{}
 		env.svc.tickExtension = ext
+		env.svc.pendingActionHook = nil
 		env.gh.setBranch("main", "new-head")
 
 		if err := env.svc.TickNow(ctx, "main"); err != nil {
@@ -1492,6 +1494,7 @@ func TestTickTargetMissingCleanupHook(t *testing.T) {
 			return nil
 		}
 		env.svc.targetMissingHook = cleanup
+		env.svc.pendingActionHook = nil
 
 		err := env.svc.TickNow(context.Background(), "main")
 		if !errors.Is(err, hookErr) {
@@ -1980,14 +1983,14 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 		return "periodic-head", nil, true
 	})
 
-	env.clk.waitForAfter(t)
+	waitForClockTimerCount(t, env.clk, 3)
 	env.clk.Advance(env.cfg.PollInterval)
 	select {
 	case <-firstCall:
 	case <-time.After(2 * time.Second):
 		t.Fatal("periodic tick did not call BranchHead")
 	}
-	env.clk.waitForAfter(t)
+	waitForClockTimerCount(t, env.clk, 3)
 	row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
 	if row.TargetHead != "" || row.ObservedAt != nil || row.InvalidAt != nil {
 		t.Errorf("failed periodic tick changed target: %+v", row)
@@ -2005,7 +2008,7 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("periodic retry did not call BranchHead")
 	}
-	env.clk.waitForAfter(t)
+	waitForClockTimerCount(t, env.clk, 3)
 	row, _, _ = env.svc.store.targetByKey(env.db, env.repo, "main")
 	wantObserved := supportTestTime.Add(2 * env.cfg.PollInterval)
 	if row.TargetHead != "periodic-head" || row.NextBase != "periodic-head" || row.LastLandedHead != "periodic-head" {

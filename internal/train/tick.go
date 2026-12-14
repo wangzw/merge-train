@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"time"
 
 	"gorm.io/gorm"
+
+	"github.com/wangzw/merge-train/internal/metrics"
 )
+
+const tickDurationMetricName = "merge_train_tick_duration_seconds"
 
 func (a *targetActor) tick(ctx context.Context) error {
 	if ctx == nil {
@@ -28,6 +33,8 @@ func (a *targetActor) tick(ctx context.Context) error {
 	if row.InvalidAt != nil {
 		return nil
 	}
+	start := a.s.clock.Now()
+	defer a.s.recordTickDuration(a.target, start)
 	gh := a.s.githubFor(a.target)
 	if gh == nil {
 		return newProblemError(http.StatusBadGateway, errorCodeGitHubError, "GitHub request failed", "GitHub client is not configured", nil, nil)
@@ -47,8 +54,14 @@ func (a *targetActor) tick(ctx context.Context) error {
 	if !targetHasBaseline(row) {
 		return a.tickTargetInitialize(ctx, head, now)
 	}
-	if head != row.LastLandedHead && !a.isLandingHead(head) {
-		return a.tickTargetExternal(ctx, head, now)
+	if head != row.LastLandedHead {
+		landing, err := a.landingExpected(head)
+		if err != nil {
+			return err
+		}
+		if !landing {
+			return a.tickTargetExternal(ctx, head, now)
+		}
 	}
 
 	open, err := a.s.store.openSegments(a.s.db, a.repo, a.target)
@@ -74,6 +87,21 @@ func (a *targetActor) tick(ctx context.Context) error {
 		}
 	}
 	return a.tickTargetBranches(ctx, head, mismatchID, now)
+}
+
+func (s *Service) recordTickDuration(target string, start time.Time) {
+	if s == nil || s.recorder == nil || target == "" {
+		return
+	}
+	end := time.Now()
+	if s.clock != nil {
+		end = s.clock.Now()
+	}
+	seconds := end.Sub(start).Seconds()
+	if seconds < 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		seconds = 0
+	}
+	s.recorder.RecordHistogram(tickDurationMetricName, metrics.Labels{"target": target}, seconds)
 }
 
 func (a *targetActor) committedTickState(now time.Time) (*tickState, error) {

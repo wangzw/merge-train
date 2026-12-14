@@ -88,19 +88,24 @@ func (s *Service) Start(ctx context.Context) error {
 		startedExts = append(startedExts, ext)
 	}
 
+	s.bootstrapRuntime(ctx)
+
 	runCtx, cancel := context.WithCancel(ctx)
 	tickDone := make(chan struct{})
+	tickerReady := make(chan struct{})
 	s.mu.Lock()
 	s.tickCancel = cancel
 	s.tickDone = tickDone
+	s.startedExtensions = append([]backgroundService(nil), startedExts...)
 	s.extensionsStarted = len(startedExts) > 0
 	s.started = true
 	s.mu.Unlock()
 
 	go func() {
 		defer close(tickDone)
-		s.tickerLoop(runCtx)
+		s.tickerLoop(runCtx, tickerReady)
 	}()
+	<-tickerReady
 	return nil
 }
 
@@ -118,6 +123,9 @@ func (s *Service) Stop(ctx context.Context) error {
 	started := s.started
 	extStarted := s.extensionsStarted
 	exts := append([]backgroundService(nil), s.extensions...)
+	if len(s.startedExtensions) > 0 {
+		exts = append([]backgroundService(nil), s.startedExtensions...)
+	}
 	cancel := s.tickCancel
 	tickDone := s.tickDone
 	s.mu.Unlock()
@@ -181,6 +189,7 @@ func (s *Service) Stop(ctx context.Context) error {
 	s.actors = make(map[string]*targetActor)
 	s.retiring = nil
 	s.started = false
+	s.startedExtensions = nil
 	s.extensionsStarted = false
 	s.tickCancel = nil
 	s.tickDone = nil
@@ -221,6 +230,16 @@ func (s *Service) WaitIdle(ctx context.Context) error {
 			}
 		}
 		if allIdle {
+			if !s.arbiterQueueEmpty() {
+				timer := time.NewTimer(time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				}
+				continue
+			}
 			if s.activity.Load() == before {
 				return nil
 			}
@@ -300,16 +319,24 @@ func (s *Service) TickNow(ctx context.Context, target string) error {
 	return err
 }
 
-func (s *Service) tickerLoop(ctx context.Context) {
+func (s *Service) tickerLoop(ctx context.Context, ready chan<- struct{}) {
 	interval := s.cfg.PollInterval
 	if interval <= 0 {
 		interval = defaultPollInterval
 	}
+	first := true
 	for {
+		timer := s.clock.After(interval)
+		if first {
+			first = false
+			if ready != nil {
+				close(ready)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-s.clock.After(interval):
+		case <-timer:
 		}
 		s.periodicTick(ctx)
 	}
