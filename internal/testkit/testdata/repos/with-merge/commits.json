@@ -1,0 +1,37 @@
+{
+  "description": "main history with a merge commit from a feature branch",
+  "default_branch": "main",
+  "operations": [
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "README.md": "# merge-train fixture\n",
+        "src/app.txt": "v1\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "feature",
+      "files": {
+        "feature.txt": "feature change\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "src/app.txt": "v2\n"
+      }
+    },
+    {
+      "kind": "merge",
+      "branch": "feature",
+      "into": "main"
+    }
+  ],
+  "expected_heads": {
+    "main": "3e7ccbbfc291bd94e04017995a488a502a62019a",
+    "feature": "aff4f26a1b4554e467ce41a287c49493193b0a2d"
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "host": {
+    "backup-keep": 5,
+    "daemon": "none",
+    "mcp-client-name": "merge-train"
+  },
+  "log": {
+    "level": "info",
+    "outputs": [
+      {
+        "to": "file",
+        "format": "json",
+        "path": ".merge-train/logs/daemon.log",
+        "max-size-mb": 100,
+        "max-files": 10,
+        "max-age-days": 30
+      }
+    ]
+  },
+  "http": {
+    "listeners": {
+      "loopback": {
+        "address": "__LISTEN_ADDR__",
+        "drain-timeout": "40s",
+        "write-timeout": "0s"
+      }
+    },
+    "endpoints": {
+      "api": {
+        "listener": "loopback",
+        "prefixes": [
+          "/api",
+          "/mcp"
+        ],
+        "max-body-bytes": 1048576
+      },
+      "ops": {
+        "listener": "loopback",
+        "prefixes": [
+          "/health",
+          "/ready",
+          "/openapi.json"
+        ]
+      }
+    }
+  },
+  "ops": {
+    "endpoint": "ops"
+  },
+  "mcp": {
+    "max-result-bytes": 1048576,
+    "max-event-bytes": 1048576,
+    "servers": {
+      "train": {
+        "endpoint": "api",
+        "path": "/mcp/train"
+      }
+    }
+  },
+  "db": {
+    "sqlite": {
+      "dsn": "file:.merge-train/state.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+    }
+  },
+  "github": {
+    "owner": "example",
+    "repo": "project",
+    "base-url": "__GITHUB_BASE_URL__"
+  },
+  "observe": {
+    "train_endpoint": "api",
+    "page_size": 200,
+    "report_window": "24h",
+    "metrics": true,
+    "metrics_timeout": "2s"
+  },
+  "train": {
+    "default_target": "main",
+    "allowed_targets": [
+      "main",
+      "integ/*"
+    ],
+    "train_capacity": 8,
+    "poll_interval": "20s",
+    "failure_timeout": "30m"
+  }
+}

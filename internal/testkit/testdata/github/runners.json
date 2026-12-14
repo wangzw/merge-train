@@ -1,0 +1,32 @@
+[
+  {
+    "id": 1,
+    "name": "linux-1",
+    "status": "online",
+    "busy": false,
+    "labels": [
+      "self-hosted",
+      "linux"
+    ]
+  },
+  {
+    "id": 2,
+    "name": "linux-2",
+    "status": "online",
+    "busy": true,
+    "labels": [
+      "self-hosted",
+      "linux"
+    ]
+  },
+  {
+    "id": 3,
+    "name": "macos-1",
+    "status": "offline",
+    "busy": false,
+    "labels": [
+      "self-hosted",
+      "macos"
+    ]
+  }
+]

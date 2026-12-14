@@ -1,0 +1,17 @@
+[
+  {
+    "id": 1001,
+    "name": "unit",
+    "status": "completed",
+    "conclusion": "success",
+    "app_id": 15368,
+    "check_suite_id": 2001,
+    "started_at": "2026-01-01T00:00:00Z",
+    "completed_at": "2026-01-01T00:02:00Z",
+    "details_url": "https://github.example/actions/runs/3001",
+    "output": {
+      "title": "unit passed",
+      "summary": "All unit tests passed."
+    }
+  }
+]

@@ -1,0 +1,38 @@
+{
+  "description": "main and feature branches diverging from a common ancestor",
+  "default_branch": "main",
+  "operations": [
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "README.md": "# merge-train fixture\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "src/app.txt": "shared\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "feature",
+      "files": {
+        "feature.txt": "feature branch\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "main.txt": "main branch\n"
+      }
+    }
+  ],
+  "expected_heads": {
+    "main": "0c1a29bde765d76467d455d90b216a45cc1de8a4",
+    "feature": "1f5df6ca52bd9398bc1a3ef40b0b94c24cb4f88f"
+  }
+}

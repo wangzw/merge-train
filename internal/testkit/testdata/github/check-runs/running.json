@@ -1,0 +1,16 @@
+[
+  {
+    "id": 1003,
+    "name": "unit",
+    "status": "in_progress",
+    "conclusion": "",
+    "app_id": 15368,
+    "check_suite_id": 2003,
+    "started_at": "2026-01-01T00:00:00Z",
+    "details_url": "https://github.example/actions/runs/3003",
+    "output": {
+      "title": "unit running",
+      "summary": "Running unit tests."
+    }
+  }
+]

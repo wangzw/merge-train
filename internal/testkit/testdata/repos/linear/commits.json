@@ -1,0 +1,25 @@
+{
+  "description": "linear main history without merge commits",
+  "default_branch": "main",
+  "operations": [
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "README.md": "# merge-train fixture\n",
+        "src/app.txt": "v1\n"
+      }
+    },
+    {
+      "kind": "commit",
+      "branch": "main",
+      "files": {
+        "docs/notes.txt": "linear history\n",
+        "src/app.txt": "v2\n"
+      }
+    }
+  ],
+  "expected_heads": {
+    "main": "d5e461ab982d43586a94c134696e200468bf0eca"
+  }
+}

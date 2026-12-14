@@ -1,0 +1,17 @@
+[
+  {
+    "id": 1002,
+    "name": "unit",
+    "status": "completed",
+    "conclusion": "failure",
+    "app_id": 15368,
+    "check_suite_id": 2002,
+    "started_at": "2026-01-01T00:00:00Z",
+    "completed_at": "2026-01-01T00:01:30Z",
+    "details_url": "https://github.example/actions/runs/3002",
+    "output": {
+      "title": "unit failed",
+      "summary": "TestExample failed."
+    }
+  }
+]
