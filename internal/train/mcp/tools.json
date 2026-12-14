@@ -1,0 +1,1981 @@
+{
+  "tools": [
+    {
+      "name": "train.config",
+      "title": "Read the effective train configuration and target sources",
+      "description": "Returns the effective non-secret train configuration, duration strings, hosted concurrency limit, self-hosted labels, and each registered target marked configured or implicit in stable display order. GitHub credentials and coordinates are never included. It reads only configuration and SQLite and performs no GitHub call. Returns 500 for an unexpected internal error.",
+      "method": "GET",
+      "path": "/trains/config",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "TargetConfig": {
+            "properties": {
+              "name": {
+                "description": "Target branch name.",
+                "type": "string"
+              },
+              "source": {
+                "description": "configured for a literal allowed pattern, implicit for an auto-registered target.",
+                "enum": [
+                  "configured",
+                  "implicit"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "source"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "allowed_targets": {
+            "description": "Configured allowed target patterns.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cleanup_interval": {
+            "description": "Retention cleanup interval.",
+            "type": "string"
+          },
+          "default_target": {
+            "description": "Configured default target.",
+            "type": "string"
+          },
+          "event_retention": {
+            "description": "Retention for events.",
+            "type": "string"
+          },
+          "failure_timeout": {
+            "description": "Wait before voiding an untouched failed segment.",
+            "type": "string"
+          },
+          "history_retention": {
+            "description": "Retention for ended history.",
+            "type": "string"
+          },
+          "max_concurrent_jobs": {
+            "description": "Hosted concurrency limit, or null when unlimited.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "max_targets": {
+            "description": "Maximum registered targets.",
+            "type": "integer"
+          },
+          "poll_interval": {
+            "description": "GitHub poll interval.",
+            "type": "string"
+          },
+          "self_hosted_labels": {
+            "description": "Configured self-hosted runner labels.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "targets": {
+            "description": "Target provenance in display order.",
+            "items": {
+              "$ref": "#/$defs/TargetConfig"
+            },
+            "type": "array"
+          },
+          "train_capacity": {
+            "description": "Maximum open segments per target.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_target",
+          "allowed_targets",
+          "max_targets",
+          "targets",
+          "train_capacity",
+          "poll_interval",
+          "failure_timeout",
+          "max_concurrent_jobs",
+          "self_hosted_labels",
+          "history_retention",
+          "event_retention",
+          "cleanup_interval"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.accept",
+      "title": "Accept a failed merge segment's failure",
+      "description": "Accepts the failure of a failed segment, moves it to passed, records the accepted failure and reason, and appends segment_passed with accepted_failure=true. It updates only SQLite and triggers no GitHub action or rerun. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment is not failed, or 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/segments/{id}/accept",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "description": "Reason for accepting the failure, at most 1024 bytes.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "requested_by"
+            ],
+            "type": "object"
+          },
+          "id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Segment state after accepting the failure.",
+            "enum": [
+              "passed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cursor"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.cancel",
+      "title": "Cancel a merge segment and supersede later segments",
+      "description": "Voids the identified open segment and every later open segment, rolls next_base back to the previous open segment head or the target head, appends one segment_voided event per segment, and queues pending cancel_run and close_check_request actions for affected checks. It does not delete segment branches. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment has already landed or been voided, or 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/segments/{id}/cancel",
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "description": "Reason for cancelling, at most 1024 bytes.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "requested_by"
+            ],
+            "type": "object"
+          },
+          "id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "next_base": {
+            "description": "Next base after rolling back.",
+            "type": "string"
+          },
+          "voided_segments": {
+            "description": "Voided segments in acceptance order.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "voided_segments",
+          "next_base",
+          "cursor"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.retry",
+      "title": "Retry failed checks of a failed merge segment",
+      "description": "Accepts a retry for a failed segment: moves it to checking, appends one segment_retry_requested event and queues rerun_failed_jobs pending actions for the affected workflow runs. GitHub rerun calls are performed asynchronously by the action executor. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, and 409 invalid-state when the segment is not failed, the target is paused, a normal segment runs under breakage, or the failure came only from commit statuses, or 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/segments/{id}/retry",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "requested_by"
+            ],
+            "type": "object"
+          },
+          "id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Segment state after accepting the retry.",
+            "enum": [
+              "checking"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cursor"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.submit",
+      "title": "Submit a merge segment to a target",
+      "description": "Validates and accepts a merge segment, writes the accepted segment, advances next_base and appends segment_accepted. Normal mode requires base to equal next_base; urgent mode inserts after an existing open segment head and voids the later segments through pending cancel_run and close_check_request actions. The service reads GitHub branch heads and the project git repository for validation; it does not wait for checks or landing. An identical open target, branch, head and mode is idempotent. Returns 400 invalid-request, 404 not-found, 409 conflict with next_base, current_target_head, insert_points, actual_head, branch_in_flight, capacity or max_targets, 409 invalid-state when the target is paused or broken, 502 github-error or auth-error, 503 rate-limited, or 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/submit",
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "base": {
+                "description": "Next base in normal mode, or an insert point in urgent mode.",
+                "type": "string"
+              },
+              "branch": {
+                "description": "Remote merge segment branch, starting with train/<target>/.",
+                "type": "string"
+              },
+              "head": {
+                "description": "Merge segment head commit SHA.",
+                "type": "string"
+              },
+              "mode": {
+                "description": "Submission mode; normal is the default.",
+                "enum": [
+                  "normal",
+                  "urgent"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "description": "Required for urgent submissions, at most 1024 bytes.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              },
+              "tag": {
+                "description": "Opaque caller association tag.",
+                "type": "string"
+              },
+              "target": {
+                "description": "Target branch name matching allowed-targets.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "target",
+              "branch",
+              "head",
+              "base",
+              "requested_by"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "position": {
+            "description": "Position among open segments, starting at 1.",
+            "type": "integer"
+          },
+          "segment_id": {
+            "description": "Accepted segment identifier, or the existing segment on an idempotent match.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Current state of the returned segment.",
+            "enum": [
+              "accepted",
+              "checking",
+              "passed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "voided_segments": {
+            "description": "Segments voided by an urgent insert; empty for a normal submission.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "segment_id",
+          "state",
+          "position",
+          "voided_segments",
+          "cursor"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.events",
+      "title": "Read target events after a cursor",
+      "description": "Reads events after since in ascending id order, optionally long-polling up to wait seconds and stopping at until or the current latest cursor. The page is bounded by limit and a 512 KiB encoded byte budget and reports next_cursor and has_more. It reads only SQLite and performs no GitHub call. Returns 400 invalid-request with target and allowed_targets for a disallowed target or latest_cursor for an out-of-range since, 404 not-found when the target is not registered or is invalid, and 410 cursor-expired with oldest_supported_cursor and latest_cursor when since is before retained events, or 500 for an unexpected internal error.",
+      "method": "GET",
+      "path": "/trains/{target}/events",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum events in the page, 1 to 1000; omitted is 200.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Exclusive start cursor; omitted starts at the current latest cursor.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          },
+          "until": {
+            "description": "Inclusive upper cursor bound; omitted reads up to the current latest cursor.",
+            "type": "string"
+          },
+          "wait": {
+            "description": "Long-poll wait in seconds, 0 to 30; omitted is 0.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "Event": {
+            "properties": {
+              "accepted_failure": {
+                "description": "Whether a failure was explicitly accepted.",
+                "type": "boolean"
+              },
+              "at": {
+                "description": "When the event occurred.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "base": {
+                "description": "Segment base commit.",
+                "type": "string"
+              },
+              "branch": {
+                "description": "Segment branch name.",
+                "type": "string"
+              },
+              "by": {
+                "description": "Actor that caused the event.",
+                "type": "string"
+              },
+              "closed_at": {
+                "description": "Breakage close time.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "conclusion": {
+                "description": "Run conclusion.",
+                "type": "string"
+              },
+              "duration_seconds": {
+                "description": "Duration in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "ended_at": {
+                "description": "Run end time.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "failed_jobs": {
+                "description": "Failed job names.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "failed_tests": {
+                "description": "Failed test names.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "failing": {
+                "description": "Failed checks while broken.",
+                "items": {
+                  "$ref": "#/$defs/FailureCheck"
+                },
+                "type": "array"
+              },
+              "failure": {
+                "$ref": "#/$defs/FailureEvidence",
+                "description": "Failure evidence."
+              },
+              "fixed_by": {
+                "$ref": "#/$defs/FixedBy",
+                "description": "Segment that fixed the breakage."
+              },
+              "head": {
+                "description": "Segment head commit.",
+                "type": "string"
+              },
+              "id": {
+                "description": "Event cursor.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "kind": {
+                "description": "Segment kind.",
+                "type": "string"
+              },
+              "landed_at": {
+                "description": "Landing time.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "last_head": {
+                "description": "Last known target head when the target became missing.",
+                "type": "string"
+              },
+              "last_passed": {
+                "description": "Last passing target head.",
+                "type": "string"
+              },
+              "new_head": {
+                "description": "Target head after an external change.",
+                "type": "string"
+              },
+              "next_base": {
+                "description": "Next base after the event.",
+                "type": "string"
+              },
+              "previous_head": {
+                "description": "Target head before an external change.",
+                "type": "string"
+              },
+              "reason": {
+                "description": "Event reason.",
+                "type": "string"
+              },
+              "reason_detail": {
+                "description": "Free-form reason detail.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Caller identifier.",
+                "type": "string"
+              },
+              "run_id": {
+                "description": "Related GitHub run identifier.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "run_ids": {
+                "description": "Related GitHub run identifiers.",
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "run_url": {
+                "description": "Related GitHub run URL.",
+                "type": "string"
+              },
+              "schema_version": {
+                "description": "Event payload schema major version.",
+                "type": "integer"
+              },
+              "segment_id": {
+                "description": "Segment identifier.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "since": {
+                "description": "Start time of a breakage or pause.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "started_at": {
+                "description": "Run start time.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "tag": {
+                "description": "Opaque caller tag.",
+                "type": "string"
+              },
+              "target": {
+                "description": "Target branch name.",
+                "type": "string"
+              },
+              "trigger": {
+                "description": "Run trigger: initial or retry.",
+                "type": "string"
+              },
+              "type": {
+                "description": "Event type.",
+                "type": "string"
+              },
+              "verdict": {
+                "description": "Run verdict.",
+                "type": "string"
+              },
+              "voided_segments": {
+                "description": "Voided segment identifiers.",
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "type",
+              "at",
+              "target",
+              "schema_version"
+            ],
+            "type": "object"
+          },
+          "FailureCheck": {
+            "properties": {
+              "app_id": {
+                "description": "GitHub App identifier; zero when not bound.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "check": {
+                "description": "Check name.",
+                "type": "string"
+              },
+              "conclusion": {
+                "description": "Check conclusion, or null for a commit status.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "job": {
+                "description": "Failed job name, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "log_url": {
+                "description": "Link to the job log, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "run_id": {
+                "description": "GitHub workflow run identifier, or null.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "source": {
+                "description": "Source of the failure.",
+                "enum": [
+                  "check_run",
+                  "commit_status"
+                ],
+                "type": "string"
+              },
+              "state": {
+                "description": "Commit status state, or null for a check run.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "target_url": {
+                "description": "Link to the commit status target, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "tests": {
+                "description": "Failed test names extracted from the job log.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "check",
+              "app_id",
+              "source",
+              "run_id",
+              "job",
+              "tests",
+              "conclusion",
+              "state",
+              "log_url",
+              "target_url"
+            ],
+            "type": "object"
+          },
+          "FailureEvidence": {
+            "properties": {
+              "attempts": {
+                "description": "Number of check attempts observed.",
+                "type": "integer"
+              },
+              "checks": {
+                "description": "Failed required checks.",
+                "items": {
+                  "$ref": "#/$defs/FailureCheck"
+                },
+                "type": "array"
+              },
+              "diff_file_count": {
+                "description": "Total changed files before capping.",
+                "type": "integer"
+              },
+              "diff_files": {
+                "description": "Changed files relative to base, capped for events.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "checks",
+              "diff_files",
+              "diff_file_count",
+              "attempts"
+            ],
+            "type": "object"
+          },
+          "FixedBy": {
+            "properties": {
+              "head": {
+                "description": "Target head after the fix landed.",
+                "type": "string"
+              },
+              "segment_id": {
+                "description": "Segment that landed the fix.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "segment_id",
+              "head"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "events": {
+            "description": "Events after the requested cursor in ascending id order.",
+            "items": {
+              "$ref": "#/$defs/Event"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "description": "Whether more matching events remain after next_cursor.",
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "Cursor of the last returned event, or the requested since when empty.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.pause",
+      "title": "Pause a target's intake and scheduling",
+      "description": "Stops accepting new segments including urgent ones and stops starting checks and landing passed segments; checks already running continue. The first pause writes the paused state and appends target_paused; pausing an already paused target is idempotent and returns the existing state, since and reason without another event. It updates only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid fields, 404 not-found when the target is not registered or is invalid, and 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/{target}/pause",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "description": "Reason for pausing, at most 1024 bytes.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "reason",
+              "requested_by"
+            ],
+            "type": "object"
+          },
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "reason": {
+            "description": "Reason of the pause.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the pause started.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "description": "Paused state.",
+            "enum": [
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "since",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.report",
+      "title": "Read target history and performance metrics",
+      "description": "Returns landed and voided segment history, check statistics, first-pass and landing rates, breakages, retry and urgent-insert counts, fixed report histograms and per-check job timings for the requested window. The window defaults to the last 30 days; limit caps each list and has_more reports truncation while aggregates cover the full window. Reads only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid since or limit, 404 not-found when the target does not exist, and 500 for an unexpected internal error.",
+      "method": "GET",
+      "path": "/trains/{target}/report",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "description": "Maximum entries per list, 1 to 1000; omitted is 200.",
+            "type": "string"
+          },
+          "since": {
+            "description": "Window start as an RFC3339 time; omitted defaults to 30 days before now.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "FailureCheck": {
+            "properties": {
+              "app_id": {
+                "description": "GitHub App identifier; zero when not bound.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "check": {
+                "description": "Check name.",
+                "type": "string"
+              },
+              "conclusion": {
+                "description": "Check conclusion, or null for a commit status.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "job": {
+                "description": "Failed job name, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "log_url": {
+                "description": "Link to the job log, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "run_id": {
+                "description": "GitHub workflow run identifier, or null.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "source": {
+                "description": "Source of the failure.",
+                "enum": [
+                  "check_run",
+                  "commit_status"
+                ],
+                "type": "string"
+              },
+              "state": {
+                "description": "Commit status state, or null for a check run.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "target_url": {
+                "description": "Link to the commit status target, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "tests": {
+                "description": "Failed test names extracted from the job log.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "check",
+              "app_id",
+              "source",
+              "run_id",
+              "job",
+              "tests",
+              "conclusion",
+              "state",
+              "log_url",
+              "target_url"
+            ],
+            "type": "object"
+          },
+          "ReportBreakage": {
+            "properties": {
+              "closed_at": {
+                "description": "When the breakage closed, omitted while open.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "failing": {
+                "description": "Failed target checks.",
+                "items": {
+                  "$ref": "#/$defs/FailureCheck"
+                },
+                "type": "array"
+              },
+              "since": {
+                "description": "When the breakage opened.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "failing"
+            ],
+            "type": "object"
+          },
+          "ReportChecks": {
+            "properties": {
+              "failed": {
+                "description": "Runs whose first verdict failed.",
+                "type": "integer"
+              },
+              "median_run_seconds": {
+                "description": "Median run duration in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "passed": {
+                "description": "Runs whose first verdict passed.",
+                "type": "integer"
+              },
+              "runs": {
+                "description": "Completed check runs in the window.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "runs",
+              "passed",
+              "failed",
+              "median_run_seconds"
+            ],
+            "type": "object"
+          },
+          "ReportHasMore": {
+            "properties": {
+              "breakages": {
+                "description": "Whether breakages was truncated.",
+                "type": "boolean"
+              },
+              "landed": {
+                "description": "Whether landed was truncated.",
+                "type": "boolean"
+              },
+              "voided": {
+                "description": "Whether voided was truncated.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "landed",
+              "voided",
+              "breakages"
+            ],
+            "type": "object"
+          },
+          "ReportHistogram": {
+            "properties": {
+              "bounds": {
+                "description": "Upper bounds in seconds.",
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "count": {
+                "description": "Total observations.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "counts": {
+                "description": "Cumulative counts; one more entry than bounds, ending at +Inf.",
+                "items": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Metric labels without target.",
+                "type": "object"
+              },
+              "name": {
+                "description": "Metric name.",
+                "type": "string"
+              },
+              "p50_seconds": {
+                "description": "Estimated 50th percentile in seconds.",
+                "format": "double",
+                "type": "number"
+              },
+              "p90_seconds": {
+                "description": "Estimated 90th percentile in seconds.",
+                "format": "double",
+                "type": "number"
+              },
+              "p99_seconds": {
+                "description": "Estimated 99th percentile in seconds.",
+                "format": "double",
+                "type": "number"
+              },
+              "sum_seconds": {
+                "description": "Sum of observed durations in seconds.",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "name",
+              "labels",
+              "bounds",
+              "counts",
+              "sum_seconds",
+              "count",
+              "p50_seconds",
+              "p90_seconds",
+              "p99_seconds"
+            ],
+            "type": "object"
+          },
+          "ReportJob": {
+            "properties": {
+              "failed": {
+                "description": "Failed runs.",
+                "type": "integer"
+              },
+              "median_seconds": {
+                "description": "Median duration in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "name": {
+                "description": "Required check name.",
+                "type": "string"
+              },
+              "p90_seconds": {
+                "description": "90th percentile duration in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "passed": {
+                "description": "Passed runs.",
+                "type": "integer"
+              },
+              "runs": {
+                "description": "Completed runs in the window.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "name",
+              "runs",
+              "passed",
+              "failed",
+              "median_seconds",
+              "p90_seconds"
+            ],
+            "type": "object"
+          },
+          "ReportLanded": {
+            "properties": {
+              "base": {
+                "description": "Landed base commit.",
+                "type": "string"
+              },
+              "duration_seconds": {
+                "description": "Landed time minus accepted time in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "head": {
+                "description": "Landed head commit.",
+                "type": "string"
+              },
+              "landed_at": {
+                "description": "When the segment landed.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "segment_id": {
+                "description": "Segment identifier.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "segment_id",
+              "base",
+              "head",
+              "landed_at",
+              "duration_seconds"
+            ],
+            "type": "object"
+          },
+          "ReportPerformance": {
+            "properties": {
+              "histograms": {
+                "description": "Fixed report histograms over the window.",
+                "items": {
+                  "$ref": "#/$defs/ReportHistogram"
+                },
+                "type": "array"
+              },
+              "jobs": {
+                "description": "Check timing grouped by required check name.",
+                "items": {
+                  "$ref": "#/$defs/ReportJob"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "histograms",
+              "jobs"
+            ],
+            "type": "object"
+          },
+          "ReportRates": {
+            "properties": {
+              "first_pass": {
+                "description": "First-pass ratio; omitted when no segment landed.",
+                "type": "number"
+              },
+              "first_pass_denominator": {
+                "description": "Landed segments in the window.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "first_pass_numerator": {
+                "description": "Segments that passed on the first run without retry or accept.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "median_time_to_land_seconds": {
+                "description": "Median landing duration in whole seconds.",
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "first_pass_numerator",
+              "first_pass_denominator",
+              "median_time_to_land_seconds"
+            ],
+            "type": "object"
+          },
+          "ReportVoided": {
+            "properties": {
+              "reason": {
+                "description": "Void reason.",
+                "enum": [
+                  "cancelled",
+                  "superseded",
+                  "timeout",
+                  "target_changed",
+                  "urgent_insert",
+                  "branch_changed",
+                  "target_missing"
+                ],
+                "type": "string"
+              },
+              "reason_detail": {
+                "description": "Free-form detail supplied by the caller.",
+                "type": "string"
+              },
+              "segment_id": {
+                "description": "Segment identifier.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "voided_at": {
+                "description": "When the segment was voided.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "segment_id",
+              "reason",
+              "reason_detail",
+              "voided_at"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "breakages": {
+            "description": "Breakages overlapping the window.",
+            "items": {
+              "$ref": "#/$defs/ReportBreakage"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "$ref": "#/$defs/ReportChecks",
+            "description": "Check run statistics."
+          },
+          "from": {
+            "description": "Window start in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "has_more": {
+            "$ref": "#/$defs/ReportHasMore",
+            "description": "Which lists were truncated by limit."
+          },
+          "landed": {
+            "description": "Recently landed segments in the window.",
+            "items": {
+              "$ref": "#/$defs/ReportLanded"
+            },
+            "type": "array"
+          },
+          "performance": {
+            "$ref": "#/$defs/ReportPerformance",
+            "description": "Histograms and per-check job timing."
+          },
+          "rates": {
+            "$ref": "#/$defs/ReportRates",
+            "description": "First-pass and landing duration rates."
+          },
+          "retries": {
+            "description": "Retry operations accepted in the window.",
+            "type": "integer"
+          },
+          "target": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "to": {
+            "description": "Window end in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "urgent_inserts": {
+            "description": "Urgent segments accepted in the window.",
+            "type": "integer"
+          },
+          "voided": {
+            "description": "Recently voided segments in the window.",
+            "items": {
+              "$ref": "#/$defs/ReportVoided"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target",
+          "from",
+          "to",
+          "landed",
+          "voided",
+          "checks",
+          "rates",
+          "breakages",
+          "retries",
+          "urgent_inserts",
+          "performance",
+          "has_more"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.resume",
+      "title": "Resume a paused target",
+      "description": "Clears the manual pause, resumes intake, scheduling and landing, and appends target_resumed. It does not clear a breakage: the returned state is broken when the target is still broken, otherwise running. It updates only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target, a missing requested_by or an optional reason longer than 1024 bytes, 404 not-found when the target is not registered or is invalid, 409 invalid-state when the target is not paused, or 500 for an unexpected internal error.",
+      "method": "POST",
+      "path": "/trains/{target}/resume",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "description": "Optional reason for resuming, at most 1024 bytes.",
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Identifier of the caller.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "requested_by"
+            ],
+            "type": "object"
+          },
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "body"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "state": {
+            "description": "Target state after resuming.",
+            "enum": [
+              "running",
+              "broken"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.status",
+      "title": "Read a target status snapshot",
+      "description": "Returns the target head, next base, open segments with their blocked reasons, resources, breakage and pause state, observation time and event cursor. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets read only the SQLite snapshot. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error when GitHub fails, 503 rate-limited, or 500 for an unexpected internal error.",
+      "method": "GET",
+      "path": "/trains/{target}/status",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "$defs": {
+          "BreakageStatus": {
+            "properties": {
+              "failing": {
+                "description": "Failed required checks on the target head.",
+                "items": {
+                  "$ref": "#/$defs/FailureCheck"
+                },
+                "type": "array"
+              },
+              "last_passed": {
+                "description": "Last target head whose required checks passed.",
+                "type": "string"
+              },
+              "since": {
+                "description": "When the breakage opened.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "failing",
+              "last_passed"
+            ],
+            "type": "object"
+          },
+          "FailureCheck": {
+            "properties": {
+              "app_id": {
+                "description": "GitHub App identifier; zero when not bound.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "check": {
+                "description": "Check name.",
+                "type": "string"
+              },
+              "conclusion": {
+                "description": "Check conclusion, or null for a commit status.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "job": {
+                "description": "Failed job name, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "log_url": {
+                "description": "Link to the job log, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "run_id": {
+                "description": "GitHub workflow run identifier, or null.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "source": {
+                "description": "Source of the failure.",
+                "enum": [
+                  "check_run",
+                  "commit_status"
+                ],
+                "type": "string"
+              },
+              "state": {
+                "description": "Commit status state, or null for a check run.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "target_url": {
+                "description": "Link to the commit status target, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "tests": {
+                "description": "Failed test names extracted from the job log.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "check",
+              "app_id",
+              "source",
+              "run_id",
+              "job",
+              "tests",
+              "conclusion",
+              "state",
+              "log_url",
+              "target_url"
+            ],
+            "type": "object"
+          },
+          "FailureEvidence": {
+            "properties": {
+              "attempts": {
+                "description": "Number of check attempts observed.",
+                "type": "integer"
+              },
+              "checks": {
+                "description": "Failed required checks.",
+                "items": {
+                  "$ref": "#/$defs/FailureCheck"
+                },
+                "type": "array"
+              },
+              "diff_file_count": {
+                "description": "Total changed files before capping.",
+                "type": "integer"
+              },
+              "diff_files": {
+                "description": "Changed files relative to base, capped for events.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "checks",
+              "diff_files",
+              "diff_file_count",
+              "attempts"
+            ],
+            "type": "object"
+          },
+          "PausedStatus": {
+            "oneOf": [
+              {
+                "const": false,
+                "type": "boolean"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "description": "Reason the target was paused.",
+                    "type": "string"
+                  },
+                  "since": {
+                    "description": "When the target was paused.",
+                    "format": "date-time",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "since",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "ResourceStatus": {
+            "properties": {
+              "available": {
+                "description": "Available capacity after pending reservations, or null when hosted concurrency is unlimited.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "busy": {
+                "description": "Busy self-hosted runners for this label.",
+                "type": "integer"
+              },
+              "in_progress": {
+                "description": "Hosted jobs currently queued or running.",
+                "type": "integer"
+              },
+              "max_concurrent_jobs": {
+                "description": "Configured hosted concurrency limit, or null when unlimited.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "online": {
+                "description": "Online self-hosted runners for this label.",
+                "type": "integer"
+              },
+              "pending": {
+                "description": "Reservations granted by this service but not yet visible in the GitHub snapshot.",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "pending",
+              "available"
+            ],
+            "type": "object"
+          },
+          "SegmentStatus": {
+            "properties": {
+              "accepted_at": {
+                "description": "When the segment was accepted, in UTC.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "base": {
+                "description": "Segment base commit.",
+                "type": "string"
+              },
+              "blocked_by": {
+                "description": "First applicable reason the segment is not advancing.",
+                "enum": [
+                  "failure_pending",
+                  "branch_protected",
+                  "breakage",
+                  "paused",
+                  "resources",
+                  "predecessor_not_landed",
+                  "waiting_for_check",
+                  "none"
+                ],
+                "type": "string"
+              },
+              "blocked_detail": {
+                "description": "Detail for blocked_by, or null.",
+                "type": [
+                  "null",
+                  "string"
+                ]
+              },
+              "branch": {
+                "description": "Remote segment branch name.",
+                "type": "string"
+              },
+              "check_pr": {
+                "description": "Check request pull request number, or null before one exists.",
+                "type": [
+                  "null",
+                  "integer"
+                ]
+              },
+              "failure": {
+                "anyOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/$defs/FailureEvidence"
+                  }
+                ],
+                "description": "Failure evidence when state is failed, otherwise null."
+              },
+              "head": {
+                "description": "Segment head commit.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "Segment kind.",
+                "enum": [
+                  "segment",
+                  "urgent"
+                ],
+                "type": "string"
+              },
+              "requested_by": {
+                "description": "Caller that submitted the segment.",
+                "type": "string"
+              },
+              "segment_id": {
+                "description": "Segment identifier, also its acceptance order.",
+                "format": "int64",
+                "type": "integer"
+              },
+              "state": {
+                "description": "Segment state.",
+                "enum": [
+                  "accepted",
+                  "checking",
+                  "passed",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              "tag": {
+                "description": "Opaque caller tag.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "segment_id",
+              "kind",
+              "branch",
+              "base",
+              "head",
+              "state",
+              "check_pr",
+              "tag",
+              "requested_by",
+              "accepted_at",
+              "blocked_by",
+              "blocked_detail",
+              "failure"
+            ],
+            "type": "object"
+          }
+        },
+        "properties": {
+          "broken": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/$defs/BreakageStatus"
+              }
+            ],
+            "description": "Breakage state, or null when the target is healthy."
+          },
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "next_base": {
+            "description": "Base for the next segment: the last open segment head, or target_head when the queue is empty.",
+            "type": "string"
+          },
+          "observed_at": {
+            "description": "Time of the last target head observation.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "paused": {
+            "$ref": "#/$defs/PausedStatus",
+            "description": "False when the target is not paused, otherwise an object with since and reason."
+          },
+          "resources": {
+            "additionalProperties": {
+              "$ref": "#/$defs/ResourceStatus"
+            },
+            "description": "Available capacity per pool.",
+            "type": "object"
+          },
+          "segments": {
+            "description": "Open merge segments in acceptance order.",
+            "items": {
+              "$ref": "#/$defs/SegmentStatus"
+            },
+            "type": "array"
+          },
+          "target": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "target_head": {
+            "description": "Remote target head known to the service.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "target_head",
+          "next_base",
+          "segments",
+          "resources",
+          "broken",
+          "paused",
+          "observed_at",
+          "cursor"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.sync",
+      "title": "Run an immediate target reconciliation tick",
+      "description": "Triggers one complete target tick and waits for it for up to 30 seconds, reading GitHub checks and branch state and advancing local state and pending remote actions as the tick requires, then returns the latest cursor and observation time. It writes no audit event and repeating it has no additional effect. Returns 400 invalid-request for a disallowed target, 404 not-found when the target does not exist, 409 branch-protected when landing is rejected by protection rules, 502 github-error or auth-error, 503 rate-limited, 500 for an unexpected internal error, and 504 timeout when the tick does not finish in 30 seconds.",
+      "method": "POST",
+      "path": "/trains/{target}/sync",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": false
+      },
+      "success_media_types": [
+        "application/json"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "outputSchema": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor after the tick.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "observed_at": {
+            "description": "Time of the target head observation after the tick.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "observed_at"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "train.watch",
+      "title": "Stream target events as server-sent events",
+      "description": "Opens a text/event-stream response that first sends a ready frame and then pushes every event committed for the target in order. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets stream from SQLite without GitHub calls. The stream ends on client disconnect, overflow, target removal, or service drain. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error, 503 rate-limited before the stream starts, or 500 for an unexpected internal error.",
+      "method": "GET",
+      "path": "/trains/{target}/watch",
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "readOnlyHint": true
+      },
+      "success_media_types": [
+        "text/event-stream"
+      ],
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

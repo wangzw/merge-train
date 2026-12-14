@@ -1,0 +1,2771 @@
+{
+  "components": {
+    "schemas": {
+      "AcceptResponse": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Segment state after accepting the failure.",
+            "enum": [
+              "passed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "BreakageStatus": {
+        "properties": {
+          "failing": {
+            "description": "Failed required checks on the target head.",
+            "items": {
+              "$ref": "#/components/schemas/FailureCheck"
+            },
+            "type": "array"
+          },
+          "last_passed": {
+            "description": "Last target head whose required checks passed.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the breakage opened.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "failing",
+          "last_passed"
+        ],
+        "type": "object"
+      },
+      "CancelResponse": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "next_base": {
+            "description": "Next base after rolling back.",
+            "type": "string"
+          },
+          "voided_segments": {
+            "description": "Voided segments in acceptance order.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "voided_segments",
+          "next_base",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "ConfigResponse": {
+        "properties": {
+          "allowed_targets": {
+            "description": "Configured allowed target patterns.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "cleanup_interval": {
+            "description": "Retention cleanup interval.",
+            "type": "string"
+          },
+          "default_target": {
+            "description": "Configured default target.",
+            "type": "string"
+          },
+          "event_retention": {
+            "description": "Retention for events.",
+            "type": "string"
+          },
+          "failure_timeout": {
+            "description": "Wait before voiding an untouched failed segment.",
+            "type": "string"
+          },
+          "history_retention": {
+            "description": "Retention for ended history.",
+            "type": "string"
+          },
+          "max_concurrent_jobs": {
+            "description": "Hosted concurrency limit, or null when unlimited.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "max_targets": {
+            "description": "Maximum registered targets.",
+            "type": "integer"
+          },
+          "poll_interval": {
+            "description": "GitHub poll interval.",
+            "type": "string"
+          },
+          "self_hosted_labels": {
+            "description": "Configured self-hosted runner labels.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "targets": {
+            "description": "Target provenance in display order.",
+            "items": {
+              "$ref": "#/components/schemas/TargetConfig"
+            },
+            "type": "array"
+          },
+          "train_capacity": {
+            "description": "Maximum open segments per target.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_target",
+          "allowed_targets",
+          "max_targets",
+          "targets",
+          "train_capacity",
+          "poll_interval",
+          "failure_timeout",
+          "max_concurrent_jobs",
+          "self_hosted_labels",
+          "history_retention",
+          "event_retention",
+          "cleanup_interval"
+        ],
+        "type": "object"
+      },
+      "ConflictErrorBody": {
+        "properties": {
+          "actual_head": {
+            "description": "Actual remote head of the submitted branch.",
+            "type": "string"
+          },
+          "branch_in_flight": {
+            "description": "Identifier of the open segment using the branch.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "capacity": {
+            "description": "Configured train capacity.",
+            "type": "integer"
+          },
+          "current_target_head": {
+            "description": "Current remote target head.",
+            "type": "string"
+          },
+          "detail": {
+            "description": "Explanation of this occurrence.",
+            "type": "string"
+          },
+          "insert_points": {
+            "description": "Valid urgent insert points: target head and open segment heads.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "instance": {
+            "description": "URI identifying this occurrence when available.",
+            "type": "string"
+          },
+          "max_targets": {
+            "description": "Configured maximum registered targets.",
+            "type": "integer"
+          },
+          "next_base": {
+            "description": "Current next base or insert point.",
+            "type": "string"
+          },
+          "status": {
+            "description": "HTTP status code repeated in the document.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "Short summary of the problem.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Machine-readable problem code, urn:merge-train:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "CursorExpiredErrorBody": {
+        "properties": {
+          "detail": {
+            "description": "Explanation of this occurrence.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "URI identifying this occurrence when available.",
+            "type": "string"
+          },
+          "latest_cursor": {
+            "description": "Current latest cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "oldest_supported_cursor": {
+            "description": "Oldest cursor the retained events support.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "description": "HTTP status code repeated in the document.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "Short summary of the problem.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Machine-readable problem code, urn:merge-train:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "Event": {
+        "properties": {
+          "accepted_failure": {
+            "description": "Whether a failure was explicitly accepted.",
+            "type": "boolean"
+          },
+          "at": {
+            "description": "When the event occurred.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "base": {
+            "description": "Segment base commit.",
+            "type": "string"
+          },
+          "branch": {
+            "description": "Segment branch name.",
+            "type": "string"
+          },
+          "by": {
+            "description": "Actor that caused the event.",
+            "type": "string"
+          },
+          "closed_at": {
+            "description": "Breakage close time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "conclusion": {
+            "description": "Run conclusion.",
+            "type": "string"
+          },
+          "duration_seconds": {
+            "description": "Duration in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ended_at": {
+            "description": "Run end time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "failed_jobs": {
+            "description": "Failed job names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failed_tests": {
+            "description": "Failed test names.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "failing": {
+            "description": "Failed checks while broken.",
+            "items": {
+              "$ref": "#/components/schemas/FailureCheck"
+            },
+            "type": "array"
+          },
+          "failure": {
+            "$ref": "#/components/schemas/FailureEvidence",
+            "description": "Failure evidence."
+          },
+          "fixed_by": {
+            "$ref": "#/components/schemas/FixedBy",
+            "description": "Segment that fixed the breakage."
+          },
+          "head": {
+            "description": "Segment head commit.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Event cursor.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "Segment kind.",
+            "type": "string"
+          },
+          "landed_at": {
+            "description": "Landing time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_head": {
+            "description": "Last known target head when the target became missing.",
+            "type": "string"
+          },
+          "last_passed": {
+            "description": "Last passing target head.",
+            "type": "string"
+          },
+          "new_head": {
+            "description": "Target head after an external change.",
+            "type": "string"
+          },
+          "next_base": {
+            "description": "Next base after the event.",
+            "type": "string"
+          },
+          "previous_head": {
+            "description": "Target head before an external change.",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Event reason.",
+            "type": "string"
+          },
+          "reason_detail": {
+            "description": "Free-form reason detail.",
+            "type": "string"
+          },
+          "requested_by": {
+            "description": "Caller identifier.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "Related GitHub run identifier.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_ids": {
+            "description": "Related GitHub run identifiers.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "run_url": {
+            "description": "Related GitHub run URL.",
+            "type": "string"
+          },
+          "schema_version": {
+            "description": "Event payload schema major version.",
+            "type": "integer"
+          },
+          "segment_id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "since": {
+            "description": "Start time of a breakage or pause.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "started_at": {
+            "description": "Run start time.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "tag": {
+            "description": "Opaque caller tag.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "trigger": {
+            "description": "Run trigger: initial or retry.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Event type.",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "Run verdict.",
+            "type": "string"
+          },
+          "voided_segments": {
+            "description": "Voided segment identifiers.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "at",
+          "target",
+          "schema_version"
+        ],
+        "type": "object"
+      },
+      "EventsInvalidRequestErrorBody": {
+        "properties": {
+          "allowed_targets": {
+            "description": "Patterns the target must match.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "description": "Explanation of this occurrence.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "URI identifying this occurrence when available.",
+            "type": "string"
+          },
+          "latest_cursor": {
+            "description": "Current latest cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "description": "HTTP status code repeated in the document.",
+            "type": "integer"
+          },
+          "target": {
+            "description": "Rejected target name.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Short summary of the problem.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Machine-readable problem code, urn:merge-train:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "EventsResponse": {
+        "properties": {
+          "events": {
+            "description": "Events after the requested cursor in ascending id order.",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            },
+            "type": "array"
+          },
+          "has_more": {
+            "description": "Whether more matching events remain after next_cursor.",
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "description": "Cursor of the last returned event, or the requested since when empty.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "events",
+          "next_cursor",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "FailureCheck": {
+        "properties": {
+          "app_id": {
+            "description": "GitHub App identifier; zero when not bound.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "check": {
+            "description": "Check name.",
+            "type": "string"
+          },
+          "conclusion": {
+            "description": "Check conclusion, or null for a commit status.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "job": {
+            "description": "Failed job name, or null.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "log_url": {
+            "description": "Link to the job log, or null.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "run_id": {
+            "description": "GitHub workflow run identifier, or null.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "source": {
+            "description": "Source of the failure.",
+            "enum": [
+              "check_run",
+              "commit_status"
+            ],
+            "type": "string"
+          },
+          "state": {
+            "description": "Commit status state, or null for a check run.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "target_url": {
+            "description": "Link to the commit status target, or null.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "tests": {
+            "description": "Failed test names extracted from the job log.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "check",
+          "app_id",
+          "source",
+          "run_id",
+          "job",
+          "tests",
+          "conclusion",
+          "state",
+          "log_url",
+          "target_url"
+        ],
+        "type": "object"
+      },
+      "FailureEvidence": {
+        "properties": {
+          "attempts": {
+            "description": "Number of check attempts observed.",
+            "type": "integer"
+          },
+          "checks": {
+            "description": "Failed required checks.",
+            "items": {
+              "$ref": "#/components/schemas/FailureCheck"
+            },
+            "type": "array"
+          },
+          "diff_file_count": {
+            "description": "Total changed files before capping.",
+            "type": "integer"
+          },
+          "diff_files": {
+            "description": "Changed files relative to base, capped for events.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checks",
+          "diff_files",
+          "diff_file_count",
+          "attempts"
+        ],
+        "type": "object"
+      },
+      "FixedBy": {
+        "properties": {
+          "head": {
+            "description": "Target head after the fix landed.",
+            "type": "string"
+          },
+          "segment_id": {
+            "description": "Segment that landed the fix.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "segment_id",
+          "head"
+        ],
+        "type": "object"
+      },
+      "InvalidRequestErrorBody": {
+        "properties": {
+          "allowed_targets": {
+            "description": "Patterns the target must match.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "detail": {
+            "description": "Explanation of this occurrence.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "URI identifying this occurrence when available.",
+            "type": "string"
+          },
+          "status": {
+            "description": "HTTP status code repeated in the document.",
+            "type": "integer"
+          },
+          "target": {
+            "description": "Rejected target name.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Short summary of the problem.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Machine-readable problem code, urn:merge-train:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "PauseResponse": {
+        "properties": {
+          "reason": {
+            "description": "Reason of the pause.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When the pause started.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "state": {
+            "description": "Paused state.",
+            "enum": [
+              "paused"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "since",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "PausedStatus": {
+        "oneOf": [
+          {
+            "const": false,
+            "type": "boolean"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "reason": {
+                "description": "Reason the target was paused.",
+                "type": "string"
+              },
+              "since": {
+                "description": "When the target was paused.",
+                "format": "date-time",
+                "type": "string"
+              }
+            },
+            "required": [
+              "since",
+              "reason"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Problem": {
+        "description": "An RFC 9457 problem document. This is the entry point's default error shape, which a host-supplied ErrorResponder may replace.",
+        "properties": {
+          "detail": {
+            "description": "A longer explanation of this occurrence, present only when the answering module has one to give. It may be a sentence rendered in the request language or a language-neutral token such as \"forbidden\", so clients must not parse it.",
+            "type": "string"
+          },
+          "instance": {
+            "description": "A URI identifying this occurrence; absent when there is none to give.",
+            "type": "string"
+          },
+          "status": {
+            "description": "The HTTP status code the response is written with, repeated from the status line.",
+            "type": "integer"
+          },
+          "title": {
+            "description": "A short summary of the kind of problem. A module that sets none gets the standard English status text for the status code.",
+            "type": "string"
+          },
+          "type": {
+            "description": "The machine-readable code identifying the kind of problem. A module that sets none gets the RFC 9457 default about:blank; codes this platform defines are URNs of the form urn:speed:<capability>:<code>.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "status"
+        ],
+        "type": "object"
+      },
+      "ReportBreakage": {
+        "properties": {
+          "closed_at": {
+            "description": "When the breakage closed, omitted while open.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "failing": {
+            "description": "Failed target checks.",
+            "items": {
+              "$ref": "#/components/schemas/FailureCheck"
+            },
+            "type": "array"
+          },
+          "since": {
+            "description": "When the breakage opened.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "since",
+          "failing"
+        ],
+        "type": "object"
+      },
+      "ReportChecks": {
+        "properties": {
+          "failed": {
+            "description": "Runs whose first verdict failed.",
+            "type": "integer"
+          },
+          "median_run_seconds": {
+            "description": "Median run duration in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "passed": {
+            "description": "Runs whose first verdict passed.",
+            "type": "integer"
+          },
+          "runs": {
+            "description": "Completed check runs in the window.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "runs",
+          "passed",
+          "failed",
+          "median_run_seconds"
+        ],
+        "type": "object"
+      },
+      "ReportHasMore": {
+        "properties": {
+          "breakages": {
+            "description": "Whether breakages was truncated.",
+            "type": "boolean"
+          },
+          "landed": {
+            "description": "Whether landed was truncated.",
+            "type": "boolean"
+          },
+          "voided": {
+            "description": "Whether voided was truncated.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "landed",
+          "voided",
+          "breakages"
+        ],
+        "type": "object"
+      },
+      "ReportHistogram": {
+        "properties": {
+          "bounds": {
+            "description": "Upper bounds in seconds.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "type": "array"
+          },
+          "count": {
+            "description": "Total observations.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "counts": {
+            "description": "Cumulative counts; one more entry than bounds, ending at +Inf.",
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Metric labels without target.",
+            "type": "object"
+          },
+          "name": {
+            "description": "Metric name.",
+            "type": "string"
+          },
+          "p50_seconds": {
+            "description": "Estimated 50th percentile in seconds.",
+            "format": "double",
+            "type": "number"
+          },
+          "p90_seconds": {
+            "description": "Estimated 90th percentile in seconds.",
+            "format": "double",
+            "type": "number"
+          },
+          "p99_seconds": {
+            "description": "Estimated 99th percentile in seconds.",
+            "format": "double",
+            "type": "number"
+          },
+          "sum_seconds": {
+            "description": "Sum of observed durations in seconds.",
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "name",
+          "labels",
+          "bounds",
+          "counts",
+          "sum_seconds",
+          "count",
+          "p50_seconds",
+          "p90_seconds",
+          "p99_seconds"
+        ],
+        "type": "object"
+      },
+      "ReportJob": {
+        "properties": {
+          "failed": {
+            "description": "Failed runs.",
+            "type": "integer"
+          },
+          "median_seconds": {
+            "description": "Median duration in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "description": "Required check name.",
+            "type": "string"
+          },
+          "p90_seconds": {
+            "description": "90th percentile duration in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "passed": {
+            "description": "Passed runs.",
+            "type": "integer"
+          },
+          "runs": {
+            "description": "Completed runs in the window.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "runs",
+          "passed",
+          "failed",
+          "median_seconds",
+          "p90_seconds"
+        ],
+        "type": "object"
+      },
+      "ReportLanded": {
+        "properties": {
+          "base": {
+            "description": "Landed base commit.",
+            "type": "string"
+          },
+          "duration_seconds": {
+            "description": "Landed time minus accepted time in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "head": {
+            "description": "Landed head commit.",
+            "type": "string"
+          },
+          "landed_at": {
+            "description": "When the segment landed.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "segment_id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "segment_id",
+          "base",
+          "head",
+          "landed_at",
+          "duration_seconds"
+        ],
+        "type": "object"
+      },
+      "ReportPerformance": {
+        "properties": {
+          "histograms": {
+            "description": "Fixed report histograms over the window.",
+            "items": {
+              "$ref": "#/components/schemas/ReportHistogram"
+            },
+            "type": "array"
+          },
+          "jobs": {
+            "description": "Check timing grouped by required check name.",
+            "items": {
+              "$ref": "#/components/schemas/ReportJob"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "histograms",
+          "jobs"
+        ],
+        "type": "object"
+      },
+      "ReportRates": {
+        "properties": {
+          "first_pass": {
+            "description": "First-pass ratio; omitted when no segment landed.",
+            "type": "number"
+          },
+          "first_pass_denominator": {
+            "description": "Landed segments in the window.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "first_pass_numerator": {
+            "description": "Segments that passed on the first run without retry or accept.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "median_time_to_land_seconds": {
+            "description": "Median landing duration in whole seconds.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "first_pass_numerator",
+          "first_pass_denominator",
+          "median_time_to_land_seconds"
+        ],
+        "type": "object"
+      },
+      "ReportResponse": {
+        "properties": {
+          "breakages": {
+            "description": "Breakages overlapping the window.",
+            "items": {
+              "$ref": "#/components/schemas/ReportBreakage"
+            },
+            "type": "array"
+          },
+          "checks": {
+            "$ref": "#/components/schemas/ReportChecks",
+            "description": "Check run statistics."
+          },
+          "from": {
+            "description": "Window start in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "has_more": {
+            "$ref": "#/components/schemas/ReportHasMore",
+            "description": "Which lists were truncated by limit."
+          },
+          "landed": {
+            "description": "Recently landed segments in the window.",
+            "items": {
+              "$ref": "#/components/schemas/ReportLanded"
+            },
+            "type": "array"
+          },
+          "performance": {
+            "$ref": "#/components/schemas/ReportPerformance",
+            "description": "Histograms and per-check job timing."
+          },
+          "rates": {
+            "$ref": "#/components/schemas/ReportRates",
+            "description": "First-pass and landing duration rates."
+          },
+          "retries": {
+            "description": "Retry operations accepted in the window.",
+            "type": "integer"
+          },
+          "target": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "to": {
+            "description": "Window end in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "urgent_inserts": {
+            "description": "Urgent segments accepted in the window.",
+            "type": "integer"
+          },
+          "voided": {
+            "description": "Recently voided segments in the window.",
+            "items": {
+              "$ref": "#/components/schemas/ReportVoided"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "target",
+          "from",
+          "to",
+          "landed",
+          "voided",
+          "checks",
+          "rates",
+          "breakages",
+          "retries",
+          "urgent_inserts",
+          "performance",
+          "has_more"
+        ],
+        "type": "object"
+      },
+      "ReportVoided": {
+        "properties": {
+          "reason": {
+            "description": "Void reason.",
+            "enum": [
+              "cancelled",
+              "superseded",
+              "timeout",
+              "target_changed",
+              "urgent_insert",
+              "branch_changed",
+              "target_missing"
+            ],
+            "type": "string"
+          },
+          "reason_detail": {
+            "description": "Free-form detail supplied by the caller.",
+            "type": "string"
+          },
+          "segment_id": {
+            "description": "Segment identifier.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "voided_at": {
+            "description": "When the segment was voided.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "reason",
+          "reason_detail",
+          "voided_at"
+        ],
+        "type": "object"
+      },
+      "ResourceStatus": {
+        "properties": {
+          "available": {
+            "description": "Available capacity after pending reservations, or null when hosted concurrency is unlimited.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "busy": {
+            "description": "Busy self-hosted runners for this label.",
+            "type": "integer"
+          },
+          "in_progress": {
+            "description": "Hosted jobs currently queued or running.",
+            "type": "integer"
+          },
+          "max_concurrent_jobs": {
+            "description": "Configured hosted concurrency limit, or null when unlimited.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "online": {
+            "description": "Online self-hosted runners for this label.",
+            "type": "integer"
+          },
+          "pending": {
+            "description": "Reservations granted by this service but not yet visible in the GitHub snapshot.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pending",
+          "available"
+        ],
+        "type": "object"
+      },
+      "ResumeResponse": {
+        "properties": {
+          "state": {
+            "description": "Target state after resuming.",
+            "enum": [
+              "running",
+              "broken"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "type": "object"
+      },
+      "RetryResponse": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Segment state after accepting the retry.",
+            "enum": [
+              "checking"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "SegmentStatus": {
+        "properties": {
+          "accepted_at": {
+            "description": "When the segment was accepted, in UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "base": {
+            "description": "Segment base commit.",
+            "type": "string"
+          },
+          "blocked_by": {
+            "description": "First applicable reason the segment is not advancing.",
+            "enum": [
+              "failure_pending",
+              "branch_protected",
+              "breakage",
+              "paused",
+              "resources",
+              "predecessor_not_landed",
+              "waiting_for_check",
+              "none"
+            ],
+            "type": "string"
+          },
+          "blocked_detail": {
+            "description": "Detail for blocked_by, or null.",
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "branch": {
+            "description": "Remote segment branch name.",
+            "type": "string"
+          },
+          "check_pr": {
+            "description": "Check request pull request number, or null before one exists.",
+            "type": [
+              "null",
+              "integer"
+            ]
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FailureEvidence"
+              }
+            ],
+            "description": "Failure evidence when state is failed, otherwise null."
+          },
+          "head": {
+            "description": "Segment head commit.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Segment kind.",
+            "enum": [
+              "segment",
+              "urgent"
+            ],
+            "type": "string"
+          },
+          "requested_by": {
+            "description": "Caller that submitted the segment.",
+            "type": "string"
+          },
+          "segment_id": {
+            "description": "Segment identifier, also its acceptance order.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Segment state.",
+            "enum": [
+              "accepted",
+              "checking",
+              "passed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "tag": {
+            "description": "Opaque caller tag.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "segment_id",
+          "kind",
+          "branch",
+          "base",
+          "head",
+          "state",
+          "check_pr",
+          "tag",
+          "requested_by",
+          "accepted_at",
+          "blocked_by",
+          "blocked_detail",
+          "failure"
+        ],
+        "type": "object"
+      },
+      "StatusResponse": {
+        "properties": {
+          "broken": {
+            "anyOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/BreakageStatus"
+              }
+            ],
+            "description": "Breakage state, or null when the target is healthy."
+          },
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "next_base": {
+            "description": "Base for the next segment: the last open segment head, or target_head when the queue is empty.",
+            "type": "string"
+          },
+          "observed_at": {
+            "description": "Time of the last target head observation.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "paused": {
+            "$ref": "#/components/schemas/PausedStatus",
+            "description": "False when the target is not paused, otherwise an object with since and reason."
+          },
+          "resources": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ResourceStatus"
+            },
+            "description": "Available capacity per pool.",
+            "type": "object"
+          },
+          "segments": {
+            "description": "Open merge segments in acceptance order.",
+            "items": {
+              "$ref": "#/components/schemas/SegmentStatus"
+            },
+            "type": "array"
+          },
+          "target": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "target_head": {
+            "description": "Remote target head known to the service.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "target_head",
+          "next_base",
+          "segments",
+          "resources",
+          "broken",
+          "paused",
+          "observed_at",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "SubmitResponse": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor of the target.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "position": {
+            "description": "Position among open segments, starting at 1.",
+            "type": "integer"
+          },
+          "segment_id": {
+            "description": "Accepted segment identifier, or the existing segment on an idempotent match.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "description": "Current state of the returned segment.",
+            "enum": [
+              "accepted",
+              "checking",
+              "passed",
+              "failed"
+            ],
+            "type": "string"
+          },
+          "voided_segments": {
+            "description": "Segments voided by an urgent insert; empty for a normal submission.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "segment_id",
+          "state",
+          "position",
+          "voided_segments",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "SyncResponse": {
+        "properties": {
+          "cursor": {
+            "description": "Latest event cursor after the tick.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "observed_at": {
+            "description": "Time of the target head observation after the tick.",
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "observed_at"
+        ],
+        "type": "object"
+      },
+      "TargetConfig": {
+        "properties": {
+          "name": {
+            "description": "Target branch name.",
+            "type": "string"
+          },
+          "source": {
+            "description": "configured for a literal allowed pattern, implicit for an auto-registered target.",
+            "enum": [
+              "configured",
+              "implicit"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "source"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "merge-train",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/trains/config": {
+      "get": {
+        "description": "Returns the effective non-secret train configuration, duration strings, hosted concurrency limit, self-hosted labels, and each registered target marked configured or implicit in stable display order. GitHub credentials and coordinates are never included. It reads only configuration and SQLite and performs no GitHub call. Returns 500 for an unexpected internal error.",
+        "operationId": "train.config",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigResponse"
+                }
+              }
+            },
+            "description": "The effective configuration and target provenance"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Read the effective train configuration and target sources",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": true,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/segments/{id}/accept": {
+      "post": {
+        "description": "Accepts the failure of a failed segment, moves it to passed, records the accepted failure and reason, and appends segment_passed with accepted_failure=true. It updates only SQLite and triggers no GitHub action or rerun. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment is not failed, or 500 for an unexpected internal error.",
+        "operationId": "train.accept",
+        "parameters": [
+          {
+            "description": "Segment identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "description": "Reason for accepting the failure, at most 1024 bytes.",
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The acceptance reason and the required requested_by identifier.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AcceptResponse"
+                }
+              }
+            },
+            "description": "The segment state after accepting the failure and the latest cursor"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The requested_by or reason is missing, malformed or too long"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment is not in the failed state"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Accept a failed merge segment's failure",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": false,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/segments/{id}/cancel": {
+      "post": {
+        "description": "Voids the identified open segment and every later open segment, rolls next_base back to the previous open segment head or the target head, appends one segment_voided event per segment, and queues pending cancel_run and close_check_request actions for affected checks. It does not delete segment branches. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment has already landed or been voided, or 500 for an unexpected internal error.",
+        "operationId": "train.cancel",
+        "parameters": [
+          {
+            "description": "Segment identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "description": "Reason for cancelling, at most 1024 bytes.",
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The cancellation reason and the required requested_by identifier.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            },
+            "description": "The voided segments, the rolled-back next_base and the latest cursor"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The reason or requested_by is missing, malformed or too long"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment has already landed or been voided"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Cancel a merge segment and supersede later segments",
+        "x-speed-mcp": {
+          "destructive": true,
+          "idempotent": false,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/segments/{id}/retry": {
+      "post": {
+        "description": "Accepts a retry for a failed segment: moves it to checking, appends one segment_retry_requested event and queues rerun_failed_jobs pending actions for the affected workflow runs. GitHub rerun calls are performed asynchronously by the action executor. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, and 409 invalid-state when the segment is not failed, the target is paused, a normal segment runs under breakage, or the failure came only from commit statuses, or 500 for an unexpected internal error.",
+        "operationId": "train.retry",
+        "parameters": [
+          {
+            "description": "Segment identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The required requested_by identifier.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetryResponse"
+                }
+              }
+            },
+            "description": "The segment state after accepting the retry and the latest cursor"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The requested_by field is missing, malformed or too long"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The segment is not in a retryable state"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Retry failed checks of a failed merge segment",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": false,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/submit": {
+      "post": {
+        "description": "Validates and accepts a merge segment, writes the accepted segment, advances next_base and appends segment_accepted. Normal mode requires base to equal next_base; urgent mode inserts after an existing open segment head and voids the later segments through pending cancel_run and close_check_request actions. The service reads GitHub branch heads and the project git repository for validation; it does not wait for checks or landing. An identical open target, branch, head and mode is idempotent. Returns 400 invalid-request, 404 not-found, 409 conflict with next_base, current_target_head, insert_points, actual_head, branch_in_flight, capacity or max_targets, 409 invalid-state when the target is paused or broken, 502 github-error or auth-error, 503 rate-limited, or 500 for an unexpected internal error.",
+        "operationId": "train.submit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "base": {
+                    "description": "Next base in normal mode, or an insert point in urgent mode.",
+                    "type": "string"
+                  },
+                  "branch": {
+                    "description": "Remote merge segment branch, starting with train/<target>/.",
+                    "type": "string"
+                  },
+                  "head": {
+                    "description": "Merge segment head commit SHA.",
+                    "type": "string"
+                  },
+                  "mode": {
+                    "description": "Submission mode; normal is the default.",
+                    "enum": [
+                      "normal",
+                      "urgent"
+                    ],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "description": "Required for urgent submissions, at most 1024 bytes.",
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  },
+                  "tag": {
+                    "description": "Opaque caller association tag.",
+                    "type": "string"
+                  },
+                  "target": {
+                    "description": "Target branch name matching allowed-targets.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "target",
+                  "branch",
+                  "head",
+                  "base",
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The segment to submit: target, branch, head, base, requested_by and optional tag or mode, with reason required for urgent mode.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SubmitResponse"
+                }
+              }
+            },
+            "description": "The accepted segment, or the existing segment on an idempotent match"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "A field is missing or invalid, the branch prefix is wrong, or the target is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target or the segment branch does not exist remotely"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorBody"
+                }
+              }
+            },
+            "description": "A conflict or invalid-state refusal: stale base, invalid insert point, non-linear history, branch in flight, capacity, max_targets, paused target or broken target"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub is unreachable or rejected the credentials"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub rate limit is exhausted; retry after the reset"
+          }
+        },
+        "security": [],
+        "summary": "Submit a merge segment to a target",
+        "x-speed-mcp": {
+          "destructive": true,
+          "idempotent": true,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/events": {
+      "get": {
+        "description": "Reads events after since in ascending id order, optionally long-polling up to wait seconds and stopping at until or the current latest cursor. The page is bounded by limit and a 512 KiB encoded byte budget and reports next_cursor and has_more. It reads only SQLite and performs no GitHub call. Returns 400 invalid-request with target and allowed_targets for a disallowed target or latest_cursor for an out-of-range since, 404 not-found when the target is not registered or is invalid, and 410 cursor-expired with oldest_supported_cursor and latest_cursor when since is before retained events, or 500 for an unexpected internal error.",
+        "operationId": "train.events",
+        "parameters": [
+          {
+            "description": "Exclusive start cursor; omitted starts at the current latest cursor.",
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Long-poll wait in seconds, 0 to 30; omitted is 0.",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum events in the page, 1 to 1000; omitted is 200.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive upper cursor bound; omitted reads up to the current latest cursor.",
+            "in": "query",
+            "name": "until",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventsResponse"
+                }
+              }
+            },
+            "description": "The events page and continuation cursor"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EventsInvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "A parameter is out of range or malformed, the target is not allowed, or since is outside the cursor range"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target is not registered or is invalid"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CursorExpiredErrorBody"
+                }
+              }
+            },
+            "description": "The requested since cursor is older than retained events"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Read target events after a cursor",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": true,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/pause": {
+      "post": {
+        "description": "Stops accepting new segments including urgent ones and stops starting checks and landing passed segments; checks already running continue. The first pause writes the paused state and appends target_paused; pausing an already paused target is idempotent and returns the existing state, since and reason without another event. It updates only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid fields, 404 not-found when the target is not registered or is invalid, and 500 for an unexpected internal error.",
+        "operationId": "train.pause",
+        "parameters": [
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "description": "Reason for pausing, at most 1024 bytes.",
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "reason",
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The pause reason and the required requested_by identifier.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PauseResponse"
+                }
+              }
+            },
+            "description": "The paused state, start time and reason"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target is not allowed, or the reason or requested_by is missing or too long"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target is not registered or is invalid"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Pause a target's intake and scheduling",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/report": {
+      "get": {
+        "description": "Returns landed and voided segment history, check statistics, first-pass and landing rates, breakages, retry and urgent-insert counts, fixed report histograms and per-check job timings for the requested window. The window defaults to the last 30 days; limit caps each list and has_more reports truncation while aggregates cover the full window. Reads only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid since or limit, 404 not-found when the target does not exist, and 500 for an unexpected internal error.",
+        "operationId": "train.report",
+        "parameters": [
+          {
+            "description": "Window start as an RFC3339 time; omitted defaults to 30 days before now.",
+            "in": "query",
+            "name": "since",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum entries per list, 1 to 1000; omitted is 200.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReportResponse"
+                }
+              }
+            },
+            "description": "The target report for the window"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target is not allowed, or since or limit is invalid"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Read target history and performance metrics",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": true,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/resume": {
+      "post": {
+        "description": "Clears the manual pause, resumes intake, scheduling and landing, and appends target_resumed. It does not clear a breakage: the returned state is broken when the target is still broken, otherwise running. It updates only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target, a missing requested_by or an optional reason longer than 1024 bytes, 404 not-found when the target is not registered or is invalid, 409 invalid-state when the target is not paused, or 500 for an unexpected internal error.",
+        "operationId": "train.resume",
+        "parameters": [
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "reason": {
+                    "description": "Optional reason for resuming, at most 1024 bytes.",
+                    "type": "string"
+                  },
+                  "requested_by": {
+                    "description": "Identifier of the caller.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "requested_by"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The optional resume reason and the required requested_by identifier.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumeResponse"
+                }
+              }
+            },
+            "description": "The target state after resuming: running or broken"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target is not allowed, requested_by is missing, or the optional reason is too long"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target is not registered or is invalid"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target is not paused"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the endpoint's limit"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          }
+        },
+        "security": [],
+        "summary": "Resume a paused target",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": false,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/status": {
+      "get": {
+        "description": "Returns the target head, next base, open segments with their blocked reasons, resources, breakage and pause state, observation time and event cursor. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets read only the SQLite snapshot. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error when GitHub fails, 503 rate-limited, or 500 for an unexpected internal error.",
+        "operationId": "train.status",
+        "parameters": [
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            },
+            "description": "The target snapshot"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target does not match allowed_targets, or the request is malformed"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target or its remote branch does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorBody"
+                }
+              }
+            },
+            "description": "The registered target limit max_targets has been reached"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub is unreachable or rejected the credentials"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub rate limit is exhausted; retry after the reset"
+          }
+        },
+        "security": [],
+        "summary": "Read a target status snapshot",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": true,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/sync": {
+      "post": {
+        "description": "Triggers one complete target tick and waits for it for up to 30 seconds, reading GitHub checks and branch state and advancing local state and pending remote actions as the tick requires, then returns the latest cursor and observation time. It writes no audit event and repeating it has no additional effect. Returns 400 invalid-request for a disallowed target, 404 not-found when the target does not exist, 409 branch-protected when landing is rejected by protection rules, 502 github-error or auth-error, 503 rate-limited, 500 for an unexpected internal error, and 504 timeout when the tick does not finish in 30 seconds.",
+        "operationId": "train.sync",
+        "parameters": [
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncResponse"
+                }
+              }
+            },
+            "description": "The cursor and observation time after the tick"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target does not match allowed_targets"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Branch protection rejected landing the next passed segment"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub is unreachable or rejected the credentials"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub rate limit is exhausted; retry after the reset"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The reconciliation tick did not finish within 30 seconds"
+          }
+        },
+        "security": [],
+        "summary": "Run an immediate target reconciliation tick",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": false,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    },
+    "/trains/{target}/watch": {
+      "get": {
+        "description": "Opens a text/event-stream response that first sends a ready frame and then pushes every event committed for the target in order. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets stream from SQLite without GitHub calls. The stream ends on client disconnect, overflow, target removal, or service drain. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error, 503 rate-limited before the stream starts, or 500 for an unexpected internal error.",
+        "operationId": "train.watch",
+        "parameters": [
+          {
+            "description": "Target branch name; a slash is written as ~ in the path.",
+            "in": "path",
+            "name": "target",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {}
+            },
+            "description": "A server-sent event stream of ready and event frames",
+            "headers": {
+              "Cache-Control": {
+                "description": "Always no-store: an event stream must not be cached.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorBody"
+                }
+              }
+            },
+            "description": "The target does not match allowed_targets"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The target or its remote branch does not exist"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConflictErrorBody"
+                }
+              }
+            },
+            "description": "The registered target limit max_targets has been reached"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "An unexpected internal error occurred"
+          },
+          "502": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub is unreachable or rejected the credentials"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "GitHub rate limit is exhausted; retry after the reset"
+          }
+        },
+        "security": [],
+        "summary": "Stream target events as server-sent events",
+        "x-speed-mcp": {
+          "destructive": false,
+          "idempotent": true,
+          "read_only": true,
+          "servers": [
+            "train"
+          ]
+        }
+      }
+    }
+  }
+}
