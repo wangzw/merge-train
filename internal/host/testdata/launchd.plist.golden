@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.merge-train.demo6f704473</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/merge-train</string>
+		<string>--project</string>
+		<string>/opt/merge-train/demo</string>
+		<string>--config</string>
+		<string>/opt/merge-train/demo/.merge-train/config.yaml</string>
+		<string>serve</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/opt/merge-train/demo</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>/opt/merge-train/demo/.merge-train/logs/daemon.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/opt/merge-train/demo/.merge-train/logs/daemon.err.log</string>
+</dict>
+</plist>
