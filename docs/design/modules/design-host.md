@@ -12,7 +12,7 @@
 
 ## 职责
 
-- 解析命令行：读取 `--project`、`--config` 与子命令，把项目根解析为绝对路径并切换工作目录；`version` 不要求项目。结果：后续步骤拿到确定的项目根与配置路径（REQ-operations-001）。
+- 解析命令行：speed 命令树提供根分组节点与 `serve`、`setup`、`migrate`、`version` 这些 Client 动词及帮助与补全，宿主在 ClientAction 内读取 `--project`、`--config`，把项目根解析为绝对路径并切换工作目录；`version` 不要求项目。结果：后续步骤拿到确定的项目根与配置路径（REQ-operations-001）。
 - 建立运行目录与单例锁：创建 `.merge-train/` 下的日志、备份、临时与 worktree 目录，取得 `daemon.lock` 的排他文件锁。结果：同一项目同时只有一个 `serve`、`migrate` 或 `setup` 在运行（REQ-operations-002、REQ-operations-003）。
 - 生成或校验项目配置：`setup` 在配置缺失时按模板生成，分配回环端口，写运行目录的 `.gitignore`；配置存在时校验并保留，`--force` 整份重写，其余开关只改对应键。
 - 校验宿主约束：监听地址只允许回环，端口非零，HTTP 排空时限大于 `train.events` 的 30 秒长轮询上限，监听写出时限为 `0s`，`mcp.max-result-bytes` 不小于 1 MiB 且 `mcp.max-event-bytes` 不小于 256 KiB，固定端点与 MCP 服务器存在且前缀覆盖必需路由，MCP 路径落在其端点前缀内，端点引用存在，`github.owner` 与 `github.repo` 必填，数据库定位符必须指向运行目录内的 `state.db`，日志文件落在运行目录内，托管类型受支持。结果：不满足时在装配之前失败，不打开端口（REQ-operations-006）。写出时限为 `0s` 是 `train.watch` 长连接的前提。
@@ -48,40 +48,49 @@
 
 ### 命令行
 
-`--project` 与 `--config` 是宿主参数，可写在子命令之前或之后。宿主自己解析它们与命令动词并在装配前移除；项目配置以 `file:` 定位符交给 speed 的 `config.Load`，取得的配置读取器由宿主供给驱动，不经过 speed 的命令树。`-h`、`--help` 与 `help [command]` 打印用法并以 0 退出，不解析项目根。
+命令行由 speed 的 `pkg/config` 命令树提供。根节点是非 Client 的分组节点，不带 `Do`，单独运行或给出 `-h`、`--help` 时打印帮助；`serve`、`setup`、`migrate`、`version` 是根节点下的 Client 动词，`help` 与 `completion` 由命令树生成。帮助与补全在 ClientAction 之前处理，以 `0` 退出，写标准输出，不解析项目根，也不创建运行目录。
+
+每个 Client 动词声明自己的宿主参数：`serve`、`setup`、`migrate`、`version` 都接受 `--project` 与 `--config`，`version` 接受并忽略这两个参数；`setup` 另接受 `--port`、`--daemon`、`--mcp`、`--client-name` 与 `--force`。`--project` 与 `--config` 可写在动词之前或之后，两个位置由所选动词的同一组参数解析，重复给出时后出现的值生效。动词声明的 `--config FILE` 是项目配置路径，按宿主路径语义相对项目根解析，不是 speed 的配置定位符。根帮助中另有 speed 编译器保留的 `--config LOCATOR`，它只作根帮助说明，不对任何动词生效；写在动词前的 `--config` 也由所选动词按自己的 `--config FILE` 解析。
+
+宿主在 ClientAction 内解码本动词的参数，解析项目根与配置路径，切换工作目录，创建运行目录并取得单例锁；`setup` 在读取项目配置之前先读取全局配置并生成或校验项目配置。随后宿主以转义后的 `file:///` URI 调用 speed 的 `config.Load` 读取项目配置并校验宿主约束，计算迁移集指纹，按需在迁移前备份 `state.db`，把取得的配置读取器 `Supply` 给注册表，按配置选择 Participants 并 `Drive`。锁、备份、目录切换、配置路径与驱动的所有权在宿主；speed 提供命令树、参数解析、帮助与补全。`version` 不进入项目解析与装配，打印 `merge-train <Version>`。
+
+未知命令、未知 `help` 主题、`help` 的多余参数以及带 `--help`/`-h` 的未知命令由宿主在调用命令树之前作为用法错误拒绝；未知参数、缺少参数值、类型不匹配与多余的位置参数由命令树作为用法错误拒绝；宿主在 ClientAction 内校验 `--port`、`--mcp`、`--daemon`、`--client-name` 与 `--force` 的取值。用法错误写标准错误并以 `2` 退出，不带错误标识；宿主编排返回的错误按错误与失败语义表映射标识与退出码。错误不写标准输出；正常输出与帮助写标准输出，不写标准错误。
 
 | 命令 | 参数 | 行为 |
 |---|---|---|
+| 根命令（无动词） | `--project`、`--config LOCATOR` | 打印根帮助并退出；根节点是分组节点，不执行动作，不解析项目根。 |
 | `serve` | `--project`、`--config` | 前台运行常驻进程，直到收到 `SIGTERM` 或 `SIGINT`。 |
 | `setup` | `--project`、`--config`、`--port`、`--daemon`、`--mcp`、`--client-name`、`--force` | 初始化或校验运行目录，生成项目配置与 MCP 注册，按需生成托管配置，施加迁移。 |
 | `migrate` | `--project`、`--config` | 取得锁，按需备份，施加待执行迁移，退出。不打开 HTTP 监听。 |
-| `version` | 无 | 打印程序名与版本号，退出。 |
-| `help [command]` | 可选命令名 | 打印用法；`-h` 与 `--help` 可在子命令前后使用。 |
+| `version` | `--project`、`--config`（接受并忽略） | 打印程序名与版本号，退出；不解析项目根，不创建运行目录。 |
+| `help [command]` | 可选命令名 | 打印根命令或指定命令的用法；`-h` 与 `--help` 可用于根命令与每个子命令。 |
+| `completion SHELL` | `bash`、`zsh`、`fish` 或 `powershell` | 打印对应的 shell 补全脚本。 |
 
 | 参数 | 缺省 | 含义 |
 |---|---|---|
-| `--project DIR` | 当前工作目录所在的 git 工作树顶 | 项目根。路径先解析为绝对路径，再切换工作目录。 |
-| `--config FILE` | `<项目根>/.merge-train/config.yaml` | 项目配置路径。相对路径相对项目根解析。 |
+| `--project DIR` | 当前工作目录所在的 git 工作树顶 | 项目根。可写在动词之前或之后；路径先解析为绝对路径，再切换工作目录。 |
+| `--config FILE` | `<项目根>/.merge-train/config.yaml` | 项目配置路径。可写在动词之前或之后；相对路径相对项目根解析。每个动词自己的 `--config FILE` 是权威路径参数。 |
+| `--config LOCATOR`（仅根帮助） | 无 | speed 编译器保留在根帮助中的配置定位符说明，不对任何动词生效；动词的 `--config` 按 `FILE` 路径处理，不按 URI 定位符处理。 |
 | `--port N` | 已有配置的监听端口，否则从全局配置的端口区间分配 | `setup` 使用的回环端口，取值 1～65535。低于 1024 的端口通常需要特权，宿主不自行提权，实际可用端口通常从 1024 起。 |
 | `--daemon KIND` | 已有配置的 `host.daemon`，新建配置时取全局配置的 `host.daemon` | `none`、`auto`、`launchd` 或 `systemd`。`auto` 在 macOS 选 launchd，在 Linux 选 systemd，其他系统退回 `none`。 |
 | `--mcp BOOL` | `true` | 是否写入或更新 `.mcp.json`。 |
 | `--client-name NAME` | 已有配置的 `host.mcp-client-name`，新建配置时取全局配置的 `host.mcp-client-name` | `.mcp.json` 中本服务的键名。 |
 | `--force` | 关闭 | 按模板重新生成项目配置并覆盖已有值；`.mcp.json` 始终按合并规则更新，不需要这个开关。 |
 
-`--port`、`--daemon` 与 `--client-name` 只更新项目配置里对应的键，其他键保持不变；`--force` 才按模板整份重写。
+宿主参数接受 `--flag VALUE` 与 `--flag=VALUE` 两种写法，重复给出时最后一个值生效。`--port`、`--daemon` 与 `--client-name` 只更新项目配置里对应的键，其他键保持不变；`--force` 才按模板整份重写。
 
-退出码：`0` 表示成功；`1` 表示启动或运行失败；`2` 表示参数、配置或 `setup` 的输入不合法；`130` 表示第二次收到停止信号后立即退出。
+退出码：`0` 表示成功；`1` 表示启动或运行失败；`2` 表示参数、配置或 `setup` 的输入不合法；`130` 表示第二次收到停止信号后立即退出。命令行用法错误不带错误标识；其余宿主编排错误带错误与失败语义表中的标识。
 
 ### 配置
 
-配置分两层。全局配置只由 `setup` 读取，提供生成项目配置时的默认值；`serve` 与 `migrate` 只把项目配置作为 speed 的主配置源。全局配置不含项目运行文件，也不在运行期重新读取。
+配置分两层。全局配置只由 `setup` 读取，提供生成项目配置时的默认值；`serve` 与 `migrate` 只从项目配置读取运行配置。宿主在装配前解析项目配置路径，以 `file:` 定位符调用 speed 的 `config.Load`；根帮助中的 `--config LOCATOR` 不参与配置读取。全局配置不含项目运行文件，也不在运行期重新读取。
 
 | 层 | 路径 | 读取者 | 内容 |
 |---|---|---|---|
 | 全局配置 | `$MERGE_TRAIN_GLOBAL_CONFIG`，否则 `$XDG_CONFIG_HOME/merge-train/config.yaml`，否则 `~/.config/merge-train/config.yaml` | `setup` | 端口区间、备份份数、托管方式、MCP 键名与托管标签前缀的默认值。文件缺失时使用内置默认值。 |
 | 项目配置 | `--config`，否则 `$MERGE_TRAIN_CONFIG`，否则 `<项目根>/.merge-train/config.yaml` | `setup`、`serve`、`migrate` | 本项目的宿主、日志、HTTP、ops、MCP、数据库、GitHub、observe 与 train 配置。 |
 
-配置值的优先级从低到高为：内置默认值、`setup` 从全局配置抄入项目配置的值、项目配置。运行期只读项目配置。`--config` 与 `MERGE_TRAIN_CONFIG` 只选择项目配置文件路径，`MERGE_TRAIN_GLOBAL_CONFIG` 只供 `setup` 选择全局配置路径，都不是运行期的键值覆盖；修改全局配置不会改变已经生成的项目配置。
+配置值的优先级从低到高为：内置默认值、`setup` 从全局配置抄入项目配置的值、项目配置。运行期只读项目配置。`--config FILE` 与 `MERGE_TRAIN_CONFIG` 只选择项目配置文件路径，`MERGE_TRAIN_GLOBAL_CONFIG` 只供 `setup` 选择全局配置路径，都不是运行期的键值覆盖；修改全局配置不会改变已经生成的项目配置。
 
 全局配置键：
 
@@ -248,8 +257,8 @@ train:
 
 | 依赖 | 用途 | 约束 |
 |---|---|---|
-| speed `core` | 模块注册、驱动阶段、资源查询 | 宿主是唯一写出命令树并发起驱动的地方。 |
-| speed `config` | 项目配置的解析、层叠与读取接口 | 项目配置是唯一主配置源；宿主不自建第二套解析。 |
+| speed `core` | 模块注册、驱动阶段、资源查询 | 宿主是唯一声明命令树并发起驱动的地方。 |
+| speed `config` | 命令树、参数解析、帮助与补全，以及项目配置的解析、层叠与读取接口 | 命令树承载根分组与 Client 动词；项目配置是唯一主配置源，宿主用 `config.Load` 读取并驱动，不自建命令行或配置解析。 |
 | speed `log` | 结构化日志、轮转与刷新 | 文件输出固定在 `.merge-train/logs/`。 |
 | speed `db` 与 `db.sqlite` | 连接、迁移、事务、SQLite 驱动 | 宿主只决定迁移时机与备份，不执行 SQL。 |
 | speed `http` | 监听、路由、中间件与排空 | 监听地址由配置给定，宿主校验回环。 |
@@ -424,10 +433,10 @@ type runtimePaths struct {
 
 ### 启动
 
-1. 解析 `--project`、`--config` 与子命令。`version` 直接打印并退出。项目根解析为绝对路径，用 git 工作树顶校正；不在工作树内时报 `not-a-project`。
+1. 解析命令行：命令树选定动词并解码 `--project`、`--config`。`version` 直接打印并退出，不解析项目根。其他动词由宿主在 ClientAction 中把项目根解析为绝对路径，用 git 工作树顶校正；不在工作树内时报 `not-a-project`。
 2. 切换工作目录到项目根，把配置路径解析为绝对路径。只确保运行目录存在并打开 `daemon.lock`；不创建其他子目录，也不写 `.gitignore` 或其他文件。
 3. 取得 `daemon.lock` 的排他锁。锁已占用时报 `lock-held`，读出占用者的 `pid`、`started_at` 与已有时的 `address`，不改写任何文件；取得锁后先写入初始持有者记录（`pid`、`project`、`started_at`、`version`），再创建日志、备份、临时与 worktree 子目录，删除上一次崩溃残留的 `runtime.json`，写入 `.gitignore`。读到配置后再在原文件描述符上原地更新持有者记录的 `address` 与 `config`。
-4. `setup` 的配置生成在 speed 读取主配置源之前完成：配置缺失时读取全局配置、按模板生成项目配置并分配端口，生成的配置随即作为本次驱动的主配置源；配置存在时校验并保留，`--port`、`--daemon` 与 `--client-name` 只更新对应键，`--force` 才整份重写。`serve` 与 `migrate` 读取项目配置，配置缺失时报 `config-error` 并提示运行 `setup`。
+4. `setup` 的配置生成在宿主调用 `config.Load` 之前完成：配置缺失时读取全局配置、按模板生成项目配置并分配端口，生成的配置随即作为本次驱动的项目配置；配置存在时校验并保留，`--port`、`--daemon` 与 `--client-name` 只更新对应键，`--force` 才整份重写。`serve` 与 `migrate` 读取项目配置，配置缺失时报 `config-error` 并提示运行 `setup`。
 5. 校验宿主约束。失败时报 `config-error`，指出键路径与原值。
 6. 计算迁移集指纹。`state.db` 存在且指纹与文件不同，或指纹文件缺失时，备份数据库；备份失败中止启动。
 7. 发起驱动。`serve` 推进到 `Serve`，`migrate` 与 `setup` 推进到 `Migrate`。
@@ -513,7 +522,7 @@ type runtimePaths struct {
 
 | 能力 | 状态 | 代码 |
 |---|---|---|
-| 命令行、子命令与项目根解析 | 已实现 | `cmd/merge-train/main.go` `main`、`internal/host/cli.go` `parseCommand`、`internal/host/project.go` `resolveProjectRoot`、`internal/host/run.go` `runMain` |
+| 命令行、子命令与项目根解析 | 已实现 | `cmd/merge-train/main.go` `main`、`internal/host/command.go` `newHostCommandApp`、`internal/host/cli.go` `hostCommonItems`、`internal/host/project.go` `resolveProjectRoot`、`internal/host/run.go` `runMain` |
 | 配置生成、校验与运行目录布局 | 已实现 | `internal/host/config.go` `ensureProjectConfig`、`internal/host/validate.go` `validateHostConfiguration`、`internal/host/paths.go` `prepareRuntimeLayout` |
 | 单例锁与端口分配 | 已实现 | `internal/host/lock.go` `acquireLock`、`internal/host/ports.go` `allocateLoopbackPort` |
 | MCP 注册合并与托管配置生成 | 已实现 | `internal/host/mcpjson.go` `mergeMCPConfig`、`internal/host/managed.go` `writeManagedConfig` |
