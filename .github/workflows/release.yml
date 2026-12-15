@@ -1,0 +1,125 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.goos }}-${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+    defaults:
+      run:
+        working-directory: repo
+    steps:
+      - name: Checkout merge-train
+        uses: actions/checkout@v7
+        with:
+          path: repo
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - name: Cache speed checkout
+        id: speed-cache
+        uses: actions/cache@v6
+        with:
+          path: speed
+          key: speed-pkg-${{ runner.os }}-179437b84f6e96bffea72025134eecdd94af3fa6
+
+      - name: Checkout speed
+        if: steps.speed-cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: wangzw/speed
+          ref: 179437b84f6e96bffea72025134eecdd94af3fa6
+          path: speed
+          fetch-depth: 1
+          sparse-checkout: pkg
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: repo/go.mod
+          cache: true
+          cache-dependency-path: repo/go.*
+
+      - name: Build binary
+        env:
+          TARGET_GOOS: ${{ matrix.goos }}
+          TARGET_GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS="$TARGET_GOOS" GOARCH="$TARGET_GOARCH" go build -trimpath \
+            -ldflags "-s -w -X github.com/wangzw/merge-train/internal/version.Version=${version}" \
+            -o "dist/merge-train-${version}-${TARGET_GOOS}-${TARGET_GOARCH}" ./cmd/merge-train
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: merge-train-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: repo/dist/merge-train-*-${{ matrix.goos }}-${{ matrix.goarch }}
+          if-no-files-found: error
+
+  release:
+    name: publish release assets
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum merge-train-* > checksums.txt
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/merge-train-* dist/checksums.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/merge-train-* dist/checksums.txt \
+              --title "$RELEASE_TAG" --generate-notes
+          fi
