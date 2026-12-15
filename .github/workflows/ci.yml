@@ -24,23 +24,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 1
 
-      - name: Cache speed checkout
-        id: speed-cache
-        uses: actions/cache@v6
-        with:
-          path: speed
-          key: speed-pkg-${{ runner.os }}-179437b84f6e96bffea72025134eecdd94af3fa6
-
-      - name: Checkout speed
-        if: steps.speed-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v7
-        with:
-          repository: wangzw/speed
-          ref: 179437b84f6e96bffea72025134eecdd94af3fa6
-          path: speed
-          fetch-depth: 1
-          sparse-checkout: pkg
-
       - name: Prepare Go build cache
         run: mkdir -p ~/.cache/go-build ~/go/pkg/mod
 

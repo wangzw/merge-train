@@ -15,20 +15,12 @@ The service persists state in SQLite inside the project directory, processes sta
 
 ## Requirements and Build
 
-Go 1.27.4, git, and credentials for the GitHub repository are required. `go.mod` uses a local `replace` directive pointing to the sibling speed repository:
-
-```text
-workspace/
-├── merge-train/
-└── speed/
-```
+Go 1.27.4, git, network access to the Go module proxy or GitHub, and credentials for the GitHub repository are required. `go.mod` resolves `github.com/vislake/speed/pkg` through a `replace` directive to the pinned `github.com/wangzw/speed/pkg` module.
 
 Fetch the sources and build:
 
 ```sh
 git clone https://github.com/wangzw/merge-train.git
-git clone https://github.com/wangzw/speed.git
-git -C speed checkout 179437b84f6e96bffea72025134eecdd94af3fa6
 cd merge-train
 make build
 ./merge-train version
