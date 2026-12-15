@@ -87,6 +87,10 @@ make check
 
 Tests are organized in tiers L0 to L3, covering state-machine tables, components, HTTP/MCP interface integration and real-process end-to-end scenarios. The coverage mapping lists the end-to-end tests for every requirement; see the [testing module design](docs/design/modules/design-testing.md). Pull requests run `make check` through `.github/workflows/ci.yml`; checks on `main` can be dispatched manually.
 
+## Releases
+
+Pushing a `v*` tag or manually dispatching `.github/workflows/release.yml` with a tag builds `merge-train-<version>-<os>-<arch>` binaries for Linux and macOS on amd64 and arm64, writes `checksums.txt`, and uploads them to the GitHub release for that tag.
+
 ## Documentation
 
 - [Requirements overview](docs/prd/README.md)
