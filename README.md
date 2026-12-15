@@ -15,7 +15,7 @@ The service persists state in SQLite inside the project directory, processes sta
 
 ## Requirements and Build
 
-Go 1.27.4, git, network access to the Go module proxy or GitHub, and credentials for the GitHub repository are required. `go.mod` resolves `github.com/vislake/speed/pkg` through a `replace` directive to the pinned `github.com/wangzw/speed/pkg` module.
+Go 1.27.4, git, network access to the Go module proxy or GitHub, and credentials for the GitHub repository are required.
 
 Fetch the sources and build:
 
