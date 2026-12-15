@@ -1005,7 +1005,7 @@ GitHub 不可达期间，GET operation 与 watch 仍从 SQLite 返回已持久�
 
 | 能力 | 状态 | 代码 |
 |---|---|---|
-| 合并段队列与线性校验 | 未实现 | — |
-| 检查集成与失败动作 | 未实现 | — |
-| 落地与断枝 | 未实现 | — |
-| 事件推送 `train.watch` | 未实现 | 无；speed mcp 推送工具已实现 |
+| 合并段队列与线性校验 | 已实现 | `internal/train/submit.go` `Submit`、`internal/train/store.go` `openSegments`、`internal/train/git.go` `validateLinear`、`internal/train/migrations.go` `migrationsResource` |
+| 检查集成与失败动作 | 已实现 | `internal/train/checks.go` `evaluateSegmentChecks`、`internal/train/evidence.go` `buildSegmentFailure`、`internal/train/failure_timeout.go` `stageFailureTimeout`、`internal/train/service_failure_actions.go` `Retry`、`internal/train/service_failure_actions.go` `Accept`、`internal/github/read_checks.go` `CheckRuns`、`internal/github/write_checks.go` `EnsureCheckRequest` |
+| 落地与断枝 | 已实现 | `internal/train/landing.go` `stageLanding`、`internal/train/landing.go` `completeLanding`、`internal/train/breakage.go` `stageBreakage`、`internal/train/breakage.go` `applyBreakageFailure`、`internal/train/breakage.go` `applyBreakagePassed` |
+| 事件推送 `train.watch` | 已实现 | `internal/train/watch.go` `newWatchHandler`、`internal/train/watch.go` `writeWatchStream`、`internal/train/actor.go` `subscribeWatch`、`internal/train/watch_test.go` `TestWatchSSEHeadersReadyAndBaseline` |

@@ -201,8 +201,8 @@ GitHub token 的最小权限是仓库内容写、pull request 写、checks 读�
 
 | 模块 | 状态 |
 |---|---|
-| [host](modules/design-host.md) | 未实现 |
-| [github](modules/design-github.md) | 未实现 |
-| [observe](modules/design-observe.md) | 未实现 |
-| [testing](modules/design-testing.md) | 未实现 |
-| [train](modules/design-train.md) | 未实现 |
+| [host](modules/design-host.md) | 已实现 |
+| [github](modules/design-github.md) | 已实现 |
+| [observe](modules/design-observe.md) | 已实现 |
+| [testing](modules/design-testing.md) | 已实现 |
+| [train](modules/design-train.md) | 已实现 |

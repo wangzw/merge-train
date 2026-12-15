@@ -628,9 +628,9 @@ observe 没有写事务。它不打开数据库连接，不更新任何表，不
 
 | 能力 | 状态 | 代码 |
 |---|---|---|
-| 火车视图与 target 摘要 | 未实现 | — |
-| cursor 变更流与长轮询 | 未实现 | — |
-| 事件 schema 版本与兼容校验 | 未实现 | — |
-| 报告投影与跨 target 聚合 | 未实现 | — |
-| 指标定义、OpenTelemetry 上报与 Prometheus 端点 | 未实现 | — |
-| 结构化日志字段与 observe 记录 | 未实现 | — |
+| 火车视图与 target 摘要 | 已实现 | `internal/observe/views.go` `projectTrainView`、`internal/observe/views.go` `handleTrain`、`internal/observe/views.go` `handleTrains`、`internal/observe/views.go` `fleetEntryFromStatus` |
+| cursor 变更流与长轮询 | 已实现 | `internal/observe/changes.go` `handleChanges`、`internal/observe/changes.go` `parseCursor`、`internal/observe/changes.go` `parseWait` |
+| 事件 schema 版本与兼容校验 | 已实现 | `internal/observe/changes.go` `parseSchemaVersion`、`internal/observe/changes.go` `projectEvents`、`internal/observe/changes.go` `isKnownEventType` |
+| 报告投影与跨 target 聚合 | 已实现 | `internal/observe/report.go` `handleReport`、`internal/observe/report.go` `projectTargetReport`、`internal/observe/report.go` `computeReportTotals`、`internal/observe/report.go` `reportTargets` |
+| 指标定义、OpenTelemetry 上报与 Prometheus 端点 | 已实现 | `internal/observe/metric_defs.go` `allMetricDefinitions`、`internal/metrics/catalog.go` `buildCatalog`、`internal/observe/otel.go` `registerOTel`、`internal/metrics/recorder.go` `NewWithMeterProvider`、`internal/observe/metrics_endpoint.go` `handleMetrics`、`internal/observe/prometheus.go` `renderPrometheus` |
+| 结构化日志字段与 observe 记录 | 已实现 | `internal/observe/views.go` `requestLogger`、`internal/observe/views.go` `logTrainReadFailed`、`internal/observe/changes.go` `logSchemaIncompatible`、`internal/observe/metrics_collect.go` `logMetricsCollectFailed`、`internal/observe/report.go` `warnTargetFailed` |

@@ -512,9 +512,9 @@ type runtimePaths struct {
 
 | 能力 | 状态 | 代码 |
 |---|---|---|
-| 命令行、子命令与项目根解析 | 未实现 | — |
-| 配置生成、校验与运行目录布局 | 未实现 | — |
-| 单例锁与端口分配 | 未实现 | — |
-| MCP 注册合并与托管配置生成 | 未实现 | — |
-| 启动、有序停机与数据库备份迁移 | 未实现 | — |
-| 健康端点的装配与固定配置 | 未实现 | — |
+| 命令行、子命令与项目根解析 | 已实现 | `cmd/merge-train/main.go` `main`、`internal/host/cli.go` `parseCommand`、`internal/host/project.go` `resolveProjectRoot`、`internal/host/run.go` `runMain` |
+| 配置生成、校验与运行目录布局 | 已实现 | `internal/host/config.go` `ensureProjectConfig`、`internal/host/validate.go` `validateHostConfiguration`、`internal/host/paths.go` `prepareRuntimeLayout` |
+| 单例锁与端口分配 | 已实现 | `internal/host/lock.go` `acquireLock`、`internal/host/ports.go` `allocateLoopbackPort` |
+| MCP 注册合并与托管配置生成 | 已实现 | `internal/host/mcpjson.go` `mergeMCPConfig`、`internal/host/managed.go` `writeManagedConfig` |
+| 启动、有序停机与数据库备份迁移 | 已实现 | `internal/host/serve.go` `runServe`、`internal/host/signals.go` `signalContext`、`internal/host/backup.go` `maybeBackupDatabase`、`internal/host/migrate.go` `driveMigrations` |
+| 健康端点的装配与固定配置 | 已实现 | `internal/host/config.go` `projectConfigTemplate`、`internal/host/validate.go` `ensureEndpointPrefixes`、`internal/host/assembly.go` `serveParticipants` |

@@ -451,14 +451,14 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 
 | 能力 | 状态 | 代码 |
 |---|---|---|
-| 读取 target 分支 head | 未实现 | — |
-| 读取 check-run 与 commit status | 未实现 | — |
-| 读取 workflow run 与 job | 未实现 | — |
-| 读取 required checks | 未实现 | — |
-| 读取 self-hosted runner 状态 | 未实现 | — |
-| 创建与关闭 check request | 未实现 | — |
-| 更新 target 分支 ref | 未实现 | — |
-| 重跑失败 job | 未实现 | — |
-| 条件请求、分页与 ETag 缓存 | 未实现 | — |
-| 限流、退避与请求预算 | 未实现 | — |
-| 错误分类 | 未实现 | — |
+| 读取 target 分支 head | 已实现 | `internal/github/read_checks.go` `BranchHead` |
+| 读取 check-run 与 commit status | 已实现 | `internal/github/read_checks.go` `CheckRuns`、`internal/github/read_checks.go` `CommitStatuses` |
+| 读取 workflow run 与 job | 已实现 | `internal/github/read_runs.go` `WorkflowRuns`、`internal/github/read_runs.go` `WorkflowRun`、`internal/github/read_runs.go` `RunJobs` |
+| 读取 required checks | 已实现 | `internal/github/read_meta.go` `RequiredChecks`、`internal/github/filter.go` `mergeRequiredChecks` |
+| 读取 self-hosted runner 状态 | 已实现 | `internal/github/read_meta.go` `Runners`、`internal/github/filter.go` `summarizeRunners` |
+| 创建与关闭 check request | 已实现 | `internal/github/write_checks.go` `EnsureCheckRequest`、`internal/github/write_checks.go` `CloseCheckRequest` |
+| 更新 target 分支 ref | 已实现 | `internal/github/write_refs.go` `UpdateRef` |
+| 重跑失败 job | 已实现 | `internal/github/write_refs.go` `RerunFailedJobs` |
+| 条件请求、分页与 ETag 缓存 | 已实现 | `internal/github/cache.go` `etagCache`、`internal/github/pagination.go` `parseNextLink`、`internal/github/pipeline.go` `getPage` |
+| 限流、退避与请求预算 | 已实现 | `internal/github/limiter.go` `gate`、`internal/github/backoff.go` `fullJitter`、`internal/github/budget.go` `Budget` |
+| 错误分类 | 已实现 | `internal/github/errors.go` `classifyHTTP`、`internal/github/errors.go` `KindOf`、`internal/github/types.go` `Kind` |
