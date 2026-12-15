@@ -30,80 +30,80 @@
 每个项目必须由一个本机常驻进程服务。
 
 - **验收**：服务在一个项目上启动后，工程师会话关闭不影响它继续推进和落地。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/isolation_test.go` `TestIsolationDaemonPersistence`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationSingleInstanceLock`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationLoopbackAndRuntimeFiles`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationNoGitHubCredentials`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleVersion`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupTemplateAndPorts`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupIdempotent`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupSelectiveFlagsAndForce`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMCPConfig`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMigrateBackupAndFailure`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsMatrix`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsBoundaryValuesAccepted`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsSetupCategories`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonLockHeld`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonGracefulShutdown`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonSecondSignal`
 
 ### REQ-operations-002
 
 同一项目不得同时运行两个服务实例。
 
 - **验收**：系统拒绝第二个实例启动，第一个实例继续服务。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/isolation_test.go` `TestIsolationDaemonPersistence`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationSingleInstanceLock`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationLoopbackAndRuntimeFiles`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationNoGitHubCredentials`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleVersion`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupTemplateAndPorts`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupIdempotent`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupSelectiveFlagsAndForce`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMCPConfig`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMigrateBackupAndFailure`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsMatrix`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsBoundaryValuesAccepted`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsSetupCategories`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonLockHeld`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonGracefulShutdown`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonSecondSignal`
 
 ### REQ-operations-003
 
 项目状态、锁、日志与临时文件必须留在项目目录内。
 
 - **验收**：删除或搬迁项目目录时，项目的全部运行数据随之移动；全局目录不含该项目的运行文件。项目根的 `.mcp.json` 与用户目录的 launchd plist/systemd unit 属于集成配置，不随目录移动；搬迁后重新运行 setup 生成新托管配置并移除旧项。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/isolation_test.go` `TestIsolationDaemonPersistence`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationSingleInstanceLock`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationLoopbackAndRuntimeFiles`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationNoGitHubCredentials`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleVersion`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupTemplateAndPorts`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupIdempotent`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupSelectiveFlagsAndForce`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMCPConfig`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMigrateBackupAndFailure`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsMatrix`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsBoundaryValuesAccepted`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsSetupCategories`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonLockHeld`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonGracefulShutdown`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonSecondSignal`
 
 ### REQ-operations-004
 
 调用方必须能通过 MCP 工具与 HTTP 接口访问系统能力。
 
 - **验收**：同一项能力通过两种入口都能调用，结果一致。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestMatchesToolsList`、`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestOpenAPIMergesObserveFragment`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceOperationsMatch`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceProblemDocuments`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceWatchStream`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceWatchEndsWithEmptyResult`
 
 ### REQ-operations-005
 
 服务必须在启动时读取当前项目配置；修改后的配置在下一次启动时生效。
 
 - **验收**：修改允许的 target 或资源设置并重启服务后，新的设置生效；重启前保持旧配置。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l2/config_reload_test.go` `TestConfigReload`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleVersion`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupTemplateAndPorts`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupIdempotent`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupSelectiveFlagsAndForce`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMCPConfig`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMigrateBackupAndFailure`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsMatrix`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsBoundaryValuesAccepted`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsSetupCategories`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonLockHeld`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonGracefulShutdown`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonSecondSignal`
 
 ### REQ-operations-006
 
 服务必须只监听本机回环地址。
 
 - **验收**：从非回环地址无法连接服务端口；本机调用方可以连接。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/isolation_test.go` `TestIsolationDaemonPersistence`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationSingleInstanceLock`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationLoopbackAndRuntimeFiles`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationNoGitHubCredentials`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleVersion`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupTemplateAndPorts`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupIdempotent`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleSetupSelectiveFlagsAndForce`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMCPConfig`、`internal/testkit/suites/l3/host_lifecycle_test.go` `TestHostLifecycleMigrateBackupAndFailure`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsMatrix`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsBoundaryValuesAccepted`、`internal/testkit/suites/l3/host_config_errors_test.go` `TestHostConfigErrorsSetupCategories`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonLockHeld`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonGracefulShutdown`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonSecondSignal`
 
 ### REQ-operations-007
 
 服务必须能在崩溃后恢复未完成的检查请求与落地动作。
 
 - **验收**：在检查请求创建或落地过程中终止服务，重启后不重复落地、不丢失已接收合并段。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryLandWalkthrough`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryLandNotApplied`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryCheckRequestCreate`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryLandingCleanupActions`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryCancelRun`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryRerunFailedJobs`、`internal/testkit/suites/l3/crash_recovery_test.go` `TestCrashRecoveryPreservesAcceptedSegments`、`internal/testkit/suites/l1/db_constraints_test.go` `TestDBConstraintsSchemaMetadata`、`internal/testkit/suites/l1/db_constraints_test.go` `TestDBPartialUniqueAndRuntimeDedup`、`internal/testkit/suites/l1/db_constraints_test.go` `TestDBCascadeCleanupDeletesChildren`、`internal/testkit/suites/l1/db_constraints_test.go` `TestDBEventSequenceSurvivesCleanup`
 
 ### REQ-operations-008
 
 服务必须能从 GitHub 读取 required checks、runner 状态，并能重跑失败的 job。
 
 - **验收**：服务能按项目声明判定检查，能发现可用的 self-hosted runner，能重跑失败 job。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l1/github_unreachable_test.go` `TestGitHubUnreachableMatrix`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults5xxRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults429RateLimitRecoversToFailure`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsTimeoutRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsRequiredChecksRunnersAndRerun`
 
 ### REQ-operations-009
 
 调用方不得需要持有 GitHub 凭据。
 
 - **验收**：调用方只使用服务提供的 MCP 或 HTTP 接口；GitHub 凭据只存在于服务进程。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l3/isolation_test.go` `TestIsolationDaemonPersistence`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationSingleInstanceLock`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationLoopbackAndRuntimeFiles`、`internal/testkit/suites/l3/isolation_test.go` `TestIsolationNoGitHubCredentials`
 
 ### REQ-operations-010
 
 GitHub 不可达时，系统必须保留已接受状态，并在恢复后继续。
 
 - **验收**：GitHub 不可达期间不丢失已接收合并段；恢复后继续检查、落地或失败处理。
-- **状态**：未实现
-- **端到端测试**：未实现
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults5xxRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults429RateLimitRecoversToFailure`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsTimeoutRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsRequiredChecksRunnersAndRerun`、`internal/testkit/suites/l1/github_unreachable_test.go` `TestGitHubUnreachableMatrix`
 
 ## 数据需求
 

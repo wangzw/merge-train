@@ -65,4 +65,4 @@ target 上出现该合并段的提交，工程师收到落地提交范围。若�
 
 ## 端到端测试
 
-未实现
+`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`
