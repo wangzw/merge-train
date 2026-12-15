@@ -18,7 +18,7 @@ type setupSystemInfo struct {
 	UID        int
 }
 
-func runSetup(ctx context.Context, cmd parsedCommand, paths runtimePaths, globalConfigPath string, info setupSystemInfo, stdout io.Writer) (err error) {
+func runSetup(ctx context.Context, opts setupOptions, paths runtimePaths, globalConfigPath string, info setupSystemInfo, stdout io.Writer) (err error) {
 	if stdout == nil {
 		stdout = io.Discard
 	}
@@ -39,7 +39,7 @@ func runSetup(ctx context.Context, cmd parsedCommand, paths runtimePaths, global
 	if err != nil {
 		return err
 	}
-	if _, err := ensureProjectConfig(paths, cmd.Setup, global); err != nil {
+	if _, err := ensureProjectConfig(paths, opts, global); err != nil {
 		return err
 	}
 	registry, snapshot, err := loadValidatedConfig(ctx, paths, false)
@@ -60,7 +60,7 @@ func runSetup(ctx context.Context, cmd parsedCommand, paths runtimePaths, global
 	if err := wrapMigrationError(driveMigrations(ctx, registry, paths, fingerprint), backupPath); err != nil {
 		return err
 	}
-	if cmd.Setup.MCP {
+	if opts.MCP {
 		if err := mergeMCPConfig(mcpMergeOptions{
 			Path:       paths.MCP,
 			ClientName: snapshot.MCPClientName,

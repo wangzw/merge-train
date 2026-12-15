@@ -12,7 +12,7 @@ import (
 	"github.com/wangzw/merge-train/internal/train"
 )
 
-func runMigrate(ctx context.Context, _ parsedCommand, paths runtimePaths) (err error) {
+func runMigrate(ctx context.Context, paths runtimePaths) (err error) {
 	if err := setupPermissionError("create runtime directory", paths.Dir, ensureRuntimeDir(paths)); err != nil {
 		return err
 	}

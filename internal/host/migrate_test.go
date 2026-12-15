@@ -47,12 +47,7 @@ func migrateTestWriteDatabase(t *testing.T, dbPath string, statements ...string)
 
 func migrateTestRun(t *testing.T, root string, paths runtimePaths) setupTestRunResult {
 	t.Helper()
-	cmd := parsedCommand{
-		Kind:    commandMigrate,
-		Project: root,
-		Config:  paths.Config,
-	}
-	return setupTestRun(t, "migrate", root, cmd, "", setupSystemInfo{})
+	return setupTestRun(t, "migrate", root, paths.Config, setupOptions{}, "", setupSystemInfo{})
 }
 
 func migrateTestRequireFingerprint(t *testing.T, path string) string {

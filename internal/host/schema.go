@@ -57,4 +57,30 @@ func Module() core.Module {
 	}
 }
 
+type commandHostConfig struct {
+	Project *string `config:"project"`
+}
+
+func commandHostSchema() speedconfig.Schema {
+	return speedconfig.Schema{
+		Namespace: hostModuleName,
+		Mounts:    []speedconfig.Mount{{Value: &commandHostConfig{}}},
+		Items: map[string]speedconfig.Item{
+			"project": {
+				Origins:     speedconfig.OriginFlag,
+				FlagName:    "project",
+				Placeholder: "DIR",
+				Description: "Project root (default: current git worktree root)",
+			},
+		},
+	}
+}
+
+func commandHostModule() core.Module {
+	return core.Module{
+		Name:      hostModuleName,
+		Resources: []any{commandHostSchema()},
+	}
+}
+
 func init() { core.ProcessRegistry.Register(Module()) }

@@ -24,7 +24,7 @@ type mainDeps struct {
 	systemInfo func() (setupSystemInfo, error)
 }
 
-// Main parses args, runs the selected command, and returns the process exit code.
+// Main executes the host command tree with args and returns the process exit code.
 // It writes command output to stdout and usage or identified error text to stderr.
 func Main(args []string, stdout, stderr io.Writer) int {
 	if stdout == nil {
@@ -85,97 +85,19 @@ func runMain(args []string, stdout, stderr io.Writer, deps mainDeps) int {
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	cmd, err := parseCommand(args)
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err)
+	if err := validateHostCommandLine(args); err != nil {
+		_, _ = fmt.Fprintln(stderr, "Error:", err)
 		return usageExitCode
 	}
-	if cmd.Kind == commandHelp {
-		if err := printHelp(stdout, cmd.HelpTopic); err != nil {
-			return reportError(stderr, fmt.Errorf("write help: %w", err))
-		}
-		return 0
+	args = normalizeHostCommandArgs(args)
+	app, state := newHostCommandApp(deps, stdout)
+	app.WithArgs(args...).WithStreams(stdout, stderr)
+	err := app.Execute(context.Background())
+	if state.hostErr != nil {
+		return reportError(stderr, state.hostErr)
 	}
-	if cmd.Kind == commandVersion {
-		if err := printVersion(stdout); err != nil {
-			return reportError(stderr, fmt.Errorf("write version: %w", err))
-		}
-		return 0
-	}
-
-	getwd := deps.getwd
-	if getwd == nil {
-		getwd = os.Getwd
-	}
-	cwd, cwdErr := getwd()
-	if cwdErr != nil {
-		cwd = ""
-	}
-	root, err := resolveProjectRoot(cmd.Project, cwd)
 	if err != nil {
-		return reportError(stderr, err)
-	}
-
-	getenv := deps.getenv
-	if getenv == nil {
-		getenv = func(string) string { return "" }
-	}
-	paths := newRuntimePaths(root, resolveConfigPath(root, cmd.Config, getenv("MERGE_TRAIN_CONFIG")))
-	homeDir := deps.homeDir
-	if homeDir == nil {
-		homeDir = os.UserHomeDir
-	}
-	home, homeErr := homeDir()
-	if homeErr != nil {
-		home = getenv("HOME")
-	}
-	globalPath := resolveGlobalConfigPath(getenv, cwd, home, getenv("XDG_CONFIG_HOME"))
-
-	chdir := deps.chdir
-	if chdir == nil {
-		chdir = os.Chdir
-	}
-	if err := chdir(root); err != nil {
-		return reportError(stderr, fmt.Errorf("change working directory to %s: %w", root, err))
-	}
-
-	signalsFn := deps.signals
-	if signalsFn == nil {
-		signalsFn = func() (<-chan os.Signal, func()) { return nil, nil }
-	}
-	signals, stopSignals := signalsFn()
-	if stopSignals != nil {
-		defer stopSignals()
-	}
-	exit := deps.exit
-	if exit == nil {
-		exit = os.Exit
-	}
-	ctx := signalContext(context.Background(), signals, exit)
-
-	switch cmd.Kind {
-	case commandSetup:
-		systemInfo := deps.systemInfo
-		if systemInfo == nil {
-			systemInfo = currentSetupSystemInfo
-		}
-		info, err := systemInfo()
-		if err != nil {
-			return reportError(stderr, err)
-		}
-		if err := runSetup(ctx, cmd, paths, globalPath, info, stdout); err != nil {
-			return reportError(stderr, err)
-		}
-	case commandMigrate:
-		if err := runMigrate(ctx, cmd, paths); err != nil {
-			return reportError(stderr, err)
-		}
-	case commandServe:
-		if err := runServe(ctx, cmd, paths); err != nil {
-			return reportError(stderr, err)
-		}
-	default:
-		return reportError(stderr, fmt.Errorf("unknown command %q", cmd.Kind))
+		return usageExitCode
 	}
 	return 0
 }

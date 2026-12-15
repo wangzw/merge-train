@@ -883,9 +883,7 @@ func TestConfigSetupJSONPathGeneratesUsableConfig(t *testing.T) {
 	root := t.TempDir()
 	configPath := filepath.Join(root, ".merge-train", "config.json")
 	globalPath := filepath.Join(t.TempDir(), "global-config.yaml")
-	cmd := parsedCommand{Kind: commandSetup, Project: root, Config: configPath, Setup: setupOptions{MCP: true, Port: hostCfgTestIntPtr(port)}}
-
-	result := setupTestRun(t, "setup", root, cmd, globalPath, setupTestInfo(t))
+	result := setupTestRun(t, "setup", root, configPath, setupOptions{MCP: true, Port: hostCfgTestIntPtr(port)}, globalPath, setupTestInfo(t))
 	if result.Error != "" {
 		t.Fatalf("runSetup() with JSON config error = %s", result.Error)
 	}
@@ -905,9 +903,7 @@ func TestConfigSetupRejectsUnsupportedExtension(t *testing.T) {
 	root := t.TempDir()
 	configPath := filepath.Join(root, ".merge-train", "config.toml")
 	globalPath := filepath.Join(t.TempDir(), "global-config.yaml")
-	cmd := parsedCommand{Kind: commandSetup, Project: root, Config: configPath, Setup: setupOptions{MCP: true}}
-
-	result := setupTestRun(t, "setup", root, cmd, globalPath, setupTestInfo(t))
+	result := setupTestRun(t, "setup", root, configPath, setupOptions{MCP: true}, globalPath, setupTestInfo(t))
 	if result.Identifier != "config-error" || result.ExitCode != 2 {
 		t.Fatalf("unsupported extension classification = %q/%d (error %q), want config-error/2", result.Identifier, result.ExitCode, result.Error)
 	}

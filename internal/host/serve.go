@@ -70,7 +70,7 @@ func combineServeResult(primary error, cleanup ...error) error {
 	}
 }
 
-func runServe(ctx context.Context, _ parsedCommand, paths runtimePaths) (err error) {
+func runServe(ctx context.Context, paths runtimePaths) (err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

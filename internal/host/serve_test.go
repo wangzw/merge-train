@@ -81,7 +81,7 @@ func serveTestHelperMain() int {
 	signal.Notify(signals, syscall.SIGTERM, syscall.SIGINT)
 	defer signal.Stop(signals)
 	ctx := signalContext(context.Background(), signals, os.Exit)
-	err := runServe(ctx, parsedCommand{Kind: commandServe}, paths)
+	err := runServe(ctx, paths)
 	if err != nil {
 		identifier, code := classifyError(err)
 		if strings.HasPrefix(err.Error(), identifier+": ") {

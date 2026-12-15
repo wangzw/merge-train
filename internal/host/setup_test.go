@@ -28,7 +28,7 @@ import (
 
 type setupTestRunRequest struct {
 	Mode             string          `json:"mode"`
-	Command          parsedCommand   `json:"command"`
+	Setup            setupOptions    `json:"setup"`
 	Paths            runtimePaths    `json:"paths"`
 	GlobalConfigPath string          `json:"global_config_path"`
 	Info             setupSystemInfo `json:"info"`
@@ -66,9 +66,9 @@ func TestSetupHelperProcess(t *testing.T) {
 	var runErr error
 	switch req.Mode {
 	case "migrate":
-		runErr = runMigrate(context.Background(), req.Command, req.Paths)
+		runErr = runMigrate(context.Background(), req.Paths)
 	case "setup":
-		runErr = runSetup(context.Background(), req.Command, req.Paths, req.GlobalConfigPath, req.Info, &stdout)
+		runErr = runSetup(context.Background(), req.Setup, req.Paths, req.GlobalConfigPath, req.Info, &stdout)
 	case "env":
 	case "sleep":
 		time.Sleep(2 * time.Second)
@@ -99,20 +99,20 @@ func TestSetupHelperProcess(t *testing.T) {
 
 var setupTestHelperTimeout = 60 * time.Second
 
-func setupTestRun(t *testing.T, mode, root string, cmd parsedCommand, globalPath string, info setupSystemInfo) setupTestRunResult {
+func setupTestRun(t *testing.T, mode, root, configPath string, setup setupOptions, globalPath string, info setupSystemInfo) setupTestRunResult {
 	t.Helper()
 	dir := t.TempDir()
 	requestPath := filepath.Join(dir, "request.json")
 	resultPath := filepath.Join(dir, "result.json")
+	if configPath == "" {
+		configPath = filepath.Join(root, ".merge-train", "config.yaml")
+	}
 	request := setupTestRunRequest{
 		Mode:             mode,
-		Command:          cmd,
-		Paths:            newRuntimePaths(root, filepath.Join(root, ".merge-train", "config.yaml")),
+		Setup:            setup,
+		Paths:            newRuntimePaths(root, configPath),
 		GlobalConfigPath: globalPath,
 		Info:             info,
-	}
-	if cmd.Config != "" {
-		request.Paths.Config = cmd.Config
 	}
 	encoded, err := json.Marshal(request)
 	if err != nil {
@@ -169,8 +169,7 @@ func setupTestRun(t *testing.T, mode, root string, cmd parsedCommand, globalPath
 func TestSetupHelperProcessIsolatesEnvironment(t *testing.T) {
 	fakeEnv := hostTestPoisonEnvironment(t)
 	root := t.TempDir()
-	cmd := parsedCommand{Kind: commandSetup, Project: root}
-	result := setupTestRun(t, "env", root, cmd, "", setupTestInfo(t))
+	result := setupTestRun(t, "env", root, "", setupOptions{}, "", setupTestInfo(t))
 	if result.Error != "" {
 		t.Fatalf("setup env probe error = %s", result.Error)
 	}
@@ -189,9 +188,8 @@ func TestSetupHelperProcessTimesOut(t *testing.T) {
 	setupTestHelperTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { setupTestHelperTimeout = previous })
 	root := t.TempDir()
-	cmd := parsedCommand{Kind: commandSetup, Project: root}
 	started := time.Now()
-	result := setupTestRun(t, "sleep", root, cmd, "", setupTestInfo(t))
+	result := setupTestRun(t, "sleep", root, "", setupOptions{}, "", setupTestInfo(t))
 	elapsed := time.Since(started)
 	if !strings.Contains(result.Error, "timed out") {
 		t.Fatalf("setup helper result error = %q, want timeout", result.Error)
@@ -203,13 +201,7 @@ func TestSetupHelperProcessTimesOut(t *testing.T) {
 
 func setupTestRunSetup(t *testing.T, root string, opts setupOptions, globalPath string, info setupSystemInfo) setupTestRunResult {
 	t.Helper()
-	cmd := parsedCommand{
-		Kind:    commandSetup,
-		Project: root,
-		Config:  filepath.Join(root, ".merge-train", "config.yaml"),
-		Setup:   opts,
-	}
-	return setupTestRun(t, "setup", root, cmd, globalPath, info)
+	return setupTestRun(t, "setup", root, filepath.Join(root, ".merge-train", "config.yaml"), opts, globalPath, info)
 }
 
 func setupTestPaths(root string) runtimePaths {
