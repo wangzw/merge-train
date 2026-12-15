@@ -193,6 +193,69 @@ func TestMainVersionPrintsVersionWithoutProject(t *testing.T) {
 	}
 }
 
+// TestMainHelpWritesUsageToStdout checks help exits 0, writes usage to stdout and leaves stderr empty.
+func TestMainHelpWritesUsageToStdout(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		wants []string
+	}{
+		{
+			name:  "long flag",
+			args:  []string{"--help"},
+			wants: []string{"Usage:", "serve", "setup", "migrate", "version", "--project", "--config"},
+		},
+		{
+			name:  "short flag",
+			args:  []string{"-h"},
+			wants: []string{"Usage:", "serve", "setup", "migrate", "version", "--project", "--config"},
+		},
+		{
+			name:  "help command",
+			args:  []string{"help"},
+			wants: []string{"Usage:", "serve", "setup", "migrate", "version", "--project", "--config"},
+		},
+		{
+			name:  "serve help",
+			args:  []string{"serve", "--help"},
+			wants: []string{"Usage:", "serve", "--project", "--config"},
+		},
+		{
+			name:  "setup help",
+			args:  []string{"--project", t.TempDir(), "setup", "-h"},
+			wants: []string{"Usage:", "setup", "--port", "--daemon", "--mcp", "--client-name", "--force"},
+		},
+		{
+			name:  "help subcommand",
+			args:  []string{"help", "migrate"},
+			wants: []string{"Usage:", "migrate"},
+		},
+		{
+			name:  "version help",
+			args:  []string{"version", "-h"},
+			wants: []string{"Usage:", "version"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := Main(tc.args, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr: %s)", code, stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("stderr = %q, want empty", stderr.String())
+			}
+			text := stdout.String()
+			for _, want := range tc.wants {
+				if !strings.Contains(text, want) {
+					t.Errorf("stdout = %q, want it to contain %q", text, want)
+				}
+			}
+		})
+	}
+}
+
 // TestMainUsageErrorsReturnTwoWithoutIdentifier checks argument errors write to stderr and exit 2.
 func TestMainUsageErrorsReturnTwoWithoutIdentifier(t *testing.T) {
 	cases := []struct {

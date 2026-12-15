@@ -105,6 +105,33 @@ func TestCLIParseCommandLocatesHostFlagsBeforeAndAfterVerb(t *testing.T) {
 	}
 }
 
+// TestCLIParseCommandHelp checks help flags and the help command select the help action without resolving a project.
+func TestCLIParseCommandHelp(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "long flag", args: []string{"--help"}},
+		{name: "short flag", args: []string{"-h"}},
+		{name: "help command", args: []string{"help"}},
+		{name: "served after command", args: []string{"serve", "--help"}},
+		{name: "setup short flag", args: []string{"--project", "/work/demo", "setup", "-h"}},
+		{name: "help subcommand", args: []string{"help", "migrate"}},
+		{name: "version help", args: []string{"version", "-h"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseCommand(c.args)
+			if err != nil {
+				t.Fatalf("parseCommand(%q) returned error: %v", c.args, err)
+			}
+			if string(got.Kind) != "help" {
+				t.Errorf("parseCommand(%q) = kind %q, want help", c.args, got.Kind)
+			}
+		})
+	}
+}
+
 // TestCLIParseCommandSetupOptions checks all setup flags, their defaults and both flag-value forms.
 func TestCLIParseCommandSetupOptions(t *testing.T) {
 	cases := []struct {
@@ -213,6 +240,8 @@ func TestCLIParseCommandUsageErrors(t *testing.T) {
 		{"daemon before another flag", []string{"setup", "--daemon", "--force"}},
 		{"project before another flag", []string{"--project", "--config", "c.yaml", "serve"}},
 		{"force invalid boolean", []string{"setup", "--force=maybe"}},
+		{"unknown help topic", []string{"help", "bogus"}},
+		{"unknown command with help flag", []string{"bogus", "--help"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

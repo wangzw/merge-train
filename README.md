@@ -56,7 +56,7 @@ export MERGE_TRAIN_GITHUB_TOKEN=...
 | `migrate` | Acquires the singleton lock, backs up the database when the migration fingerprint requires it, applies pending migrations and exits. |
 | `version` | Prints the program name and version without requiring a project. |
 
-`--project DIR` and `--config FILE` may appear before or after the subcommand. The project root defaults to the git working tree containing the current directory, and the project configuration defaults to `<project root>/.merge-train/config.yaml`. `setup` also accepts `--port`, `--daemon`, `--mcp`, `--client-name` and `--force`. Exit codes are `0` for success, `1` for startup or runtime failure, `2` for invalid arguments, configuration or input, and `130` for a second termination signal.
+`--project DIR` and `--config FILE` may appear before or after the subcommand. The project root defaults to the git working tree containing the current directory, and the project configuration defaults to `<project root>/.merge-train/config.yaml`. `setup` also accepts `--port`, `--daemon`, `--mcp`, `--client-name` and `--force`. `-h`, `--help` or `help [command]` prints usage and exits `0` without resolving a project. Exit codes are `0` for success, `1` for startup or runtime failure, `2` for invalid arguments, configuration or input, and `130` for a second termination signal.
 
 ## Configuration
 

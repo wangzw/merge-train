@@ -18,13 +18,15 @@ const (
 	commandSetup   commandKind = "setup"
 	commandMigrate commandKind = "migrate"
 	commandVersion commandKind = "version"
+	commandHelp    commandKind = "help"
 )
 
 type parsedCommand struct {
-	Kind    commandKind
-	Project string
-	Config  string
-	Setup   setupOptions
+	Kind      commandKind
+	HelpTopic string
+	Project   string
+	Config    string
+	Setup     setupOptions
 }
 
 type setupOptions struct {
@@ -38,9 +40,12 @@ type setupOptions struct {
 func parseCommand(args []string) (parsedCommand, error) {
 	var cmd parsedCommand
 	var rest []string
+	helpRequested := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--help" || arg == "-h":
+			helpRequested = true
 		case arg == "--project" || strings.HasPrefix(arg, "--project="):
 			value, consumed, err := flagValue(args, i, "--project")
 			if err != nil {
@@ -59,8 +64,29 @@ func parseCommand(args []string) (parsedCommand, error) {
 			rest = append(rest, arg)
 		}
 	}
+	if helpRequested {
+		if len(rest) > 0 && !isCommandName(rest[0]) {
+			return parsedCommand{}, fmt.Errorf("unknown command %q", rest[0])
+		}
+		if len(rest) > 0 {
+			return parsedCommand{Kind: commandHelp, HelpTopic: rest[0], Project: cmd.Project, Config: cmd.Config}, nil
+		}
+		return parsedCommand{Kind: commandHelp, Project: cmd.Project, Config: cmd.Config}, nil
+	}
 	if len(rest) == 0 {
 		return parsedCommand{}, fmt.Errorf("missing command: expected serve, setup, migrate or version")
+	}
+	if rest[0] == "help" {
+		if len(rest) > 2 {
+			return parsedCommand{}, fmt.Errorf("unexpected argument %q for help", rest[2])
+		}
+		if len(rest) == 2 {
+			if !isCommandName(rest[1]) {
+				return parsedCommand{}, fmt.Errorf("unknown help topic %q", rest[1])
+			}
+			return parsedCommand{Kind: commandHelp, HelpTopic: rest[1], Project: cmd.Project, Config: cmd.Config}, nil
+		}
+		return parsedCommand{Kind: commandHelp, Project: cmd.Project, Config: cmd.Config}, nil
 	}
 	cmd.Kind = commandKind(rest[0])
 	switch cmd.Kind {
@@ -189,6 +215,69 @@ func flagName(arg string) string {
 
 func hasFlagName(arg, name string) bool {
 	return arg == name || strings.HasPrefix(arg, name+"=")
+}
+
+func isCommandName(name string) bool {
+	switch commandKind(name) {
+	case commandServe, commandSetup, commandMigrate, commandVersion:
+		return true
+	default:
+		return false
+	}
+}
+
+const generalHelpText = `Usage: merge-train [global options] <command> [options]
+
+Commands:
+  serve       Run the merge-train service in the foreground
+  setup       Initialize or validate a project configuration and runtime
+  migrate     Apply pending database migrations and exit
+  version     Print the merge-train version
+  help        Show help for merge-train or a command
+
+Global options:
+  --project DIR         Project root (default: current git worktree root)
+  --config FILE         Project configuration (default: <project>/.merge-train/config.yaml)
+  -h, --help            Show this help
+
+Setup options:
+  --port PORT           Loopback port to use (1-65535)
+  --daemon KIND         Daemon mode: none, auto, launchd or systemd
+  --mcp BOOL            Update .mcp.json (default: true)
+  --client-name NAME    MCP server name in .mcp.json
+  --force               Rewrite the project configuration from the template
+`
+
+const setupHelpText = `Usage: merge-train [--project DIR] [--config FILE] setup [options]
+
+Initialize or validate a project configuration and runtime.
+
+Options:
+  --port PORT           Loopback port to use (1-65535)
+  --daemon KIND         Daemon mode: none, auto, launchd or systemd
+  --mcp BOOL            Update .mcp.json (default: true)
+  --client-name NAME    MCP server name in .mcp.json
+  --force               Rewrite the project configuration from the template
+`
+
+func helpText(topic string) string {
+	switch commandKind(topic) {
+	case commandServe:
+		return "Usage: merge-train [--project DIR] [--config FILE] serve\n\nRun the merge-train service in the foreground until SIGINT or SIGTERM.\n"
+	case commandSetup:
+		return setupHelpText
+	case commandMigrate:
+		return "Usage: merge-train [--project DIR] [--config FILE] migrate\n\nApply pending database migrations and exit.\n"
+	case commandVersion:
+		return "Usage: merge-train version\n\nPrint the merge-train version.\n"
+	default:
+		return generalHelpText
+	}
+}
+
+func printHelp(stdout io.Writer, topic string) error {
+	_, err := io.WriteString(stdout, helpText(topic))
+	return err
 }
 
 func versionLine() string {

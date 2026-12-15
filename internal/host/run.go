@@ -90,6 +90,12 @@ func runMain(args []string, stdout, stderr io.Writer, deps mainDeps) int {
 		_, _ = fmt.Fprintln(stderr, err)
 		return usageExitCode
 	}
+	if cmd.Kind == commandHelp {
+		if err := printHelp(stdout, cmd.HelpTopic); err != nil {
+			return reportError(stderr, fmt.Errorf("write help: %w", err))
+		}
+		return 0
+	}
 	if cmd.Kind == commandVersion {
 		if err := printVersion(stdout); err != nil {
 			return reportError(stderr, fmt.Errorf("write version: %w", err))
