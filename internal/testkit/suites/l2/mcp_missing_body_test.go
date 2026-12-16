@@ -68,6 +68,9 @@ func TestMCPMissingBodyReturnsOperationProblem(t *testing.T) {
 	if httpEmptyProblem["type"] != l2InvalidRequestProblemType {
 		t.Fatalf("direct HTTP empty body problem type = %v, want %q", httpEmptyProblem["type"], l2InvalidRequestProblemType)
 	}
+	if detail, present := httpEmptyProblem["detail"]; present {
+		t.Errorf("direct HTTP empty body problem has detail %v, want no detail", detail)
+	}
 
 	t.Run("direct HTTP binding", func(t *testing.T) {
 		missingStatus, missingProblem := l2DirectProblem(t, h, "/api/v1/trains/submit", `{}`, "application/json")
@@ -127,6 +130,9 @@ func TestMCPMissingBodyReturnsOperationProblem(t *testing.T) {
 				}
 				if document["type"] != httpEmptyProblem["type"] {
 					t.Errorf("MCP %s problem type = %v, want direct HTTP type %v", testCase.name, document["type"], httpEmptyProblem["type"])
+				}
+				if detail, present := document["detail"]; present {
+					t.Errorf("MCP %s problem has detail %v, want no detail for missing body bytes", testCase.name, detail)
 				}
 			})
 		}

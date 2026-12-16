@@ -155,7 +155,7 @@ SQLite 是状态的唯一真相。轮询器按 required checks 与检查请求�
 
 ### 错误模型
 
-对外的 operation 失败返回 speed 的 problem document，`type` 固定为 `urn:merge-train:` 加错误码，错误码集合为 `invalid-request`、`not-found`、`invalid-state`、`conflict`、`github-error`、`auth-error`、`rate-limited`、`branch-protected`、`config-error`、`dependency-unavailable`、`cursor-expired`、`timeout`。普通 MCP 工具调用方收到 `isError` 工具结果，文本是 problem document 原文。`train.watch` 是推送工具例外：成功结束是空结果，事件经 `notifications/progress` 送达；缺少进度令牌、协议过旧、非 SSE 成功应答、事件超限与坏帧的错误文本由 speed mcp 生成，只有重放目标返回非 2xx 时文本才是 problem document。内部错误标识不跨出 `train` 模块。
+对外的 operation 失败返回 speed 的 problem document，`type` 固定为 `urn:merge-train:` 加错误码，错误码集合为 `invalid-request`、`not-found`、`invalid-state`、`conflict`、`github-error`、`auth-error`、`rate-limited`、`branch-protected`、`config-error`、`dependency-unavailable`、`cursor-expired`、`timeout`。普通 MCP 工具调用方收到 `isError` 工具结果，文本按来源区分：重放目标返回非 2xx 时是目标应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时是 speed mcp 生成的 503 `about:blank` problem document；重放前拒绝与结果超过 `mcp.max-result-bytes` 时是纯文本错误。未知工具由 MCP SDK 返回 JSON-RPC/HTTP 协议错误，不是工具结果。`train.watch` 是推送工具例外：成功结束是空结果，事件经 `notifications/progress` 送达；缺少进度令牌、协议过旧、非 SSE 成功应答、事件超限与坏帧的错误文本由 speed mcp 生成，不是 problem document；重放目标返回非 2xx 时文本是目标应答体原文，重放分派被拒时是 speed mcp 的 503 `about:blank` problem document。内部错误标识不跨出 `train` 模块。
 
 ### 认证与授权边界
 

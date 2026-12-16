@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	coverageMappingRowCount = 32
+	coverageMappingRowCount = 33
 	coveragePRDReqCount     = 58
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
@@ -47,6 +47,9 @@ var (
 		"接口契约与 MCP 清单": {
 			coveragePkgTrain:   "L2",
 			coveragePkgObserve: "L2",
+		},
+		"MCP 失败文本来源": {
+			coveragePkgTrain: "L2",
 		},
 		"observe 端点契约": {
 			coveragePkgObserve: "L2",
@@ -236,6 +239,22 @@ var coverageCatalog = []coverageCatalogEntry{
 				"TestContractFilesMatchGenerated",
 				"TestContractFilesUpdateBehavior",
 				"TestContractFilesFragment",
+			),
+		),
+	},
+	{
+		UseCase: "MCP 失败文本来源",
+		Tests: coverageTests(
+			coverageTestRefs(coveragePkgL2,
+				"TestMCPMissingBodyReturnsOperationProblem",
+				"TestMCPPreReplayRefusalsStayPlainText",
+				"TestMCPReplayProblemPassThroughAndScalarLiterals",
+				"TestMCPResultCapStaysPlainText",
+				"TestMCPUnknownToolIsProtocolError",
+			),
+			coverageTestRefs(coveragePkgTrain,
+				"TestMCPDispatchRefusalReturns503Problem",
+				"TestMCPWatchDispatchRefusalReturns503Problem",
 			),
 		),
 	},
@@ -510,7 +529,8 @@ func TestCoverageMappingDetectsDrift(t *testing.T) {
 			t.Fatalf("parse mutated coverage mapping: %v", err)
 		}
 		violations := coverageDocumentViolations(mapping, features, journeys)
-		if !coverageHasViolationContaining(violations, "coverage mapping has 31 rows, want 32") {
+		wantRowCount := fmt.Sprintf("coverage mapping has %d rows, want %d", coverageMappingRowCount-1, coverageMappingRowCount)
+		if !coverageHasViolationContaining(violations, wantRowCount) {
 			t.Fatalf("violations = %q, want row count failure", violations)
 		}
 		catalogViolations, err := coverageCatalogViolations(mapping, coverageCatalog, coverageLookupFromRoot(root))

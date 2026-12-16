@@ -768,7 +768,7 @@ func TestEntryEquivalenceWriteOperationsMatch(t *testing.T) {
 	})
 }
 
-// TestEntryEquivalenceProblemDocuments checks error responses from HTTP and MCP carry the same problem document bytes.
+// TestEntryEquivalenceProblemDocuments checks replayed non-2xx error responses from HTTP and MCP carry the same problem document bytes.
 func TestEntryEquivalenceProblemDocuments(t *testing.T) {
 	h := entryEquivalenceHarness(t)
 	session := entryEquivalenceConnect(t, h)

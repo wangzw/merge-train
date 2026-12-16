@@ -68,7 +68,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 
 `Problem` 使用 speed 的 problem document：`Content-Type: application/problem+json`，固定字段 `type`（`urn:merge-train:<错误码>`）、`title`、`status`、`detail`；错误表列出的附加字段（如 `next_base`、`insert_points`、`allowed_targets`）是该 operation 的扩展属性，在 fragment 中按状态声明。每个 operation 的 Response 集合封闭，只列实际可能出现的成功与错误状态。
 
-所有 train operation 都导出为 MCP 工具，工具名等于 operationId，输入 schema 取自 operation 请求。普通工具的成功结果为 JSON 文本，失败返回 `isError=true`，文本是 problem document 原文。`train.watch` 是推送工具例外，没有输出模式：成功结束是空结果，事件经 `notifications/progress` 送达；缺进度令牌、协议过旧、成功应答不是 SSE、事件超过 `mcp.max-event-bytes`、坏帧等错误文本由 speed mcp 生成；只有重放目标返回非 2xx 时，错误文本才是 problem document。工具注解在 `ExportTool` 中显式声明：
+所有 train operation 都导出为 MCP 工具，工具名等于 operationId，输入 schema 取自 operation 请求。普通工具的成功结果为 JSON 文本；失败结果为 `isError=true`，文本来源不同：重放到达目标 operation 且应答非 2xx 时，文本是目标 HTTP 应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时，文本是 speed mcp 生成的 503 `about:blank` problem document；speed mcp 在重放前拒绝或应答体超过 `mcp.max-result-bytes` 时，文本是纯文本错误，不是 problem document。`train.watch` 是推送工具例外，没有输出模式：成功结束是空结果，事件经 `notifications/progress` 送达；缺进度令牌或协议过旧、成功应答不是 SSE、事件超过 `mcp.max-event-bytes`、坏帧等错误文本由 speed mcp 生成，不是 problem document；重放目标返回非 2xx 时错误文本是目标应答体原文，重放分派被拒时是 speed mcp 的 503 `about:blank` problem document。调用不在清单中的未知工具由 MCP SDK 作为 JSON-RPC/HTTP 协议错误拒绝，不产生工具结果。各类失败文本的完整区分见下文“错误与失败语义”的入口错误表。工具注解在 `ExportTool` 中显式声明：
 
 | operation | ReadOnly | Destructive | Idempotent |
 |---|---|---|---|
@@ -480,7 +480,7 @@ Content-Type: application/json
 
 ### `train.watch`
 
-`GET /api/v1/trains/{target}/watch`。target 不匹配 `allowed-targets` 或远端不存在时，在建立事件流之前返回 `invalid-request` 或 `not-found`；匹配且远端存在但尚无本地记录时，第一次 `train.watch` 与 `train.status`、`train.submit` 一样建立 target 记录并读取 head；GitHub 不可达时返回 `github-error`。建立后应答为 `200 text/event-stream`，连接保持打开，直到调用方断开、watcher 溢出、target 消失、事件流结束或服务停机排空。它是只读的 MCP 推送工具：调用该工具要求 MCP 2026-07-28 或更晚的协议，并在 `tools/call` 的 `_meta` 中带进度令牌；缺任一项时 speed mcp 在重放前返回错误结果。会话保持一次工具调用打开即可接收事件，不再轮询。
+`GET /api/v1/trains/{target}/watch`。target 不匹配 `allowed-targets` 或远端不存在时，在建立事件流之前返回 `invalid-request` 或 `not-found`；匹配且远端存在但尚无本地记录时，第一次 `train.watch` 与 `train.status`、`train.submit` 一样建立 target 记录并读取 head；GitHub 不可达时返回 `github-error`。建立后应答为 `200 text/event-stream`，连接保持打开，直到调用方断开、watcher 溢出、target 消失、事件流结束或服务停机排空。它是只读的 MCP 推送工具：调用该工具要求 MCP 2026-07-28 或更晚的协议，并在 `tools/call` 的 `_meta` 中带进度令牌；缺任一项时 speed mcp 在重放前返回纯文本 `isError` 结果，不生成 problem document；target 拒绝或不存在时，重放在流建立前返回的 problem document 作为工具错误文本原文；重放分派被拒时返回 speed mcp 的 503 `about:blank` problem document。会话保持一次工具调用打开即可接收事件，不再轮询。
 
 handler 用 `http.NewReplyOperation` 声明，返回 `http.SSEReply(200, ...)`；事件用 `http.SSEWriter.Send` 逐条写出，由它补结尾空行并刷新。事件帧不带 SSE `id` 字段，也不写注释保活；事件位置在 data 的 `id` 中：
 
@@ -502,7 +502,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 3. 循环调用 `train.events?since=<position>&until=<baseline>&limit=<条数>`，用 `has_more` 与 `next_cursor` 直到读完 `last_seen` 之后、`baseline` 及之前的事件；若返回 `cursor-expired`，关闭当前 `train.watch` 流并注销 watcher，调用 `train.status` 把 `last_seen` 重置为它的 `cursor`，重新调用 `train.watch` 取得新的 `baseline`，必要时再用 `train.report` 补充历史与指标；旧流未消费的帧丢弃，不按旧 `baseline` 继续回读。
 4. 继续消费 watcher 上 `id > baseline` 的事件；与回读结果按 `id` 去重。
 
-没有 `last_seen` 时直接以 ready 的 `cursor` 为起点，不补历史。推送丢失、watcher 溢出或连接中断都不改变火车状态；调用方重新订阅并回读即可。单条 SSE 事件受 speed mcp 的 `mcp.max-event-bytes` 限制，超限时工具调用以错误结果结束。MCP 监听与目标监听是同一条 loopback listener，其写出时限必须为 `0s`，见 [host 模块](design-host.md)。
+没有 `last_seen` 时直接以 ready 的 `cursor` 为起点，不补历史。推送丢失、watcher 溢出或连接中断都不改变火车状态；调用方重新订阅并回读即可。单条 SSE 事件受 speed mcp 的 `mcp.max-event-bytes` 限制，超限时工具调用以纯文本错误结果结束，不包装为 problem document。MCP 监听与目标监听是同一条 loopback listener，其写出时限必须为 `0s`，见 [host 模块](design-host.md)。
 
 ### `train.report`
 
@@ -992,6 +992,26 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 GitHub 的 5xx 与网络错误按指数退避重试，退避上限取 `min(train.poll-interval, 20s)`；4xx 除 422 的快进冲突外都不自动重试。`submit` 对同一 target、branch 与 head 的未落地合并段幂等；`cancel` 对已作废合并段返回 `invalid-state`。`RerunFailedJobs` 不套用通用重试：结果未知时先按 run attempt 与 `actions` 记录对账，确认未生效才补发，避免同一 job 重跑两次。
 
 GitHub 不可达期间，GET operation 与 watch 仍从 SQLite 返回已持久化的快照与事件；本地状态写 operation（`pause`、`resume`、`accept`、`cancel`、`retry`）在本地事务推进并留下 pending actions，等 GitHub 恢复后由动作执行器对账补做；需要同步远端校验的 `submit` 与 `sync` 返回 `github-error` 502，不改状态。
+
+### 入口错误与失败文本
+
+HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不同；直接 HTTP 的请求体媒体类型拒绝与 MCP 重放的缺失 body 必须区分。
+
+| 场景 | 入口 | 调用方可见结果 |
+|---|---|---|
+| 声明请求体的 operation 缺少 `Content-Type` 或使用错误媒体类型 | 直接 HTTP | 415 基础 problem，`type` 为 `about:blank`，在进入 handler 前由 HTTP 绑定拒绝 |
+| `Content-Type: application/json` 但 body 为空字节 | 直接 HTTP | 400 `urn:merge-train:invalid-request` problem，由 HTTP 绑定在进入 handler 前拒绝，不带 `detail` |
+| `Content-Type: application/json` 且 body 为 `{}` 或缺少必填字段 | 直接 HTTP | 400 `urn:merge-train:invalid-request` problem，由 handler 校验产生，带 `detail` |
+| 声明必填请求体的 operation 的工具参数为 `{}`、缺 `body` 字段或 `body: null` | MCP 重放 | speed mcp 对声明 requestBody 的 operation 始终设置 `Content-Type: application/json`，没有 body 字节时不伪造 body；HTTP 绑定在进入 handler 前返回 operation 声明的 400 `urn:merge-train:invalid-request` problem，不带 `detail`。与直接 HTTP 空字节 body 比较 status 与 problem `type`，不比较 `detail` 字节 |
+| 缺必填 path 参数、path 段为空或 `.`/`..` 或含 `/`、未声明参数（包括 `tenant` 与多余 `body`）、query 参数的 JSON 形状不符（标量声明的参数传对象、数组或 `null`，数组声明的参数传 `null`、对象或含非标量元素的数组）、推送工具缺进度令牌或协议旧于 2026-07-28 | MCP 重放前 | `isError=true` 纯文本，命名参数或条件；不发出 HTTP 重放，不是 problem document，不含 `urn:merge-train`；拒绝文本不回显参数值或请求头，不泄漏凭据 |
+| path 或 query 传入 JSON 数字或布尔 | MCP 重放 | speed mcp 按 JSON 字面值转写为文本（数字 `123` 写作 `"123"`，布尔 `true` 写作 `"true"`），交由 HTTP operation 绑定判定，不按输入 schema 做严格类型校验；数值 `target` 转写为文本后由 `allowed-targets` 校验，只有被拒的 target 返回 400 `invalid-request` problem，允许的数值 target 继续走常规 200/404/409 处理；范围内的数值 query 参数可被接受 |
+| 重放目标返回非 2xx（含 `train.watch` 在流建立前返回的 400/404/502/503） | MCP 重放 | `isError=true`，文本是目标 HTTP 应答体原文；train 错误为 problem document，例如不允许的 target 返回 400 `invalid-request`，不存在的 target 返回 404 `not-found`；应答体为空时退化为 `<status> <status text>` 纯文本 |
+| 应答体超过 `mcp.max-result-bytes` | MCP 重放 | `isError=true` 纯文本，指出结果上限字节数；不包装为 problem document |
+| 重放分派被拒（端点未接受请求）或 tenant 名册读取失败 | MCP 重放 | speed mcp 返回 503 `about:blank` problem document；train 不导出 tenant-addressed 工具，名册读取失败不在 train 工具中触发 |
+| 调用未知工具（如 `train.nope`） | MCP 协议 | MCP SDK 返回 JSON-RPC/HTTP 协议错误，客户端报告为 transport/protocol rejection；不是工具结果，不是 problem document；会话保持可用，merge-train 不拦截 |
+| `train.watch` 在流建立后的错误：成功应答不是 SSE、事件超过 `mcp.max-event-bytes`、坏帧、流异常结束 | MCP 推送 | `isError=true` 纯文本，由 speed mcp 生成，不是 problem document |
+
+普通工具与推送工具共用重放路径，区别在于推送工具在流建立后按 SSE 解析而不是缓冲整个应答体。
 
 ## 并发与事务边界
 
