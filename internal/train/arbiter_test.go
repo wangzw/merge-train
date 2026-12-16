@@ -567,7 +567,7 @@ func TestArbiterPendingExpiry(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	pollInterval := 20 * time.Second
 
-	t.Run("pending expires after three poll cycles", func(t *testing.T) {
+	t.Run("pending expiry retains occupancy until reconciled", func(t *testing.T) {
 		a := newArbiter([]string{"linux"}, nil)
 		a.UpdateSnapshot(arbiterTestSnapshot(map[string]runnerCapacity{"linux": {Online: 1, Busy: 0}}, 0, nil))
 		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "urgent", AcceptedAt: now, Pools: map[string]int{"linux": 1}})
@@ -580,7 +580,8 @@ func TestArbiterPendingExpiry(t *testing.T) {
 		if view := a.ResourceView()["linux"]; view.Pending != 1 {
 			t.Fatalf("pending after two cycles = %d; want 1", view.Pending)
 		}
-		expired := a.ExpirePending(now.Add(3*pollInterval+time.Second), pollInterval)
+		expiredAt := now.Add(3*pollInterval + time.Second)
+		expired := a.ExpirePending(expiredAt, pollInterval)
 		if len(expired) != 1 {
 			t.Fatalf("ExpirePending(over three cycles) returned %d candidates; want 1", len(expired))
 		}
@@ -588,10 +589,18 @@ func TestArbiterPendingExpiry(t *testing.T) {
 		if !reflect.DeepEqual(expired[0], want) {
 			t.Fatalf("expired candidate = %+v; want %+v", expired[0], want)
 		}
+		reservation, ok := arbiterTestReservation(a, "main", 1, "linux")
+		if !ok || reservation.State != arbiterPendingState {
+			t.Fatalf("reservation after expiry = %+v ok=%v; want pending and still counted", reservation, ok)
+		}
 		view := a.ResourceView()["linux"]
-		arbiterTestRequireResource(t, view, ResourceSnapshot{Online: 1, Busy: 0, Pending: 0, Available: arbiterTestPtr(1)})
-		if _, ok := arbiterTestReservation(a, "main", 1, "linux"); ok {
-			t.Fatal("expired reservation still present")
+		arbiterTestRequireResource(t, view, ResourceSnapshot{Online: 1, Busy: 0, Pending: 1, Available: arbiterTestPtr(0)})
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 2, Kind: "segment", AcceptedAt: expiredAt, Pools: map[string]int{"linux": 1}})
+		if results := a.Admit(expiredAt); len(results) != 1 || results[0].Granted {
+			t.Fatalf("Admit() after expiry = %+v; want second segment denied by retained occupancy", results)
+		}
+		if got := a.ResourceView()["linux"].Pending; got != 1 {
+			t.Fatalf("pending after denied second admission = %d; want 1", got)
 		}
 	})
 
@@ -613,6 +622,285 @@ func TestArbiterPendingExpiry(t *testing.T) {
 		if _, ok := arbiterTestReservation(a, "main", 1, "linux"); !ok {
 			t.Fatal("visible reservation was expired")
 		}
+	})
+}
+
+// TestArbiterPendingExpiryObservation checks expired pending reservations survive empty observations and transition to visible without duplicates.
+func TestArbiterPendingExpiryObservation(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	pollInterval := 20 * time.Second
+	expiredAt := now.Add(3*pollInterval + time.Second)
+
+	t.Run("empty jobs retain expired reservation", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		if expired := a.ExpirePending(expiredAt, pollInterval); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		a.ObserveJobs("main", 1, 55, nil, expiredAt)
+		if reservation, ok := arbiterTestReservation(a, "main", 1, arbiterHostedPool); !ok || reservation.State != arbiterPendingState {
+			t.Fatalf("reservation after empty observation = %+v ok=%v; want pending", reservation, ok)
+		}
+		hosted := a.ResourceView()[arbiterHostedPool]
+		if hosted.Pending != 1 || hosted.Available == nil || *hosted.Available != 0 {
+			t.Fatalf("hosted view after empty observation = %+v; want pending=1 available=0", hosted)
+		}
+	})
+
+	t.Run("visible jobs reuse expired reservation without duplicate", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		if expired := a.ExpirePending(expiredAt, pollInterval); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 1, arbiterTestPtr(1)))
+		a.ObserveJobs("main", 1, 55, []github.Job{{ID: 7, Status: "in_progress", Labels: []string{"ubuntu-latest"}}}, expiredAt)
+		a.ObserveJobs("main", 1, 55, []github.Job{{ID: 7, Status: "in_progress", Labels: []string{"ubuntu-latest"}}}, expiredAt.Add(time.Second))
+		reservation, ok := arbiterTestReservation(a, "main", 1, arbiterHostedPool)
+		if !ok || reservation.State != arbiterVisibleState || reservation.Demand != 1 || reservation.RunID != 55 || reservation.Expired {
+			t.Fatalf("reservation after visible observation = %+v ok=%v; want visible demand=1 run=55 not expired", reservation, ok)
+		}
+		if candidates := a.ExpiredCandidates("main"); len(candidates) != 0 {
+			t.Fatalf("ExpiredCandidates() after visible observation = %+v; want none", candidates)
+		}
+		if count := l0ReservationCount(a); count != 1 {
+			t.Fatalf("reservation count after visible observation = %d; want 1", count)
+		}
+		hosted := a.ResourceView()[arbiterHostedPool]
+		if hosted.Pending != 0 || hosted.Available == nil || *hosted.Available != 0 || hosted.InProgress == nil || *hosted.InProgress != 1 {
+			t.Fatalf("hosted view after visible observation = %+v; want pending=0 available=0 in_progress=1", hosted)
+		}
+	})
+}
+
+// TestArbiterExpiredReconciliation checks expired reservations are restored with a refreshed window and recreated after loss.
+func TestArbiterExpiredReconciliation(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	pollInterval := 20 * time.Second
+	expiredAt := now.Add(3*pollInterval + time.Second)
+
+	fixedClock := func(at time.Time) func() time.Time {
+		return func() time.Time { return at }
+	}
+	alwaysActive := func(int) (bool, error) { return true, nil }
+
+	t.Run("confirm restores pending and refreshes window", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		if expired := a.ExpirePending(expiredAt, pollInterval); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		candidates := a.ExpiredCandidates("main")
+		if len(candidates) != 1 || candidates[0].SegmentID != 1 {
+			t.Fatalf("ExpiredCandidates() = %+v; want segment 1", candidates)
+		}
+		reconcileAt := expiredAt.Add(time.Second)
+		if err := a.ReconcileExpired("main", candidates, fixedClock(reconcileAt), alwaysActive); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		if got := a.ExpiredCandidates("main"); len(got) != 0 {
+			t.Fatalf("ExpiredCandidates() after restore = %+v; want none", got)
+		}
+		reservation, ok := arbiterTestReservation(a, "main", 1, arbiterHostedPool)
+		if !ok || reservation.State != arbiterPendingState || !reservation.CreatedAt.Equal(reconcileAt) {
+			t.Fatalf("reservation after restore = %+v ok=%v; want pending refreshed at %v", reservation, ok, reconcileAt)
+		}
+		arbiterTestRequireResource(t, a.ResourceView()[arbiterHostedPool], ResourceSnapshot{Pending: 1, Available: arbiterTestPtr(0), MaxConcurrentJobs: arbiterTestPtr(1), InProgress: arbiterTestPtr(0)})
+		if expired := a.ExpirePending(reconcileAt.Add(3*pollInterval), pollInterval); len(expired) != 0 {
+			t.Fatalf("ExpirePending(refreshed window) = %+v; want none", expired)
+		}
+	})
+
+	t.Run("restore recreates missing pending reservation from production-shaped candidate", func(t *testing.T) {
+		max := arbiterTestPtr(4)
+		a := newArbiter([]string{"linux", "gpu"}, max)
+		a.UpdateSnapshot(arbiterTestSnapshot(map[string]runnerCapacity{
+			"linux": {Online: 3, Busy: 0},
+			"gpu":   {Online: 2, Busy: 0},
+		}, 0, max))
+		a.ObserveJobs("main", 99, 70, []github.Job{
+			{ID: 1, Status: "queued", Labels: []string{"ubuntu-latest"}},
+			{ID: 2, Status: "in_progress", Labels: []string{"ubuntu-latest"}},
+			{ID: 3, Status: "in_progress", Labels: []string{"self-hosted", "linux"}},
+			{ID: 4, Status: "in_progress", Labels: []string{"self-hosted", "gpu"}},
+		}, now)
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now})
+		results := a.Admit(now)
+		if len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		wantPools := map[string]int{arbiterHostedPool: 2, "linux": 1, "gpu": 1}
+		if !reflect.DeepEqual(results[0].Pools, wantPools) {
+			t.Fatalf("admitted pools = %v; want %v", results[0].Pools, wantPools)
+		}
+		expired := a.ExpirePending(expiredAt, pollInterval)
+		if len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		if expired[0].Pools != nil {
+			t.Fatalf("expired candidate pools = %v; want production-shaped nil pools", expired[0].Pools)
+		}
+		a.Release("main", 1)
+		reconcileAt := expiredAt.Add(time.Second)
+		if err := a.ReconcileExpired("main", expired, fixedClock(reconcileAt), alwaysActive); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		for pool, demand := range wantPools {
+			reservation, ok := arbiterTestReservation(a, "main", 1, pool)
+			if !ok || reservation.State != arbiterPendingState || reservation.Expired || reservation.Demand != demand || !reservation.CreatedAt.Equal(reconcileAt) {
+				t.Fatalf("recreated reservation %s = %+v ok=%v; want pending unexpired demand %d refreshed at %v", pool, reservation, ok, demand, reconcileAt)
+			}
+		}
+		if candidates := a.ExpiredCandidates("main"); len(candidates) != 0 {
+			t.Fatalf("ExpiredCandidates() after rebuild = %+v; want none", candidates)
+		}
+		view := a.ResourceView()
+		arbiterTestRequireResource(t, view[arbiterHostedPool], ResourceSnapshot{Pending: 2, Available: arbiterTestPtr(2), MaxConcurrentJobs: arbiterTestPtr(4), InProgress: arbiterTestPtr(0)})
+		arbiterTestRequireResource(t, view["linux"], ResourceSnapshot{Online: 3, Busy: 0, Pending: 1, Available: arbiterTestPtr(2)})
+		arbiterTestRequireResource(t, view["gpu"], ResourceSnapshot{Online: 2, Busy: 0, Pending: 1, Available: arbiterTestPtr(1)})
+		a.Release("main", 1)
+		if count := l0ReservationCount(a); count != 0 {
+			t.Fatalf("reservation count after release = %d; want 0", count)
+		}
+	})
+
+	t.Run("restore skips missing reservation when capacity is occupied", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		expired := a.ExpirePending(expiredAt, pollInterval)
+		if len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		a.Release("main", 1)
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 2, Kind: "segment", AcceptedAt: now.Add(time.Second), Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now.Add(time.Second)); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("second Admit() = %+v; want granted", results)
+		}
+		if err := a.ReconcileExpired("main", expired, fixedClock(expiredAt.Add(time.Second)), alwaysActive); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		if count := l0ReservationCount(a); count != 1 {
+			t.Fatalf("reservation count after rejected restore = %d; want 1", count)
+		}
+		hosted := a.ResourceView()[arbiterHostedPool]
+		if hosted.Pending != 1 || hosted.Available == nil || *hosted.Available != 0 {
+			t.Fatalf("hosted view after rejected restore = %+v; want pending=1 available=0", hosted)
+		}
+	})
+
+	t.Run("inactive segment releases retained reservation", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		expired := a.ExpirePending(expiredAt, pollInterval)
+		if len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		if err := a.ReconcileExpired("main", expired, fixedClock(expiredAt.Add(time.Second)), func(int) (bool, error) {
+			return false, nil
+		}); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		if count := l0ReservationCount(a); count != 0 {
+			t.Fatalf("reservation count after inactive reconcile = %d; want 0", count)
+		}
+		hosted := a.ResourceView()[arbiterHostedPool]
+		if hosted.Pending != 0 || hosted.Available == nil || *hosted.Available != 1 {
+			t.Fatalf("hosted view after inactive reconcile = %+v; want pending=0 available=1", hosted)
+		}
+	})
+
+	t.Run("concurrent release wins over expired restore", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		expired := a.ExpirePending(expiredAt, pollInterval)
+		if len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		callbackStarted := make(chan struct{})
+		releaseStarted := make(chan struct{})
+		releaseDone := make(chan struct{})
+		reconcileDone := make(chan error, 1)
+		go func() {
+			reconcileDone <- a.ReconcileExpired("main", expired, fixedClock(expiredAt.Add(time.Second)), func(int) (bool, error) {
+				close(callbackStarted)
+				<-releaseStarted
+				return true, nil
+			})
+		}()
+		<-callbackStarted
+		go func() {
+			close(releaseStarted)
+			a.Release("main", 1)
+			close(releaseDone)
+		}()
+		if err := <-reconcileDone; err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		<-releaseDone
+		if count := l0ReservationCount(a); count != 0 {
+			t.Fatalf("reservation count after concurrent release = %d; want 0", count)
+		}
+		if candidates := a.ExpiredCandidates("main"); len(candidates) != 0 {
+			t.Fatalf("ExpiredCandidates() after concurrent release = %+v; want none", candidates)
+		}
+	})
+
+	t.Run("restore keeps visible pool and refreshes pending pool", func(t *testing.T) {
+		a := newArbiter([]string{"linux"}, arbiterTestPtr(2))
+		a.UpdateSnapshot(arbiterTestSnapshot(map[string]runnerCapacity{"linux": {Online: 2, Busy: 1}}, 0, arbiterTestPtr(2)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{"linux": 1, arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		a.ObserveJobs("main", 1, 7, []github.Job{
+			{ID: 1, Status: "in_progress", Labels: []string{"self-hosted", "linux"}},
+			{ID: 2, Status: "queued", Labels: []string{"ubuntu-latest"}},
+		}, now)
+		if expired := a.ExpirePending(expiredAt, pollInterval); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want hosted pending expiry", expired)
+		}
+		candidates := a.ExpiredCandidates("main")
+		if len(candidates) != 1 {
+			t.Fatalf("ExpiredCandidates() = %+v; want one candidate", candidates)
+		}
+		if err := a.ReconcileExpired("main", candidates, fixedClock(expiredAt), alwaysActive); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		linux, ok := arbiterTestReservation(a, "main", 1, "linux")
+		if !ok || linux.State != arbiterVisibleState || linux.Demand != 1 || linux.Expired {
+			t.Fatalf("linux reservation = %+v ok=%v; want visible demand 1 not expired", linux, ok)
+		}
+		hosted, ok := arbiterTestReservation(a, "main", 1, arbiterHostedPool)
+		if !ok || hosted.State != arbiterPendingState || hosted.Expired || !hosted.CreatedAt.Equal(expiredAt) {
+			t.Fatalf("hosted reservation = %+v ok=%v; want pending refreshed at %v", hosted, ok, expiredAt)
+		}
+		view := a.ResourceView()
+		arbiterTestRequireResource(t, view["linux"], ResourceSnapshot{Online: 2, Busy: 1, Pending: 0, Available: arbiterTestPtr(1)})
+		arbiterTestRequireResource(t, view[arbiterHostedPool], ResourceSnapshot{Pending: 1, Available: arbiterTestPtr(1), MaxConcurrentJobs: arbiterTestPtr(2), InProgress: arbiterTestPtr(0)})
 	})
 }
 

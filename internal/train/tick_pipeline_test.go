@@ -700,7 +700,7 @@ func TestTickPipelineCapacityPollExpiresPending(t *testing.T) {
 		gh.setInProgressJobs(1)
 	})
 	pipelineSeedTargetRow(t, env, "main", "head-0", nil)
-	ext := &recordingTickExtension{}
+	ext := &recordingTickExtension{next: env.svc.tickExtension}
 	env.svc.tickExtension = ext
 	env.svc.arb.Submit(segmentCandidate{
 		Target:     "main",
@@ -730,6 +730,11 @@ func TestTickPipelineCapacityPollExpiresPending(t *testing.T) {
 		calls, _ := ext.snapshot()
 		return calls >= 1
 	})
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelIdle()
+	if err := poller.WaitIdle(idleCtx); err != nil {
+		t.Fatalf("poller WaitIdle: %v", err)
+	}
 	view := env.svc.arb.ResourceView()
 	hosted := view["hosted"]
 	if hosted.Pending != 0 || hosted.Available == nil || *hosted.Available != 1 || hosted.InProgress == nil || *hosted.InProgress != 1 {

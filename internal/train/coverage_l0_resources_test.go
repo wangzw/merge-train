@@ -776,14 +776,15 @@ func TestL0PendingExpiryBoundaries(t *testing.T) {
 			wantView:     map[string]ResourceSnapshot{arbiterHostedPool: {Pending: 1, Available: l0PtrInt(3), MaxConcurrentJobs: l0PtrInt(4), InProgress: l0PtrInt(0)}},
 		},
 		{
-			name:           "one nanosecond over threshold expires",
+			name:           "one nanosecond over threshold marks expired and retains occupancy",
 			max:            l0PtrInt(4),
 			snapshot:       l0Snapshot(nil, 0, l0PtrInt(4), nil),
 			pollInterval:   interval,
 			elapsed:        3*interval + time.Nanosecond,
 			wantExpiredIDs: []int{1},
-			wantExists:     false,
-			wantView:       map[string]ResourceSnapshot{arbiterHostedPool: {Pending: 0, Available: l0PtrInt(4), MaxConcurrentJobs: l0PtrInt(4), InProgress: l0PtrInt(0)}},
+			wantExists:     true,
+			wantState:      arbiterPendingState,
+			wantView:       map[string]ResourceSnapshot{arbiterHostedPool: {Pending: 1, Available: l0PtrInt(3), MaxConcurrentJobs: l0PtrInt(4), InProgress: l0PtrInt(0)}},
 		},
 		{
 			name:         "below threshold stays pending",
@@ -862,7 +863,7 @@ func TestL0PendingExpiryBoundaries(t *testing.T) {
 	}
 }
 
-// TestL0PendingExpiryCandidates checks expired candidate metadata, ordering, and multi-pool reconstruction.
+// TestL0PendingExpiryCandidates checks expired candidate metadata, ordering, pending retention across pools, and reconciliation results.
 func TestL0PendingExpiryCandidates(t *testing.T) {
 	base := l0BaseTime
 	interval := time.Minute
@@ -894,8 +895,56 @@ func TestL0PendingExpiryCandidates(t *testing.T) {
 	if !reflect.DeepEqual(expired, want) {
 		t.Fatalf("ExpirePending() = %+v, want %+v", expired, want)
 	}
+	if got := l0ReservationCount(a); got != 4 {
+		t.Fatalf("reservation count after expiry = %d, want 4 retained until reconciliation", got)
+	}
+	l0RequireView(t, a.ResourceView(), map[string]ResourceSnapshot{
+		"linux":           {Online: 3, Busy: 0, Pending: 3, Available: l0PtrInt(0)},
+		arbiterHostedPool: {Pending: 1, Available: l0PtrInt(3), MaxConcurrentJobs: l0PtrInt(4), InProgress: l0PtrInt(0)},
+	})
+	l0RequireResourceInvariants(t, a.ResourceView())
+
+	alphaPending := a.ExpiredCandidates("alpha")
+	if len(alphaPending) != 2 || alphaPending[0].SegmentID != 5 || alphaPending[1].SegmentID != 7 {
+		t.Fatalf("ExpiredCandidates(alpha) = %+v, want segments 5 and 7", alphaPending)
+	}
+	betaPending := a.ExpiredCandidates("beta")
+	if len(betaPending) != 1 || betaPending[0].SegmentID != 2 {
+		t.Fatalf("ExpiredCandidates(beta) = %+v, want segment 2", betaPending)
+	}
+
+	reconcileAt := base.Add(4 * interval)
+	a.Release("beta", 2)
+	a.Release("alpha", 5)
+	if err := a.ReconcileExpired("alpha", []segmentCandidate{alphaPending[1]}, func() time.Time { return reconcileAt }, func(int) (bool, error) {
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ReconcileExpired() error = %v", err)
+	}
+	if got := l0ReservationCount(a); got != 1 {
+		t.Fatalf("reservation count after reconcile = %d, want 1 restored", got)
+	}
+	reserved, ok := l0ReadReservation(a, "alpha", 7, "linux")
+	if !ok || reserved.State != arbiterPendingState || !reserved.CreatedAt.Equal(reconcileAt) {
+		t.Fatalf("reservation after reconcile = %+v ok=%v, want pending refreshed at %v", reserved, ok, reconcileAt)
+	}
+	if got := a.ExpiredCandidates("alpha"); len(got) != 0 {
+		t.Fatalf("ExpiredCandidates(alpha) after reconcile = %+v, want none", got)
+	}
+	if got := a.ExpiredCandidates("beta"); len(got) != 0 {
+		t.Fatalf("ExpiredCandidates(beta) after reconcile = %+v, want none", got)
+	}
+	l0RequireView(t, a.ResourceView(), map[string]ResourceSnapshot{
+		"linux":           {Online: 3, Busy: 0, Pending: 1, Available: l0PtrInt(2)},
+		arbiterHostedPool: {Pending: 0, Available: l0PtrInt(4), MaxConcurrentJobs: l0PtrInt(4), InProgress: l0PtrInt(0)},
+	})
+	l0RequireResourceInvariants(t, a.ResourceView())
+	if expired := a.ExpirePending(reconcileAt.Add(3*interval), interval); len(expired) != 0 {
+		t.Fatalf("ExpirePending(refreshed window) = %+v, want none", expired)
+	}
+	a.Release("alpha", 7)
 	if got := l0ReservationCount(a); got != 0 {
-		t.Fatalf("reservation count after expiry = %d, want 0", got)
+		t.Fatalf("reservation count after release = %d, want 0", got)
 	}
 	l0RequireView(t, a.ResourceView(), map[string]ResourceSnapshot{
 		"linux":           {Online: 3, Busy: 0, Pending: 0, Available: l0PtrInt(3)},

@@ -143,8 +143,29 @@ func resourcesL1InProgressRequestCount(h *testkit.Harness) int {
 	return count
 }
 
+func resourcesL1RequiredChecksRequestCount(h *testkit.Harness) int {
+	count := 0
+	for _, req := range h.GitHub().Requests() {
+		if req.Method == http.MethodGet && req.Path == "/repos/example/project/branches/main/protection" {
+			count++
+		}
+	}
+	return count
+}
+
+func resourcesL1WaitForTimers(t *testing.T, h *testkit.Harness, interval time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	deadline := h.Clock().Now().Add(interval)
+	if err := h.Clock().WaitForWaiters(ctx, deadline, 2); err != nil {
+		t.Fatalf("waiting for ticker and capacity poller timers at %v: %v", deadline, err)
+	}
+}
+
 func resourcesL1AdvanceForRefresh(t *testing.T, h *testkit.Harness, interval time.Duration) {
 	t.Helper()
+	resourcesL1WaitForTimers(t, h, interval)
 	before := resourcesL1InProgressRequestCount(h)
 	h.Clock().Advance(interval)
 	testkit.Eventually(t, 5*time.Second, func() bool {
@@ -493,7 +514,7 @@ func TestResourcesDemandPerPool(t *testing.T) {
 	resourcesL1RequireHosted(t, status, resourcesL1IntPtr(5), 2, 2, resourcesL1IntPtr(1))
 }
 
-// TestResourcesPendingExpiry checks pending reservations survive exactly three polling cycles and release after more.
+// TestResourcesPendingExpiry checks pending reservations stay counted past three polling cycles, refresh on reconciliation, and release when checks finish.
 func TestResourcesPendingExpiry(t *testing.T) {
 	interval := time.Minute
 	h := resourcesL1Harness(t, func(h *testkit.Harness) {
@@ -512,17 +533,38 @@ func TestResourcesPendingExpiry(t *testing.T) {
 	status := resourcesL1Status(t, h, ctx, "main")
 	resourcesL1RequireHosted(t, status, resourcesL1IntPtr(1), 0, 1, resourcesL1IntPtr(0))
 
+	resourcesL1WaitForTimers(t, h, interval)
 	before := resourcesL1InProgressRequestCount(h)
-	h.Clock().Advance(3 * interval)
+	h.Clock().Advance(3*interval + time.Second)
 	testkit.Eventually(t, 5*time.Second, func() bool {
 		return resourcesL1InProgressRequestCount(h) > before
 	})
 	h.WaitIdle()
+	testkit.RequireSegmentState(t, h, int(id), "checking")
 	status = resourcesL1Status(t, h, ctx, "main")
 	resourcesL1RequireHosted(t, status, resourcesL1IntPtr(1), 0, 1, resourcesL1IntPtr(0))
 
-	resourcesL1AdvanceForRefresh(t, h, interval)
+	resourcesL1WaitForTimers(t, h, interval)
+	beforePoller := resourcesL1InProgressRequestCount(h)
+	beforeTicker := resourcesL1RequiredChecksRequestCount(h)
+	h.Clock().Advance(2 * interval)
+	testkit.Eventually(t, 5*time.Second, func() bool {
+		return resourcesL1InProgressRequestCount(h) > beforePoller && resourcesL1RequiredChecksRequestCount(h) > beforeTicker
+	})
+	h.WaitIdle()
+	// Each actor tick reads required checks for checking segments and target breakage.
+	if delta := resourcesL1RequiredChecksRequestCount(h) - beforeTicker; delta != 2 {
+		t.Fatalf("required-check polls within refreshed window = %d, want 2 from one periodic tick", delta)
+	}
 	testkit.RequireSegmentState(t, h, int(id), "checking")
+	status = resourcesL1Status(t, h, ctx, "main")
+	resourcesL1RequireHosted(t, status, resourcesL1IntPtr(1), 0, 1, resourcesL1IntPtr(0))
+
+	h.GitHub().SetChecks(head, testkit.CheckRun{
+		ID: 6701, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 6702,
+	})
+	resourcesL1Tick(t, h, ctx, "main")
+	testkit.RequireSegmentState(t, h, int(id), "landed")
 	status = resourcesL1Status(t, h, ctx, "main")
 	resourcesL1RequireHosted(t, status, resourcesL1IntPtr(1), 0, 0, resourcesL1IntPtr(1))
 }

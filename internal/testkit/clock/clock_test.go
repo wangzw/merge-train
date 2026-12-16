@@ -245,6 +245,44 @@ func TestWaitForPendingAfter(t *testing.T) {
 	}
 }
 
+// TestWaitForWaitersTracksRegistrations checks that WaitForWaiters blocks until enough timers share a deadline and honors cancellation.
+func TestWaitForWaitersTracksRegistrations(t *testing.T) {
+	start := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	c := clock.NewClock(start)
+	deadline := start.Add(time.Minute)
+	if got := c.WaitersAt(deadline); got != 0 {
+		t.Fatalf("WaitersAt() = %d, want 0", got)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.WaitForWaiters(cancelled, deadline, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForWaiters(cancelled) error = %v, want context.Canceled", err)
+	}
+
+	ctx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWait()
+	done := make(chan error, 1)
+	go func() { done <- c.WaitForWaiters(ctx, deadline, 2) }()
+	_ = c.After(time.Minute)
+	_ = c.After(2 * time.Minute)
+	_ = c.After(time.Minute)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitForWaiters() error = %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("WaitForWaiters did not return after registrations")
+	}
+	if got := c.WaitersAt(deadline); got != 2 {
+		t.Fatalf("WaitersAt(deadline) = %d, want 2", got)
+	}
+	c.Advance(time.Minute)
+	if got := c.WaitersAt(deadline); got != 0 {
+		t.Fatalf("WaitersAt(deadline) after advance = %d, want 0", got)
+	}
+}
+
 // TestConcurrentAdvanceAndAfter checks that concurrent Advance, After and Now
 // calls are race-free and every waiter eventually delivers exactly once.
 func TestConcurrentAdvanceAndAfter(t *testing.T) {

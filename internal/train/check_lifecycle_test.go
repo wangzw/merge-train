@@ -670,9 +670,12 @@ func TestCheckLifecycleStartFailureReleasesAndReverts(t *testing.T) {
 	}
 }
 
-// TestCheckLifecycleStartTransientFailureKeepsPending checks transient start failures keep pending actions and release reservations.
+// TestCheckLifecycleStartTransientFailureKeepsPending checks transient start failures keep pending actions and retained reservations.
 func TestCheckLifecycleStartTransientFailureKeepsPending(t *testing.T) {
-	env := newCheckLifecycleEnv(t, nil)
+	limit := 1
+	env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+		cfg.MaxConcurrentJobs = &limit
+	})
 	env.seedTarget(nil)
 	seg := env.seedSegment("train/main/transient", "head-transient", "segment", "accepted", nil, nil)
 	env.gh.setEnsureError(&github.Error{Kind: github.GitHub, Status: 500, Message: "temporary failure"})
@@ -692,9 +695,249 @@ func TestCheckLifecycleStartTransientFailureKeepsPending(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("EnsureCheckRequest calls = %d, want 1", calls)
 	}
-	if count := env.arbiterReservationCount(); count != 0 {
-		t.Fatalf("arbiter reservations = %d, want 0 after transient start failure", count)
+	if count := env.arbiterReservationCount(); count != 1 {
+		t.Fatalf("arbiter reservations = %d, want 1 retained after transient start failure", count)
 	}
+	reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool)
+	if !ok || reservation.State != arbiterPendingState {
+		t.Fatalf("reservation after transient start failure = %+v ok=%v; want pending", reservation, ok)
+	}
+	view := env.arb.ResourceView()[arbiterHostedPool]
+	if view.Pending != 1 || view.Available == nil || *view.Available != 0 {
+		t.Fatalf("hosted view after transient start failure = %+v; want pending=1 available=0", view)
+	}
+}
+
+// TestCheckLifecycleCreateFailureRetainsReservationUntilRelease checks retryable create failures keep checking occupancy while terminal failures release only after reverting.
+func TestCheckLifecycleCreateFailureRetainsReservationUntilRelease(t *testing.T) {
+	limit := 1
+	newEnv := func(t *testing.T) *checkLifecycleEnv {
+		t.Helper()
+		env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+			cfg.MaxConcurrentJobs = &limit
+			cfg.PollInterval = 2 * time.Second
+		})
+		env.seedTarget(nil)
+		return env
+	}
+	seedChecking := func(t *testing.T, env *checkLifecycleEnv, branch, head string) segmentRow {
+		t.Helper()
+		seg := env.seedSegment(branch, head, "segment", "checking", nil, nil)
+		env.arb.Submit(segmentCandidate{
+			Target:     "main",
+			SegmentID:  int(seg.ID),
+			Kind:       seg.Kind,
+			AcceptedAt: seg.AcceptedAt,
+			Pools:      map[string]int{arbiterHostedPool: 1},
+		})
+		if results := env.arb.Admit(env.now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want one grant", results)
+		}
+		return seg
+	}
+	enqueueCreate := func(t *testing.T, env *checkLifecycleEnv, seg segmentRow, mutate func(*actionIntent)) {
+		t.Helper()
+		intent := actionIntent{
+			Kind:      actionKindCreateCheckRequest,
+			Target:    "main",
+			SegmentID: seg.ID,
+			Branch:    seg.Branch,
+			Base:      seg.Base,
+			Head:      seg.Head,
+			Title:     checkRequestTitle(seg),
+			Body:      checkRequestBody(seg),
+		}
+		if mutate != nil {
+			mutate(&intent)
+		}
+		if _, err := env.act.Enqueue(context.Background(), env.db, env.repo, intent); err != nil {
+			t.Fatalf("Enqueue create action: %v", err)
+		}
+	}
+	requirePendingHosted := func(t *testing.T, env *checkLifecycleEnv, seg segmentRow) {
+		t.Helper()
+		reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool)
+		if !ok || reservation.State != arbiterPendingState {
+			t.Fatalf("reservation for segment %d = %+v ok=%v; want pending", seg.ID, reservation, ok)
+		}
+		view := env.arb.ResourceView()[arbiterHostedPool]
+		if view.Pending != 1 || view.Available == nil || *view.Available != 0 {
+			t.Fatalf("hosted view after retaining segment %d = %+v; want pending=1 available=0", seg.ID, view)
+		}
+	}
+
+	t.Run("transient error blocks second segment until retry creates check", func(t *testing.T) {
+		env := newEnv(t)
+		env.gh.setEnsureError(&github.Error{Kind: github.GitHub, Status: 500, Message: "temporary failure"})
+		first := env.seedSegment("train/main/transient-block-first", "head-transient-block-first", "segment", "accepted", nil, func(row *segmentRow) {
+			row.AcceptedAt = env.now.Add(-2 * time.Minute)
+		})
+		if err := env.schedule(); err != nil {
+			t.Fatalf("initial stageSchedule() error = %v", err)
+		}
+		env.waitIdle()
+		if got := env.segment(first.ID); got.State != "checking" || got.CheckPR != nil {
+			t.Fatalf("first segment after transient failure = %+v; want checking without check_pr", got)
+		}
+		requirePendingHosted(t, env, first)
+
+		second := env.seedSegment("train/main/transient-block-second", "head-transient-block-second", "segment", "accepted", nil, func(row *segmentRow) {
+			row.AcceptedAt = env.now.Add(-time.Minute)
+		})
+		if err := env.schedule(); err != nil {
+			t.Fatalf("second stageSchedule() error = %v", err)
+		}
+		env.waitIdle()
+		if got := env.segment(second.ID); got.State != "accepted" || got.CheckPR != nil {
+			t.Fatalf("second segment after transient failure = %+v; want accepted", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionPending) {
+			t.Fatalf("actions before retry = %+v; want one pending create", actions)
+		}
+		if calls, _ := env.gh.ensureSnapshot(); calls != 1 {
+			t.Fatalf("EnsureCheckRequest attempts before retry = %d; want 1", calls)
+		}
+		requirePendingHosted(t, env, first)
+
+		env.gh.setEnsureError(nil)
+		env.clk.Advance(time.Minute)
+		env.act.Kick()
+		env.waitIdle()
+		firstAfter := env.segment(first.ID)
+		if firstAfter.State != "checking" || firstAfter.CheckPR == nil || *firstAfter.CheckPR != 101 {
+			t.Fatalf("first segment after retry = %+v; want checking with check_pr 101", firstAfter)
+		}
+		if got := env.segment(second.ID); got.State != "accepted" || got.CheckPR != nil {
+			t.Fatalf("second segment after retry = %+v; want accepted", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionDone) {
+			t.Fatalf("actions after retry = %+v; want one done create", actions)
+		}
+		if calls, _ := env.gh.ensureSnapshot(); calls != 2 {
+			t.Fatalf("EnsureCheckRequest attempts after retry = %d; want 2", calls)
+		}
+		if created := env.gh.ensureCheckRequestCalls(); created != 1 {
+			t.Fatalf("created check requests after retry = %d; want 1", created)
+		}
+		requirePendingHosted(t, env, first)
+	})
+
+	t.Run("missing github client keeps checking reservation", func(t *testing.T) {
+		env := newEnv(t)
+		seg := seedChecking(t, env, "train/main/no-gh", "head-no-gh")
+		env.svc.githubClient = nil
+		enqueueCreate(t, env, seg, nil)
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending() error = %v", err)
+		}
+		env.waitIdle()
+		if got := env.segment(seg.ID); got.State != "checking" || got.CheckPR != nil {
+			t.Fatalf("segment without github client = %+v; want checking without check_pr", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionPending) {
+			t.Fatalf("actions without github client = %+v; want one pending", actions)
+		}
+		requirePendingHosted(t, env, seg)
+
+		env.svc.githubClient = env.gh
+		env.clk.Advance(time.Minute)
+		env.act.Kick()
+		env.waitIdle()
+		started := env.segment(seg.ID)
+		if started.State != "checking" || started.CheckPR == nil || *started.CheckPR != 101 {
+			t.Fatalf("segment after github client restored = %+v; want checking with check_pr 101", started)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionDone) {
+			t.Fatalf("actions after github client restored = %+v; want one done", actions)
+		}
+		requirePendingHosted(t, env, seg)
+	})
+
+	t.Run("permanent failure with failed revert keeps reservation", func(t *testing.T) {
+		env := newEnv(t)
+		seg := seedChecking(t, env, "train/main/revert-fail", "head-revert-fail")
+		if err := env.db.Exec(`CREATE TRIGGER fail_create_revert BEFORE UPDATE ON segments
+WHEN OLD.state = 'checking' AND NEW.state = 'accepted'
+BEGIN
+  SELECT RAISE(ABORT, 'injected revert failure');
+END`).Error; err != nil {
+			t.Fatalf("creating revert failure trigger: %v", err)
+		}
+		env.gh.setEnsureError(&github.Error{Kind: github.Conflict, Status: 422, Message: "pull request head differs", CurrentHead: "other-head"})
+		enqueueCreate(t, env, seg, nil)
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending() error = %v", err)
+		}
+		env.waitIdle()
+		if got := env.segment(seg.ID); got.State != "checking" || got.CheckPR != nil {
+			t.Fatalf("segment after failed revert = %+v; want checking", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionPending) {
+			t.Fatalf("actions after failed revert = %+v; want one pending", actions)
+		}
+		requirePendingHosted(t, env, seg)
+
+		if err := env.db.Exec("DROP TRIGGER fail_create_revert").Error; err != nil {
+			t.Fatalf("dropping revert failure trigger: %v", err)
+		}
+		env.clk.Advance(time.Minute)
+		env.act.Kick()
+		env.waitIdle()
+		if got := env.segment(seg.ID); got.State != "accepted" || got.CheckPR != nil {
+			t.Fatalf("segment after revert retry = %+v; want accepted", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionFailed) {
+			t.Fatalf("actions after revert retry = %+v; want one failed", actions)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after revert retry = %d; want 0", count)
+		}
+	})
+
+	t.Run("invalid intent releases only after revert succeeds", func(t *testing.T) {
+		env := newEnv(t)
+		seg := seedChecking(t, env, "train/main/invalid-intent", "head-invalid-intent")
+		if err := env.db.Exec(`CREATE TRIGGER fail_invalid_intent_revert BEFORE UPDATE ON segments
+WHEN OLD.state = 'checking' AND NEW.state = 'accepted'
+BEGIN
+  SELECT RAISE(ABORT, 'injected invalid intent revert failure');
+END`).Error; err != nil {
+			t.Fatalf("creating revert failure trigger: %v", err)
+		}
+		enqueueCreate(t, env, seg, func(intent *actionIntent) {
+			intent.Head = ""
+		})
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending() error = %v", err)
+		}
+		env.waitIdle()
+		if got := env.segment(seg.ID); got.State != "checking" || got.CheckPR != nil {
+			t.Fatalf("segment after invalid intent with failed revert = %+v; want checking", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionPending) {
+			t.Fatalf("actions after invalid intent with failed revert = %+v; want one pending", actions)
+		}
+		requirePendingHosted(t, env, seg)
+		if calls, _ := env.gh.ensureSnapshot(); calls != 0 {
+			t.Fatalf("EnsureCheckRequest calls for invalid intent = %d; want 0", calls)
+		}
+
+		if err := env.db.Exec("DROP TRIGGER fail_invalid_intent_revert").Error; err != nil {
+			t.Fatalf("dropping revert failure trigger: %v", err)
+		}
+		env.clk.Advance(time.Minute)
+		env.act.Kick()
+		env.waitIdle()
+		if got := env.segment(seg.ID); got.State != "accepted" || got.CheckPR != nil {
+			t.Fatalf("segment after invalid intent revert retry = %+v; want accepted", got)
+		}
+		if actions := env.actions(); len(actions) != 1 || actions[0].Status != string(actionFailed) {
+			t.Fatalf("actions after invalid intent revert retry = %+v; want one failed", actions)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after invalid intent revert retry = %d; want 0", count)
+		}
+	})
 }
 
 // TestScheduleStageStartsAdmittedSegmentsOnly checks capacity admission starts only granted segments.
@@ -2204,6 +2447,484 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 			t.Errorf("action row = %+v, want done create_check_request", row)
 		}
 	}
+}
+
+// TestCheckScheduleReconcilesExpiredReservations checks expired reservations are restored for active checking segments and released otherwise.
+func TestCheckScheduleReconcilesExpiredReservations(t *testing.T) {
+	limit := 1
+	poll := 2 * time.Second
+	expiredAt := supportTestTime.Add(3*poll + time.Second)
+	setup := func(t *testing.T) *checkLifecycleEnv {
+		t.Helper()
+		env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+			cfg.MaxConcurrentJobs = &limit
+			cfg.PollInterval = poll
+		})
+		env.seedTarget(nil)
+		return env
+	}
+	expireHosted := func(t *testing.T, env *checkLifecycleEnv, segmentID int) {
+		t.Helper()
+		env.arb.Submit(segmentCandidate{
+			Target:     "main",
+			SegmentID:  segmentID,
+			Kind:       "segment",
+			AcceptedAt: env.now,
+			Pools:      map[string]int{arbiterHostedPool: 1},
+		})
+		results := env.arb.Admit(env.now)
+		if len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want one grant", results)
+		}
+		if expired := env.arb.ExpirePending(expiredAt, poll); len(expired) != 1 || expired[0].SegmentID != segmentID {
+			t.Fatalf("ExpirePending() = %+v; want segment %d", expired, segmentID)
+		}
+	}
+
+	t.Run("active checking restores and refreshes window", func(t *testing.T) {
+		env := setup(t)
+		seg := env.seedSegment("train/main/checking-restore", "head-restore", "segment", "checking", nil, nil)
+		expireHosted(t, env, int(seg.ID))
+		if reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool); !ok || reservation.State != arbiterPendingState {
+			t.Fatalf("expired reservation before reconcile = %+v ok=%v; want pending retained", reservation, ok)
+		}
+		env.now = expiredAt
+		env.clk.Advance(expiredAt.Sub(env.clk.Now()))
+		if err := env.schedule(); err != nil {
+			t.Fatalf("stageSchedule() error = %v", err)
+		}
+		reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool)
+		if !ok || reservation.State != arbiterPendingState || !reservation.CreatedAt.Equal(expiredAt) {
+			t.Fatalf("reservation after reconcile = %+v ok=%v; want pending with refreshed CreatedAt %v", reservation, ok, expiredAt)
+		}
+		view := env.arb.ResourceView()[arbiterHostedPool]
+		if view.Pending != 1 || view.Available == nil || *view.Available != 0 {
+			t.Fatalf("hosted view after reconcile = %+v; want pending=1 available=0", view)
+		}
+		if expired := env.arb.ExpirePending(expiredAt.Add(3*poll), poll); len(expired) != 0 {
+			t.Fatalf("ExpirePending after refresh = %+v; want none within refreshed window", expired)
+		}
+	})
+
+	t.Run("refresh samples clock after slow tick", func(t *testing.T) {
+		env := setup(t)
+		seg := env.seedSegment("train/main/checking-slow-tick", "head-slow-tick", "segment", "checking", nil, nil)
+		expireHosted(t, env, int(seg.ID))
+		reconcileAt := expiredAt.Add(5 * time.Second)
+		env.now = expiredAt
+		env.clk.Advance(reconcileAt.Sub(env.clk.Now()))
+		if err := env.schedule(); err != nil {
+			t.Fatalf("stageSchedule() error = %v", err)
+		}
+		reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool)
+		if !ok || reservation.State != arbiterPendingState || !reservation.CreatedAt.Equal(reconcileAt) {
+			t.Fatalf("reservation after slow tick = %+v ok=%v; want pending refreshed at %v", reservation, ok, reconcileAt)
+		}
+	})
+
+	t.Run("multiple expired candidates reconcile in one tick", func(t *testing.T) {
+		maxTwo := 2
+		env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+			cfg.MaxConcurrentJobs = &maxTwo
+			cfg.PollInterval = poll
+		})
+		env.seedTarget(nil)
+		active := env.seedSegment("train/main/multi-active", "head-multi-active", "segment", "checking", nil, nil)
+		terminal := env.seedSegment("train/main/multi-terminal", "head-multi-terminal", "segment", "checking", nil, nil)
+		for _, seg := range []segmentRow{active, terminal} {
+			env.arb.Submit(segmentCandidate{
+				Target:     "main",
+				SegmentID:  int(seg.ID),
+				Kind:       seg.Kind,
+				AcceptedAt: seg.AcceptedAt,
+				Pools:      map[string]int{arbiterHostedPool: 1},
+			})
+		}
+		if results := env.arb.Admit(env.now); len(results) != 2 || !results[0].Granted || !results[1].Granted {
+			t.Fatalf("Admit() = %+v; want two grants", results)
+		}
+		if expired := env.arb.ExpirePending(expiredAt, poll); len(expired) != 2 {
+			t.Fatalf("ExpirePending() = %+v; want two candidates", expired)
+		}
+		row := env.segment(terminal.ID)
+		row.State = "passed"
+		if err := env.st.updateSegment(env.db, row); err != nil {
+			t.Fatalf("updating terminal segment: %v", err)
+		}
+		env.now = expiredAt
+		env.clk.Advance(expiredAt.Sub(env.clk.Now()))
+		if err := env.schedule(); err != nil {
+			t.Fatalf("stageSchedule() error = %v", err)
+		}
+		activeReservation, ok := arbiterTestReservation(env.arb, "main", int(active.ID), arbiterHostedPool)
+		if !ok || activeReservation.State != arbiterPendingState || !activeReservation.CreatedAt.Equal(expiredAt) {
+			t.Fatalf("active reservation after reconcile = %+v ok=%v; want pending refreshed at %v", activeReservation, ok, expiredAt)
+		}
+		if terminalReservation, ok := arbiterTestReservation(env.arb, "main", int(terminal.ID), arbiterHostedPool); ok {
+			t.Fatalf("terminal reservation after reconcile = %+v; want released", terminalReservation)
+		}
+		if count := env.arbiterReservationCount(); count != 1 {
+			t.Fatalf("arbiter reservations after reconcile = %d; want 1", count)
+		}
+		view := env.arb.ResourceView()[arbiterHostedPool]
+		if view.Pending != 1 || view.Available == nil || *view.Available != 1 {
+			t.Fatalf("hosted view after multi-candidate reconcile = %+v; want pending=1 available=1", view)
+		}
+	})
+
+	for _, state := range []string{"passed", "failed", "voided"} {
+		t.Run("non-checking "+state+" releases", func(t *testing.T) {
+			env := setup(t)
+			seg := env.seedSegment("train/main/terminal-"+state, "head-terminal-"+state, "segment", "checking", nil, nil)
+			expireHosted(t, env, int(seg.ID))
+			row := env.segment(seg.ID)
+			row.State = state
+			if state == "voided" {
+				ended := expiredAt
+				row.Ended = &ended
+			}
+			if err := env.st.updateSegment(env.db, row); err != nil {
+				t.Fatalf("updating segment: %v", err)
+			}
+			env.now = expiredAt
+			if err := env.schedule(); err != nil {
+				t.Fatalf("stageSchedule() error = %v", err)
+			}
+			if count := env.arbiterReservationCount(); count != 0 {
+				t.Fatalf("arbiter reservations after %s = %d; want 0", state, count)
+			}
+			view := env.arb.ResourceView()[arbiterHostedPool]
+			if view.Pending != 0 || view.Available == nil || *view.Available != 1 {
+				t.Fatalf("hosted view after %s = %+v; want pending=0 available=1", state, view)
+			}
+		})
+	}
+
+	t.Run("missing segment releases", func(t *testing.T) {
+		env := setup(t)
+		expireHosted(t, env, 4242)
+		env.now = expiredAt
+		if err := env.schedule(); err != nil {
+			t.Fatalf("stageSchedule() error = %v", err)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after missing segment = %d; want 0", count)
+		}
+	})
+}
+
+// pipelineGatedEnsureCheckRequest blocks the first EnsureCheckRequest call until released.
+type pipelineGatedEnsureCheckRequest struct {
+	*checkLifecycleFakeGitHub
+	mu         sync.Mutex
+	calls      int
+	blockFirst bool
+	started    chan struct{}
+	release    chan struct{}
+	firstErr   error
+}
+
+func newPipelineGatedEnsureCheckRequest(base *checkLifecycleFakeGitHub) *pipelineGatedEnsureCheckRequest {
+	return &pipelineGatedEnsureCheckRequest{
+		checkLifecycleFakeGitHub: base,
+		blockFirst:               true,
+		started:                  make(chan struct{}, 1),
+		release:                  make(chan struct{}),
+	}
+}
+
+func (g *pipelineGatedEnsureCheckRequest) EnsureCheckRequest(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error) {
+	g.mu.Lock()
+	g.calls++
+	call := g.calls
+	block := g.blockFirst && call == 1
+	err := g.firstErr
+	g.mu.Unlock()
+	if block {
+		select {
+		case g.started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-g.release:
+		case <-ctx.Done():
+			return github.CheckRequestRef{}, ctx.Err()
+		}
+	}
+	if err != nil {
+		return github.CheckRequestRef{}, err
+	}
+	return g.checkLifecycleFakeGitHub.EnsureCheckRequest(ctx, req)
+}
+
+func (g *pipelineGatedEnsureCheckRequest) callCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.calls
+}
+
+// TestCheckLifecyclePendingExpiryBlockedCreate checks a blocked create keeps checking occupancy and the next segment waits until the first completes.
+func TestCheckLifecyclePendingExpiryBlockedCreate(t *testing.T) {
+	limit := 1
+	poll := 2 * time.Second
+	env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+		cfg.MaxConcurrentJobs = &limit
+		cfg.PollInterval = poll
+	})
+	gate := newPipelineGatedEnsureCheckRequest(env.gh)
+	t.Cleanup(func() {
+		gate.mu.Lock()
+		select {
+		case <-gate.release:
+		default:
+			close(gate.release)
+		}
+		gate.mu.Unlock()
+	})
+	env.svc.githubClient = gate
+	env.svc.tickExtension = &pipelineDeps{
+		svc:            env.svc,
+		arb:            env.arb,
+		act:            env.act,
+		repoRoot:       env.svc.repoRoot,
+		failureTimeout: env.svc.cfg.FailureTimeout,
+	}
+	env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+	env.seedTarget(nil)
+	env.gh.setBranch("main", "target-head")
+	first := env.seedSegment("train/main/blocked-first", "head-blocked-first", "segment", "accepted", nil, func(row *segmentRow) {
+		row.AcceptedAt = env.now.Add(-2 * time.Minute)
+	})
+	second := env.seedSegment("train/main/blocked-second", "head-blocked-second", "segment", "accepted", nil, func(row *segmentRow) {
+		row.AcceptedAt = env.now.Add(-time.Minute)
+	})
+	env.gh.setBranch(first.Branch, first.Head)
+	env.gh.setBranch(second.Branch, second.Head)
+
+	if err := env.schedule(); err != nil {
+		t.Fatalf("initial stageSchedule() error = %v", err)
+	}
+	select {
+	case <-gate.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for blocked EnsureCheckRequest")
+	}
+	if got := env.segment(first.ID); got.State != "checking" || got.CheckPR != nil {
+		t.Fatalf("first segment before expiry = %+v; want checking without check_pr", got)
+	}
+	if got := env.segment(second.ID); got.State != "accepted" || got.CheckPR != nil {
+		t.Fatalf("second segment before expiry = %+v; want accepted", got)
+	}
+	if actions := env.actions(); len(actions) != 1 || actions[0].Kind != actionKindCreateCheckRequest || actions[0].Status != string(actionPending) {
+		t.Fatalf("actions before expiry = %+v; want one pending create", actions)
+	}
+
+	env.clk.Advance(3*poll + time.Second)
+	poller := newCapacityPoller(env.svc, env.arb)
+	if err := poller.refreshOnce(context.Background()); err != nil {
+		t.Fatalf("refreshOnce() error = %v", err)
+	}
+
+	if got := env.segment(first.ID); got.State != "checking" || got.CheckPR != nil {
+		t.Fatalf("first segment after expiry reconcile = %+v; want checking without check_pr", got)
+	}
+	if got := env.segment(second.ID); got.State != "accepted" || got.CheckPR != nil {
+		t.Fatalf("second segment after expiry reconcile = %+v; want accepted", got)
+	}
+	if calls := gate.callCount(); calls != 1 {
+		t.Fatalf("EnsureCheckRequest calls after expiry reconcile = %d; want 1", calls)
+	}
+	if calls := env.gh.ensureCheckRequestCalls(); calls != 0 {
+		t.Fatalf("completed check request creations after expiry reconcile = %d; want 0", calls)
+	}
+	if actions := env.actions(); len(actions) != 1 || actions[0].Kind != actionKindCreateCheckRequest {
+		t.Fatalf("actions after expiry reconcile = %+v; want one create action", actions)
+	}
+	reservation, ok := arbiterTestReservation(env.arb, "main", int(first.ID), arbiterHostedPool)
+	if !ok || reservation.State != arbiterPendingState || !reservation.CreatedAt.Equal(env.clk.Now().UTC()) {
+		t.Fatalf("reservation after expiry reconcile = %+v ok=%v; want pending refreshed at %v", reservation, ok, env.clk.Now().UTC())
+	}
+	view := env.arb.ResourceView()[arbiterHostedPool]
+	if view.Pending != 1 || view.InProgress == nil || *view.InProgress != 0 ||
+		view.MaxConcurrentJobs == nil || *view.MaxConcurrentJobs != 1 ||
+		view.Available == nil || *view.Available != 0 {
+		t.Fatalf("hosted view after expiry reconcile = %+v; want pending=1 in_progress=0 max=1 available=0", view)
+	}
+
+	status, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
+	if err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	hosted, ok := status.Resources[arbiterHostedPool]
+	if !ok || hosted.Pending != 1 || hosted.InProgress == nil || *hosted.InProgress != 0 ||
+		hosted.MaxConcurrentJobs == nil || *hosted.MaxConcurrentJobs != 1 ||
+		hosted.Available == nil || *hosted.Available != 0 {
+		t.Fatalf("status hosted resources = %+v ok=%v; want pending=1 in_progress=0 max=1 available=0", hosted, ok)
+	}
+	segmentsByID := make(map[int64]SegmentStatus, len(status.Segments))
+	for _, item := range status.Segments {
+		segmentsByID[item.SegmentID] = item
+	}
+	secondStatus, ok := segmentsByID[second.ID]
+	if !ok || secondStatus.State != "accepted" || secondStatus.BlockedBy != "resources" ||
+		secondStatus.BlockedDetail == nil || *secondStatus.BlockedDetail != "pool=hosted demand=1 available=0" {
+		t.Fatalf("second status = %+v ok=%v; want accepted blocked by resources", secondStatus, ok)
+	}
+
+	close(gate.release)
+	env.waitIdle()
+	firstAfter := env.segment(first.ID)
+	if firstAfter.State != "checking" || firstAfter.CheckPR == nil || *firstAfter.CheckPR != 101 {
+		t.Fatalf("first segment after create = %+v; want checking with check_pr 101", firstAfter)
+	}
+	if got := env.segment(second.ID); got.State != "accepted" || got.CheckPR != nil {
+		t.Fatalf("second segment after first create = %+v; want accepted", got)
+	}
+	if calls := env.gh.ensureCheckRequestCalls(); calls != 1 {
+		t.Fatalf("EnsureCheckRequest completions after first create = %d; want 1", calls)
+	}
+
+	completedAt := env.clk.Now().UTC()
+	env.now = completedAt
+	env.gh.setCheckRuns(first.Head, github.CheckRun{
+		ID: 501, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success",
+		CheckSuiteID: 700, HeadSHA: first.Head, StartedAt: completedAt.Add(-2 * time.Minute), CompletedAt: completedAt.Add(-time.Minute),
+	})
+	run := github.WorkflowRun{
+		ID: 900, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success",
+		HeadSHA: first.Head, CheckSuiteID: 700, RunAttempt: 1,
+		StartedAt: completedAt.Add(-2 * time.Minute), UpdatedAt: completedAt.Add(-time.Minute),
+		URL: "https://example.test/runs/900", PullRequests: []int{*firstAfter.CheckPR},
+	}
+	env.gh.setWorkflowRuns(run)
+	env.gh.setJobs(run.ID, github.Job{ID: 11, RunID: run.ID, Name: "unit", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("stagePollChecks() error = %v", err)
+	}
+	if got := env.segment(first.ID); got.State != "passed" {
+		t.Fatalf("first segment after passing checks = %q; want passed", got.State)
+	}
+	if count := env.arbiterReservationCount(); count != 0 {
+		t.Fatalf("arbiter reservations after first pass = %d; want 0", count)
+	}
+
+	if err := env.schedule(); err != nil {
+		t.Fatalf("stageSchedule() after first pass error = %v", err)
+	}
+	env.waitIdle()
+	secondAfter := env.segment(second.ID)
+	if secondAfter.State != "checking" || secondAfter.CheckPR == nil || *secondAfter.CheckPR != 102 {
+		t.Fatalf("second segment after first pass = %+v; want checking with check_pr 102", secondAfter)
+	}
+	if calls := env.gh.ensureCheckRequestCalls(); calls != 2 {
+		t.Fatalf("EnsureCheckRequest completions after second admission = %d; want 2", calls)
+	}
+	view = env.arb.ResourceView()[arbiterHostedPool]
+	if view.Pending != 1 || view.Available == nil || *view.Available != 0 || *view.Available < 0 {
+		t.Fatalf("hosted view after second admission = %+v; want pending=1 available=0", view)
+	}
+}
+
+// TestCheckLifecycleExpiredReservationReleaseOnFailureOrCancel checks expired reservations are released on permanent create failure, cancel, and next scheduling.
+func TestCheckLifecycleExpiredReservationReleaseOnFailureOrCancel(t *testing.T) {
+	limit := 1
+	poll := 2 * time.Second
+	expiredAt := supportTestTime.Add(3*poll + time.Second)
+
+	t.Run("permanent create failure releases and reverts", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+			cfg.MaxConcurrentJobs = &limit
+			cfg.PollInterval = poll
+		})
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/create-failure", "head-create-failure", "segment", "checking", nil, nil)
+		env.arb.Submit(segmentCandidate{
+			Target:     "main",
+			SegmentID:  int(seg.ID),
+			Kind:       seg.Kind,
+			AcceptedAt: seg.AcceptedAt,
+			Pools:      map[string]int{arbiterHostedPool: 1},
+		})
+		if results := env.arb.Admit(env.now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want one grant", results)
+		}
+		if expired := env.arb.ExpirePending(expiredAt, poll); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		if reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool); !ok || reservation.State != arbiterPendingState {
+			t.Fatalf("reservation before failure = %+v ok=%v; want pending retained", reservation, ok)
+		}
+		env.gh.setEnsureError(&github.Error{Kind: github.Conflict, Status: 422, Message: "pull request head differs", CurrentHead: "other-head"})
+		if _, err := env.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
+			Kind:      actionKindCreateCheckRequest,
+			Target:    "main",
+			SegmentID: seg.ID,
+			Branch:    seg.Branch,
+			Base:      seg.Base,
+			Head:      seg.Head,
+			Title:     "Check merge segment " + seg.Branch,
+			Body:      "body",
+		}); err != nil {
+			t.Fatalf("Enqueue create action: %v", err)
+		}
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending: %v", err)
+		}
+		env.waitIdle()
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after permanent failure = %d; want 0", count)
+		}
+		if got := env.segment(seg.ID); got.State != "accepted" || got.CheckPR != nil {
+			t.Fatalf("segment after permanent failure = %+v; want accepted", got)
+		}
+		actions := env.actions()
+		if len(actions) != 1 || actions[0].Status != string(actionFailed) {
+			t.Fatalf("actions after permanent failure = %+v; want one failed", actions)
+		}
+		env.gh.setEnsureError(nil)
+		if err := env.schedule(); err != nil {
+			t.Fatalf("stageSchedule() after failure error = %v", err)
+		}
+		env.waitIdle()
+		started := env.segment(seg.ID)
+		if started.State != "checking" || started.CheckPR == nil || *started.CheckPR != 101 {
+			t.Fatalf("segment after retry = %+v; want checking with check_pr 101", started)
+		}
+	})
+
+	t.Run("cancel releases expired reservation", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, func(cfg *Config, _ *checkLifecycleFakeGitHub) {
+			cfg.MaxConcurrentJobs = &limit
+			cfg.PollInterval = poll
+		})
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/cancel-expired", "head-cancel-expired", "segment", "checking", nil, nil)
+		env.arb.Submit(segmentCandidate{
+			Target:     "main",
+			SegmentID:  int(seg.ID),
+			Kind:       seg.Kind,
+			AcceptedAt: seg.AcceptedAt,
+			Pools:      map[string]int{arbiterHostedPool: 1},
+		})
+		if results := env.arb.Admit(env.now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want one grant", results)
+		}
+		hook := &postCommitHooks{arb: env.arb, act: env.act}
+		env.svc.voidSegmentHook = hook
+		env.svc.pendingActionHook = hook
+		if expired := env.arb.ExpirePending(expiredAt, poll); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		if _, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "cancel expired", RequestedBy: "ops"}); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after cancel = %d; want 0", count)
+		}
+		if got := env.segment(seg.ID); got.State != "voided" || got.Ended == nil {
+			t.Fatalf("segment after cancel = %+v; want voided", got)
+		}
+	})
 }
 
 // TestCreateCheckRequestReconcilesPersistedPRWithoutNewRequest checks a pending create action carrying a PR number backfills without another GitHub create.

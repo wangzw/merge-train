@@ -769,6 +769,26 @@ func utcTimeOrZero(t time.Time) time.Time {
 	return t.UTC()
 }
 
+func stageReconcileExpired(ctx context.Context, s *Service, arb *arbiter, target string) error {
+	if s == nil || s.store == nil || s.db == nil || arb == nil || target == "" {
+		return nil
+	}
+	candidates := arb.ExpiredCandidates(target)
+	if len(candidates) == 0 {
+		return nil
+	}
+	return arb.ReconcileExpired(target, candidates, s.clockNow, func(segmentID int) (bool, error) {
+		if err := ctxErr(ctx); err != nil {
+			return false, err
+		}
+		seg, found, err := s.store.segmentByID(s.db, int64(segmentID))
+		if err != nil {
+			return false, newStoreProblem(s, "reconciling expired reservations", err)
+		}
+		return found && seg.Ended == nil && seg.State == "checking" && (seg.Target == "" || seg.Target == target), nil
+	})
+}
+
 func stageSchedule(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, a *targetActor, st *tickState, now time.Time) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -802,6 +822,9 @@ func stageSchedule(ctx context.Context, s *Service, arb *arbiter, act *actionExe
 	}
 	if arb == nil {
 		return nil
+	}
+	if err := stageReconcileExpired(ctx, s, arb, target); err != nil {
+		return err
 	}
 	admissions, err := s.collectScheduleAdmissions(ctx, arb, repo, now)
 	if err != nil {
@@ -1076,10 +1099,14 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 		if target == "" || intent.SegmentID <= 0 || strings.TrimSpace(intent.Branch) == "" || strings.TrimSpace(intent.Head) == "" {
 			detail := "create_check_request intent requires target, segment_id, branch and head"
 			if target != "" && intent.SegmentID > 0 {
+				res := actionResult{Error: detail, ErrorKind: "invalid-request"}
+				if revertErr := revertCheckStart(ctx, s, target, intent.SegmentID); revertErr != nil {
+					return res, actionPending, revertErr
+				}
 				if arb != nil {
 					arb.Release(target, int(intent.SegmentID))
 				}
-				_ = revertCheckStart(ctx, s, target, intent.SegmentID)
+				return res, actionFailed, nil
 			}
 			return actionResult{Error: detail, ErrorKind: "invalid-request"}, actionFailed, nil
 		}
@@ -1099,9 +1126,6 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 		gh := s.githubFor(target)
 		if gh == nil {
 			err := errors.New("GitHub client is not configured")
-			if arb != nil {
-				arb.Release(target, int(intent.SegmentID))
-			}
 			return actionResult{Error: err.Error(), ErrorKind: "github-error"}, actionPending, err
 		}
 		req := github.CheckRequest{
@@ -1113,15 +1137,14 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 		}
 		ref, err := gh.EnsureCheckRequest(ctx, req)
 		if err != nil {
-			if arb != nil {
-				arb.Release(target, int(intent.SegmentID))
-			}
 			res, out, permanent := classifyCreateCheckRequestFailure(err)
 			if permanent {
 				if revertErr := revertCheckStart(ctx, s, target, intent.SegmentID); revertErr != nil {
 					return res, actionPending, revertErr
 				}
-				return res, out, err
+				if arb != nil {
+					arb.Release(target, int(intent.SegmentID))
+				}
 			}
 			return res, out, err
 		}

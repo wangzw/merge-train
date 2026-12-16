@@ -908,7 +908,7 @@ target head 的检查采用相同的身份规则与过滤。声明了 required c
 
 容量快照由轮询器每个轮询周期读取一次，所有 target 共用。self-hosted 的在线数与 busy 来自 `GET /repos/{owner}/{repo}/actions/runners`，`self-hosted-labels` 可选过滤；hosted 的并发上限来自 `max-concurrent-jobs`，`in_progress` 来自仓库内 queued 与 in_progress 的 job 数；未配置上限时 `available` 为 `null`，仲裁者不因 hosted 容量阻塞，由 GitHub 自行排队。
 
-仲裁者维护内存中的预约表，每条预约含 `target`、`segment_id`、`pool`、`demand`、`state`、`run_id`、`created_at`。`pool` 为 `hosted` 或 self-hosted label；`state` 为 `pending` 或 `visible`。检查获准时写 `pending` 预约；只有对应 job 真正出现在该 pool 的 GitHub 占用计数中时才转为 `visible`：hosted job 出现在 queued 或 in_progress 计数中，self-hosted job 达到 in_progress 且所在 runner 的 busy 计数已包含它；仅 run 或 check-run 可见不构成转换。检查结束、取消或作废时删除；`pending` 超过 3 个轮询周期仍不可见时释放，由 target actor 重新对账。服务重启时从全部 `checking` 合并段与 `runs` 重建预约，GitHub 快照已包含的 job 记为 `visible`，其余记为 `pending`。
+仲裁者维护内存中的预约表，每条预约含 `target`、`segment_id`、`pool`、`demand`、`state`、`run_id`、`created_at`。`pool` 为 `hosted` 或 self-hosted label；`state` 为 `pending` 或 `visible`。检查获准时写 `pending` 预约；只有对应 job 真正出现在该 pool 的 GitHub 占用计数中时才转为 `visible`：hosted job 出现在 queued 或 in_progress 计数中，self-hosted job 达到 in_progress 且所在 runner 的 busy 计数已包含它；仅 run 或 check-run 可见不构成转换。检查结束、取消、作废、启动检查失败，以及非法意图或 `create_check_request` 永久失败回退为 `accepted` 时删除预约；`create_check_request` 瞬时失败、缺少 GitHub 客户端，以及非法意图或永久失败回退未成功时保留预约。`pending` 超过 3 个轮询周期仍不可见时标记为待对账并保持占用，`pending` 与 `available` 的计算不变；target actor 对账时检查对应合并段是否存在、未结束且仍为 `checking`，是则恢复为等价 `pending` 预约并刷新过期窗口，否则释放。对账期间 job 出现在快照中时，该预约只从 `pending` 转为 `visible`，或在缺失时由检查运行观察重建为 `visible`，不重复扣减或重复计入。服务重启时从全部 `checking` 合并段与 `runs` 重建预约，GitHub 快照已包含的 job 记为 `visible`，其余记为 `pending`。
 
 有效占用按 pool 计算，`pending` 只计 GitHub 快照尚未反映的本服务预约，`visible` 已包含在 `busy` 或 `in_progress` 中，不重复扣减：
 
@@ -921,9 +921,11 @@ hosted:      effective_usage = in_progress + pending[hosted]
 fits(segment) = 对每个需要的 pool，demand <= available
 ```
 
+快照本身的占用已超过上限时，`available` 仍按上述公式计算，可为负；待对账预约沿用的占用计入不改变该口径。
+
 `demand` 是最近一次同 target 检查运行实际使用的 job 数，按 pool 分别记录。每个 self-hosted job 的 label 集合必须恰好命中一个已配置 pool；命中多个或一个都不命中时不启动该段，`blocked_detail` 记为 `pool_conflict`。仲裁者在读取 Runners 时若发现同一 online runner 同时带有多个已配置 pool 的 label，同样按配置冲突阻断该 pool 的调度并记录错误，避免同一物理 runner 被多个 pool 重复计入容量。首次运行每个需要的 pool 按 1 估算。
 
-准入顺序由仲裁者对全部 target 的候选段统一排序：urgent 段优先，其次按 `accepted_at` 升序，再按 target 名与 segment id 升序。仲裁者逐个尝试 `fits`，满足则写预约并通知 target actor 启动检查，不满足则跳过该段继续尝试后面的段；不要求同一个 target 中前面的合并段先检查，落地仍按 `id` 顺序。未被放行的段保持 `accepted`，`blocked_by=resources`，`blocked_detail` 给出 `pool`、`demand` 与 `available`。启动检查失败时释放预约；调度只在仲裁者中发生，其他状态转换仍由各 target actor 串行处理。
+准入顺序由仲裁者对全部 target 的候选段统一排序：urgent 段优先，其次按 `accepted_at` 升序，再按 target 名与 segment id 升序。仲裁者逐个尝试 `fits`，满足则写预约并通知 target actor 启动检查，不满足则跳过该段继续尝试后面的段；不要求同一个 target 中前面的合并段先检查，落地仍按 `id` 顺序。未被放行的段保持 `accepted`，`blocked_by=resources`，`blocked_detail` 给出 `pool`、`demand` 与 `available`。启动检查失败或 `create_check_request` 永久失败并成功回退时释放预约；调度只在仲裁者中发生，其他状态转换仍由各 target actor 串行处理。
 
 ### 落地
 

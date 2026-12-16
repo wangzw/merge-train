@@ -95,6 +95,7 @@ type arbiterReservation struct {
 	State     string
 	RunID     int64
 	CreatedAt time.Time
+	Expired   bool
 }
 
 type arbiterSegmentMeta struct {
@@ -374,6 +375,7 @@ func (a *arbiter) ObserveJobs(target string, segmentID, runID int64, jobs []gith
 			}
 			if reservation.State != arbiterVisibleState && occupied[pool] {
 				reservation.State = arbiterVisibleState
+				reservation.Expired = false
 			}
 			continue
 		}
@@ -398,6 +400,10 @@ func (a *arbiter) RestoreReservation(target string, segmentID int, kind string, 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.restoreReservationLocked(target, segmentID, kind, acceptedAt, pools, now)
+}
+
+func (a *arbiter) restoreReservationLocked(target string, segmentID int, kind string, acceptedAt time.Time, pools map[string]int, now time.Time) {
 	if len(pools) == 0 && target != "" {
 		if history, ok := a.demandHistory[target]; ok && len(history) > 0 {
 			pools = history
@@ -427,12 +433,106 @@ func (a *arbiter) RestoreReservation(target string, segmentID int, kind string, 
 	}
 }
 
+// ReconcileExpired atomically revalidates expired reservations for target. Active
+// segments refresh their pending window at persistence time, while inactive segments
+// release their reservation; missing reservations are rebuilt only when capacity fits.
+func (a *arbiter) ReconcileExpired(target string, candidates []segmentCandidate, now func() time.Time, active func(segmentID int) (bool, error)) error {
+	if a == nil || target == "" || len(candidates) == 0 || active == nil {
+		return nil
+	}
+	if now == nil {
+		now = time.Now
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ordered := append([]segmentCandidate(nil), candidates...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Target != ordered[j].Target {
+			return ordered[i].Target < ordered[j].Target
+		}
+		return ordered[i].SegmentID < ordered[j].SegmentID
+	})
+	type decision struct {
+		candidate segmentCandidate
+		active    bool
+	}
+	decisions := make([]decision, len(ordered))
+	for i, candidate := range ordered {
+		isActive, err := active(candidate.SegmentID)
+		if err != nil {
+			return err
+		}
+		decisions[i] = decision{candidate: candidate, active: isActive}
+	}
+	for _, item := range decisions {
+		if !item.active {
+			a.releaseLocked(target, item.candidate.SegmentID)
+			continue
+		}
+		a.restoreExpiredLocked(item.candidate, now)
+	}
+	return nil
+}
+
+func (a *arbiter) restoreExpiredLocked(candidate segmentCandidate, now func() time.Time) {
+	key := arbiterSegmentKey{Target: candidate.Target, SegmentID: candidate.SegmentID}
+	found := false
+	for reservationKey, reservation := range a.reservations {
+		if reservationKey.Target != candidate.Target || reservationKey.SegmentID != candidate.SegmentID {
+			continue
+		}
+		found = true
+		reservation.Expired = false
+		if reservation.State == arbiterPendingState {
+			reservation.CreatedAt = now().UTC()
+		}
+	}
+	if found {
+		if _, ok := a.segments[key]; !ok {
+			a.segments[key] = arbiterSegmentMeta{
+				Kind:       candidate.Kind,
+				AcceptedAt: candidate.AcceptedAt,
+				Pools:      clonePoolsPreserveNil(candidate.Pools),
+			}
+		}
+		return
+	}
+	pools := a.resolvePoolsLocked(candidate)
+	if a.poolsConflictLocked(pools) {
+		return
+	}
+	if ok, _ := a.fitsLocked(pools); !ok {
+		return
+	}
+	a.restoreReservationLocked(candidate.Target, candidate.SegmentID, candidate.Kind, candidate.AcceptedAt, pools, now())
+}
+
+// ExpiredCandidates returns the target's reservations awaiting reconciliation, in deterministic order.
+func (a *arbiter) ExpiredCandidates(target string) []segmentCandidate {
+	if a == nil || target == "" {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	expired := make(map[arbiterSegmentKey]bool)
+	for key, reservation := range a.reservations {
+		if key.Target == target && reservation.Expired {
+			expired[arbiterSegmentKey{Target: key.Target, SegmentID: key.SegmentID}] = true
+		}
+	}
+	return a.expiredCandidatesLocked(expired)
+}
+
 func (a *arbiter) Release(target string, segmentID int) {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.releaseLocked(target, segmentID)
+}
+
+func (a *arbiter) releaseLocked(target string, segmentID int) {
 	for key := range a.reservations {
 		if key.Target == target && key.SegmentID == segmentID {
 			delete(a.reservations, key)
@@ -465,9 +565,14 @@ func (a *arbiter) ExpirePending(now time.Time, pollInterval time.Duration) []seg
 			continue
 		}
 		if now.Sub(reservation.CreatedAt) > threshold {
+			reservation.Expired = true
 			expired[arbiterSegmentKey{Target: key.Target, SegmentID: key.SegmentID}] = true
 		}
 	}
+	return a.expiredCandidatesLocked(expired)
+}
+
+func (a *arbiter) expiredCandidatesLocked(expired map[arbiterSegmentKey]bool) []segmentCandidate {
 	if len(expired) == 0 {
 		return nil
 	}
@@ -483,11 +588,6 @@ func (a *arbiter) ExpirePending(now time.Time, pollInterval time.Duration) []seg
 	})
 	result := make([]segmentCandidate, 0, len(keys))
 	for _, key := range keys {
-		for reservationKey := range a.reservations {
-			if reservationKey.Target == key.Target && reservationKey.SegmentID == key.SegmentID {
-				delete(a.reservations, reservationKey)
-			}
-		}
 		meta := a.segments[key]
 		result = append(result, segmentCandidate{
 			Target:     key.Target,

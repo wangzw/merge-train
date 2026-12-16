@@ -152,6 +152,7 @@ type recordingTickExtension struct {
 	states   []tickState
 	err      error
 	callback func(ctx context.Context, a *targetActor, st *tickState) error
+	next     tickExtension
 }
 
 func (e *recordingTickExtension) ExtendTick(ctx context.Context, a *targetActor, st *tickState) error {
@@ -162,13 +163,20 @@ func (e *recordingTickExtension) ExtendTick(ctx context.Context, a *targetActor,
 	e.states = append(e.states, copyState)
 	callback := e.callback
 	err := e.err
+	next := e.next
 	e.mu.Unlock()
 	if callback != nil {
 		if callbackErr := callback(ctx, a, st); callbackErr != nil {
 			return callbackErr
 		}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if next != nil {
+		return next.ExtendTick(ctx, a, st)
+	}
+	return nil
 }
 
 func (e *recordingTickExtension) snapshot() (int, []tickState) {

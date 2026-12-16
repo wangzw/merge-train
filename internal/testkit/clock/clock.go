@@ -81,6 +81,49 @@ func (c *Clock) WaitForPendingAfter(ctx context.Context, d time.Duration, count 
 	}
 }
 
+// WaitersAt returns how many registered timers have the given deadline.
+func (c *Clock) WaitersAt(deadline time.Time) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, w := range c.waiters {
+		if w.deadline.Equal(deadline) {
+			count++
+		}
+	}
+	return count
+}
+
+// WaitForWaiters blocks until at least count timers are registered for deadline.
+func (c *Clock) WaitForWaiters(ctx context.Context, deadline time.Time, count int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.mu.Lock()
+		registered := 0
+		for _, w := range c.waiters {
+			if w.deadline.Equal(deadline) {
+				registered++
+			}
+		}
+		if registered >= count {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.changed == nil {
+			c.changed = make(chan struct{})
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
 func (c *Clock) signalLocked() {
 	if c.changed == nil {
 		c.changed = make(chan struct{})
