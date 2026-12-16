@@ -47,6 +47,8 @@ export MERGE_TRAIN_GITHUB_TOKEN=...
 
 `serve` runs in the foreground until it receives `SIGINT` or `SIGTERM`. With `--daemon auto`, `launchd` or `systemd`, `setup` writes the managed file and prints the command to load it; it does not call the system service manager directly.
 
+With `--daemon systemd`, the generated systemd user unit includes `EnvironmentFile=-<home>/.config/merge-train/github.env`, where `<home>` is the user's home directory. The file is optional and uses systemd environment-file syntax with one `KEY=VALUE` assignment per line, providing `MERGE_TRAIN_GITHUB_TOKEN=...`; permissions of `0600` are recommended. The host does not create the directory or the file, does not read or check its contents or permissions, and does not write the token into configuration, the unit or logs. When the file is absent, systemd ignores it and `setup` still succeeds, so the token may also come from the systemd user manager environment.
+
 ## Command Line
 
 | Command | Behavior |

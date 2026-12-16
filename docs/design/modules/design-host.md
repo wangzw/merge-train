@@ -249,9 +249,11 @@ train:
 | 托管方式 | 文件 | 关键字段 |
 |---|---|---|
 | launchd | `~/Library/LaunchAgents/<label>.plist` | `Label`、`ProgramArguments`、`WorkingDirectory`、`RunAtLoad`、`KeepAlive`、`ThrottleInterval`、`StandardOutPath`、`StandardErrorPath`。 |
-| systemd | `~/.config/systemd/user/<unit>.service` | `ExecStart`、`WorkingDirectory`、`Restart`、`RestartSec`、`StandardOutput`、`StandardError`、`WantedBy=default.target`。 |
+| systemd | `~/.config/systemd/user/<unit>.service` | `ExecStart`、`WorkingDirectory`、`Restart`、`RestartSec`、`StandardOutput`、`StandardError`、`EnvironmentFile`、`WantedBy=default.target`。 |
 
 `<label>` 为 `<daemon-label-prefix>.<slug>`，`<unit>` 为 `<slug>.service`。`slug` 取项目根目录名的小写形式，非字母数字替换为 `-`，再追加项目根绝对路径 SHA-256 的前 8 位十六进制。参数固定为 `<二进制绝对路径> --project <项目根> --config <项目配置> serve`。launchd 的 `KeepAlive` 使用 `SuccessfulExit=false`，systemd 的 `Restart` 使用 `on-failure`，正常停机不重启。标准输出与标准错误追加到 `.merge-train/logs/daemon.out.log` 与 `daemon.err.log`。
+
+systemd user unit 的 `[Service]` 段写入可选的 `EnvironmentFile=-<用户主目录>/.config/merge-train/github.env` 配置行，路径取用户主目录，与 unit 目标路径使用同一主目录来源，并按 systemd `EnvironmentFile=` 的原始路径语义渲染：写入未引用的绝对路径，仅把 `%` 双写为 `%%`，空格、引号、反斜杠与 `$` 保持字面值，不套用 `ExecStart=` 的引号或反向转义，也不把 `$` 双写为 `$$`。`-` 前缀表示文件缺失时 systemd 忽略该行且不报警；操作者在该文件中写 `MERGE_TRAIN_GITHUB_TOKEN=...`，文件权限应为 `0600`。宿主不创建 `~/.config/merge-train/` 目录或 `github.env` 文件，不读取其内容，不检查权限，也不把 token 写入配置、unit 或日志。文件缺失不影响 `setup` 成功；`serve` 仍从 systemd user manager 的环境读取 `MERGE_TRAIN_GITHUB_TOKEN`。
 
 ### 健康端点
 
