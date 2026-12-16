@@ -2,6 +2,9 @@ package l1
 
 import (
 	"context"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -10,14 +13,15 @@ import (
 	"github.com/wangzw/merge-train/internal/train"
 )
 
-func checksSourcesStart(t *testing.T) (*testkit.Harness, context.Context, string) {
+func checksSourcesStart(t *testing.T, opts ...testkit.Option) (*testkit.Harness, context.Context, string) {
 	t.Helper()
-	h := testkit.NewHarness(t,
+	options := []testkit.Option{
 		testkit.WithTier(testkit.TierL1),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(5*time.Second),
+		testkit.WithTimeout(5 * time.Second),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
-	)
+	}
+	h := testkit.NewHarness(t, append(options, opts...)...)
 	h.Start()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
@@ -167,6 +171,158 @@ func checksSourcesRequestSummary(h *testkit.Harness) string {
 		}
 	}
 	return b.String()
+}
+
+func checksSourcesDaemonLog(t *testing.T, h *testkit.Harness) string {
+	t.Helper()
+	path := filepath.Join(h.ProjectDir(), ".merge-train", "logs", "daemon.log")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("reading daemon log %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func checksSourcesLastSeq(h *testkit.Harness) int {
+	last := 0
+	for _, req := range h.GitHub().Requests() {
+		if req.Seq > last {
+			last = req.Seq
+		}
+	}
+	return last
+}
+
+func checksSourcesRequestsAfter(h *testkit.Harness, seq int) []testkit.Request {
+	var out []testkit.Request
+	for _, req := range h.GitHub().Requests() {
+		if req.Seq > seq {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
+func checksSourcesRequirePlanLimitThenRuleset(t *testing.T, h *testkit.Harness, afterSeq int, protectionPath, rulesetPath string) {
+	t.Helper()
+	protectionSeq := 0
+	for _, req := range checksSourcesRequestsAfter(h, afterSeq) {
+		if req.Method != http.MethodGet {
+			continue
+		}
+		if req.Path == protectionPath {
+			if req.Status != http.StatusForbidden {
+				t.Fatalf("post-injection protection request status = %d, want 403; requests: %s", req.Status, checksSourcesRequestSummary(h))
+			}
+			protectionSeq = req.Seq
+			break
+		}
+	}
+	if protectionSeq == 0 {
+		t.Fatalf("no post-injection protection request recorded; requests: %s", checksSourcesRequestSummary(h))
+	}
+	for _, req := range checksSourcesRequestsAfter(h, protectionSeq) {
+		if req.Method == http.MethodGet && req.Path == rulesetPath {
+			return
+		}
+	}
+	t.Fatalf("no ruleset request after protection 403 at seq %d; requests: %s", protectionSeq, checksSourcesRequestSummary(h))
+}
+
+// TestChecksSourcesPlanUnavailableProtection checks a plan-limited protection 403 is treated as no declaration under periodic ticks and logs no failure.
+func TestChecksSourcesPlanUnavailableProtection(t *testing.T) {
+	h, ctx, base := checksSourcesStart(t,
+		testkit.WithConfigOverride("train.cleanup-interval", 2*time.Hour),
+	)
+	protectionPath := "/repos/example/project/branches/main/protection"
+	rulesetPath := "/repos/example/project/rules/branches/main"
+	injectedSeq := checksSourcesLastSeq(h)
+	h.GitHub().Inject(testkit.Fault{
+		Endpoint: "GET " + protectionPath,
+		Status:   http.StatusForbidden,
+		Body:     `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`,
+		Times:    3,
+	})
+
+	id, head, _ := checksSourcesSubmitChecking(t, h, ctx, base, "plan-unavailable")
+	checksSourcesRequirePlanLimitThenRuleset(t, h, injectedSeq, protectionPath, rulesetPath)
+
+	h.GitHub().SetChecks(head, testkit.CheckRun{
+		ID: 3101, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 3201,
+	})
+	periodicSeq := checksSourcesLastSeq(h)
+	h.Clock().Advance(time.Hour)
+	testkit.Eventually(t, 5*time.Second, func() bool {
+		for _, req := range checksSourcesRequestsAfter(h, periodicSeq) {
+			if req.Method == http.MethodGet && strings.HasSuffix(req.Path, "/commits/"+head+"/status") {
+				return true
+			}
+		}
+		return false
+	})
+	h.WaitIdle()
+	checksSourcesRequireLanded(t, h, ctx, id, head)
+	checksSourcesRequirePlanLimitThenRuleset(t, h, periodicSeq, protectionPath, rulesetPath)
+
+	var unfilteredCheckRuns, statusRequests bool
+	for _, req := range checksSourcesRequestsAfter(h, periodicSeq) {
+		if req.Method != http.MethodGet {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(req.Path, "/commits/"+head+"/check-runs"):
+			if req.Query.Get("check_name") == "" && req.Query.Get("app_id") == "" {
+				unfilteredCheckRuns = true
+			}
+		case strings.HasSuffix(req.Path, "/commits/"+head+"/status"):
+			statusRequests = true
+		}
+	}
+	if !unfilteredCheckRuns {
+		t.Fatalf("no unfiltered check-runs query for head %s under All=true; requests: %s", head, checksSourcesRequestSummary(h))
+	}
+	if !statusRequests {
+		t.Fatalf("no commit status request for head %s under All=true; requests: %s", head, checksSourcesRequestSummary(h))
+	}
+
+	const secondTickMarker = "second-tick-marker"
+	h.GitHub().Inject(testkit.Fault{
+		Endpoint: "GET " + protectionPath,
+		Status:   http.StatusForbidden,
+		Body:     `{"message":"Resource not accessible by integration ` + secondTickMarker + `"}`,
+		Times:    1,
+	})
+	// tickerLoop and capacityPoller both arm After(poll-interval); cleanup uses
+	// a different interval, so two pending 1h timers mean the ticker re-armed.
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelWait()
+	if err := h.Clock().WaitForPendingAfter(waitCtx, time.Hour, 2); err != nil {
+		t.Fatalf("waiting for periodic ticker to re-arm: %v", err)
+	}
+	h.Clock().Advance(time.Hour)
+	logPath := filepath.Join(h.ProjectDir(), ".merge-train", "logs", "daemon.log")
+	testkit.Eventually(t, 5*time.Second, func() bool {
+		data, err := os.ReadFile(logPath)
+		return err == nil && strings.Contains(string(data), secondTickMarker)
+	})
+	h.WaitIdle()
+
+	logText := checksSourcesDaemonLog(t, h)
+	var tickFailedLines []string
+	for _, line := range strings.Split(logText, "\n") {
+		if strings.Contains(line, "train target tick failed") {
+			tickFailedLines = append(tickFailedLines, line)
+		}
+	}
+	if len(tickFailedLines) != 1 {
+		t.Fatalf("target tick failed log lines = %d, want 1 from the marked second tick:\n%s", len(tickFailedLines), logText)
+	}
+	if !strings.Contains(tickFailedLines[0], secondTickMarker) {
+		t.Fatalf("target tick failed log line = %q, want second-tick marker %q", tickFailedLines[0], secondTickMarker)
+	}
+	if strings.Contains(logText, "Upgrade to GitHub Pro") {
+		t.Fatalf("daemon log contains plan-limited protection error:\n%s", logText)
+	}
 }
 
 // TestChecksSourcesUnionAndSingleSources checks that branch protection, rulesets and their union contribute required checks.

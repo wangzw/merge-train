@@ -342,6 +342,42 @@ func mentionsProtectedBranch(text string) bool {
 	return false
 }
 
+func isPlanLimitedForbidden(err error) bool {
+	var apiErr *Error
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	if apiErr.Status != http.StatusForbidden || apiErr.Kind != Auth {
+		return false
+	}
+	return mentionsPlanLimit(apiErr.Message)
+}
+
+func mentionsPlanLimit(message string) bool {
+	if message == "" {
+		return false
+	}
+	lower := strings.ToLower(message)
+	for _, reject := range []string{
+		"<", ">", "&lt;", "&gt;", "://", "http:", "https:", "www.",
+		"forbidden", "saml", "admin", "not accessible", "unauthorized",
+		"permission", "docs.github.com",
+	} {
+		if strings.Contains(lower, reject) {
+			return false
+		}
+	}
+	normalized := strings.Join(strings.Fields(lower), " ")
+	normalized = strings.TrimSuffix(normalized, ".")
+	switch normalized {
+	case "upgrade to github pro or make this repository public to enable this feature",
+		"make this repository public to enable this feature":
+		return true
+	default:
+		return false
+	}
+}
+
 func hasNotFastForwardMarker(entries []apiErrorEntry, message, plain string) bool {
 	if mentionsNotFastForward(message) || mentionsNotFastForward(plain) {
 		return true

@@ -892,7 +892,7 @@ target actor 收到 tick 后按固定顺序执行：
 
 ### 检查判定
 
-服务读取 target 分支的 branch protection 与 rulesets，取两者 required status checks 的并集。没有保护规则时，check request 上的所有检查都算必须通过。
+服务读取 target 分支的 branch protection 与 rulesets，取两者 required status checks 的并集；来源返回 404，或返回 403 且消息精确匹配 GitHub 套餐不可用文案时，视为该来源未声明。没有保护规则时，check request 上的所有检查都算必须通过。
 
 合并段的检查读取 check request head 上的检查，查询范围由 required checks 决定：`CheckRuns` 只按每个 required check 的 context 与 app 身份取最新一条；`CommitStatuses` 只取未绑定 app 的 required check 的 context，没有这类检查且 `All=true` 不成立时不调用；`WorkflowRuns` 先按 check-run 的 `CheckSuiteID` 过滤，再按检查请求的 pull request 关联过滤，不按 workflow 文件或事件名限定。没有匹配的 check-run 时没有可关联的 run，跳过 `WorkflowRuns`。绑定 app 的 required check 只由 `AppID` 相同的 check-run 满足；未绑定 app 的 required check 可由同名 commit status 满足，同一 context 取 `CreatedAt` 最新一条；没有保护规则时 commit status 也计入必须通过的检查，此时过滤为空，读取检查请求 head 上的全部检查。
 

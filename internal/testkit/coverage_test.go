@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	coverageMappingRowCount = 33
+	coverageMappingRowCount = 34
 	coveragePRDReqCount     = 58
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
@@ -145,6 +145,10 @@ var coverageCatalog = []coverageCatalogEntry{
 			"TestChecksBindingAndCommitStatusIdentity",
 			"TestChecksQueryFilterUsesLatest",
 		),
+	},
+	{
+		UseCase: "套餐不可用的保护读取",
+		Tests:   coverageTestRefs(coveragePkgL1, "TestChecksSourcesPlanUnavailableProtection"),
 	},
 	{
 		UseCase: "资源调度与跨 target 协调",

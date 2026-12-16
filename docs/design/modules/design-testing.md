@@ -334,6 +334,7 @@ fake GitHub 的 check-run 只有五个状态。`failed` 合并 `failure`、`time
 | 非快进落地 | L3 | REQ-landing-004 | fake 在落地 PATCH 前推进 target，服务收到 422 后 target 不变、不覆盖已有提交，合并段保持 passed 并在后续对账中处理；以 fake 请求记录与快照断言 | 已实现 |
 | 分支保护拒绝落地 | L1 | — | 保护规则拒绝 ref 更新时返回 branch-protected；段保持 passed、blocked_by=branch_protected，target 不变 | 已实现 |
 | required checks 来源与身份 | L1 | REQ-checking-002、REQ-checking-003 | 分支保护与 ruleset 取并集；单来源可用；绑定 app 的检查只由同 AppID 的 check-run 满足；未绑定 app 的检查可由 commit status 满足 | 已实现 |
+| 套餐不可用的保护读取 | L1 | REQ-checking-002、REQ-checking-003 | 分支保护返回套餐不可用 403 时视为未声明并继续读取 ruleset，两者均未声明时按 All=true 读取全部检查并落地；周期 tick 不记录 `train target tick failed` | 已实现 |
 | 资源调度与跨 target 协调 | L1 到 L3 | — | self-hosted 按 online - busy - pending，hosted 按 max-concurrent-jobs - in_progress - pending；pending 只在 job 进入相应占用计数后转 visible，排队时仍计入；两个 target 同时争用同一容量时不超卖，urgent 优先、其余按 accepted_at；`demand` 按 pool 记录，job 多 label 命中多个 pool 或 runner 带多个已配置 pool label 时记 `pool_conflict` 并阻断；pending 超过 3 个周期释放；启动失败或作废释放预约；重启从 checking 段重建预约；资源不足时不启动检查，释放后启动 | 已实现 |
 | 失败超时 | L2 | REQ-checking-009 | 时钟推进过 failure-timeout，失败段与后续段作废，reason=timeout | 已实现 |
 | 暂停与恢复 | L3 | REQ-targets-006、REQ-targets-007、REQ-targets-008、REQ-targets-009 | pause 停接收含 urgent、新检查与落地，正在运行的检查继续完成并记录结果；重复 pause 幂等不重复事件；resume 恢复；resume 在断枝时返回 broken 且不解除断枝 | 已实现 |

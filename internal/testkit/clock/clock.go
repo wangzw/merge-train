@@ -2,6 +2,7 @@
 package clock
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -12,16 +13,18 @@ type Clock struct {
 	mu      sync.Mutex
 	now     time.Time
 	waiters []waiter
+	changed chan struct{}
 }
 
 type waiter struct {
 	deadline time.Time
+	duration time.Duration
 	ch       chan time.Time
 }
 
 // NewClock returns a Clock whose virtual time starts at start.
 func NewClock(start time.Time) *Clock {
-	return &Clock{now: start}
+	return &Clock{now: start, changed: make(chan struct{})}
 }
 
 // Now returns the current virtual time.
@@ -42,8 +45,49 @@ func (c *Clock) After(d time.Duration) <-chan time.Time {
 		ch <- c.now
 		return ch
 	}
-	c.waiters = append(c.waiters, waiter{deadline: c.now.Add(d), ch: ch})
+	c.waiters = append(c.waiters, waiter{deadline: c.now.Add(d), duration: d, ch: ch})
+	c.signalLocked()
 	return ch
+}
+
+// WaitForPendingAfter blocks until at least count timers registered with
+// duration d remain pending, or ctx is done.
+func (c *Clock) WaitForPendingAfter(ctx context.Context, d time.Duration, count int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.mu.Lock()
+		pending := 0
+		for _, w := range c.waiters {
+			if w.duration == d {
+				pending++
+			}
+		}
+		if pending >= count {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.changed == nil {
+			c.changed = make(chan struct{})
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *Clock) signalLocked() {
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+		return
+	}
+	close(c.changed)
+	c.changed = make(chan struct{})
 }
 
 // Advance moves the virtual time forward by d when d is positive and wakes
@@ -56,13 +100,18 @@ func (c *Clock) Advance(d time.Duration) {
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
 	remaining := c.waiters[:0]
+	fired := false
 	for _, w := range c.waiters {
 		if !w.deadline.After(c.now) {
 			w.ch <- c.now
+			fired = true
 			continue
 		}
 		remaining = append(remaining, w)
 	}
 	clear(c.waiters[len(remaining):])
 	c.waiters = remaining
+	if fired {
+		c.signalLocked()
+	}
 }

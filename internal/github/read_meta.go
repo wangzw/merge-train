@@ -28,7 +28,7 @@ func (v *clientView) requiredChecksFromProtection(ctx context.Context, branch st
 	path := "/repos/" + v.factory.owner + "/" + v.factory.repo + "/branches/" + branch + "/protection"
 	var raw json.RawMessage
 	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw); err != nil {
-		if metaStatusIs(err, http.StatusNotFound) {
+		if metaStatusIs(err, http.StatusNotFound) || isPlanLimitedForbidden(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -44,7 +44,7 @@ func (v *clientView) requiredChecksFromRuleset(ctx context.Context, branch strin
 	path := "/repos/" + v.factory.owner + "/" + v.factory.repo + "/rules/branches/" + branch
 	var raw json.RawMessage
 	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw); err != nil {
-		if metaStatusIs(err, http.StatusNotFound) {
+		if metaStatusIs(err, http.StatusNotFound) || isPlanLimitedForbidden(err) {
 			return nil, false, nil
 		}
 		return nil, false, err

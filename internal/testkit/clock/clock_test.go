@@ -1,6 +1,8 @@
 package clock_test
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -190,6 +192,56 @@ func TestAfterNonPositiveDurationDeliversImmediately(t *testing.T) {
 	}
 	if got.Equal(c.Now()) {
 		t.Fatalf("immediate waiter unexpectedly carried advanced time %v", got)
+	}
+}
+
+// TestWaitForPendingAfter checks waiting for pending timer counts by duration,
+// including timers armed before the call and timers armed while waiting.
+func TestWaitForPendingAfter(t *testing.T) {
+	start := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	c := clock.NewClock(start)
+	c.Advance(7 * time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.WaitForPendingAfter(ctx, time.Hour, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForPendingAfter with cancelled context = %v, want context.Canceled", err)
+	}
+
+	c.After(time.Hour)
+	c.After(2 * time.Hour)
+	if err := c.WaitForPendingAfter(context.Background(), time.Hour, 1); err != nil {
+		t.Fatalf("WaitForPendingAfter for already pending timer = %v, want nil", err)
+	}
+	if err := c.WaitForPendingAfter(ctx, time.Hour, 2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForPendingAfter counts wrong duration = %v, want context.Canceled", err)
+	}
+	if err := c.WaitForPendingAfter(ctx, 2*time.Hour, 1); err != nil {
+		t.Fatalf("WaitForPendingAfter for 2h timer = %v, want nil", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WaitForPendingAfter(context.Background(), 3*time.Hour, 1)
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("WaitForPendingAfter returned %v before timer armed", err)
+	default:
+	}
+	c.After(3 * time.Hour)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitForPendingAfter after arming timer = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for After registration notification")
+	}
+
+	c.Advance(time.Hour)
+	if err := c.WaitForPendingAfter(ctx, time.Hour, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WaitForPendingAfter after timer fired = %v, want context.Canceled", err)
 	}
 }
 

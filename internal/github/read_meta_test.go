@@ -224,6 +224,87 @@ func TestRequiredChecksMergeAndSources(t *testing.T) {
 			},
 		},
 		{
+			name:             "protection plan limit continues to ruleset only",
+			branch:           "main",
+			protectionStatus: http.StatusForbidden,
+			protectionBody:   `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`,
+			rulesetStatus:    http.StatusOK,
+			rulesetBody: `[{"type":"required_status_checks","parameters":{"required_status_checks":[
+				{"context":"lint","integration_id":0}
+			]}}]`,
+			want: RequiredChecks{
+				Checks:  []RequiredCheck{{Context: "lint"}},
+				Sources: []string{"ruleset"},
+			},
+		},
+		{
+			name:             "ruleset plan limit keeps protection checks",
+			branch:           "main",
+			protectionStatus: http.StatusOK,
+			protectionBody:   `{"required_status_checks":{"checks":[{"context":"unit","app_id":7}]}}`,
+			rulesetStatus:    http.StatusForbidden,
+			rulesetBody:      `{"message":"Make this repository public to enable this feature."}`,
+			want: RequiredChecks{
+				Checks:  []RequiredCheck{{Context: "unit", AppID: 7}},
+				Sources: []string{"branch_protection"},
+			},
+		},
+		{
+			name:             "protection plan limit with ruleset absent returns all",
+			branch:           "main",
+			protectionStatus: http.StatusForbidden,
+			protectionBody:   `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`,
+			rulesetStatus:    http.StatusNotFound,
+			rulesetBody:      `{"message":"Not Found"}`,
+			want:             RequiredChecks{All: true},
+		},
+		{
+			name:             "ruleset plan limit with protection empty returns all",
+			branch:           "main",
+			protectionStatus: http.StatusOK,
+			protectionBody:   `{"required_status_checks":{}}`,
+			rulesetStatus:    http.StatusForbidden,
+			rulesetBody:      `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`,
+			want:             RequiredChecks{All: true},
+		},
+		{
+			name:             "protection plan limit with normalized whitespace continues to ruleset only",
+			branch:           "main",
+			protectionStatus: http.StatusForbidden,
+			protectionBody:   `{"message":"  Upgrade to GitHub Pro or\n\tmake this repository public to enable this feature.  "}`,
+			rulesetStatus:    http.StatusOK,
+			rulesetBody: `[{"type":"required_status_checks","parameters":{"required_status_checks":[
+				{"context":"lint","integration_id":0}
+			]}}]`,
+			want: RequiredChecks{
+				Checks:  []RequiredCheck{{Context: "lint"}},
+				Sources: []string{"ruleset"},
+			},
+		},
+		{
+			name:             "public plan limit with normalized whitespace and no period continues to ruleset only",
+			branch:           "main",
+			protectionStatus: http.StatusForbidden,
+			protectionBody:   `{"message":"   Make this repository\n\tpublic to enable this feature   "}`,
+			rulesetStatus:    http.StatusOK,
+			rulesetBody: `[{"type":"required_status_checks","parameters":{"required_status_checks":[
+				{"context":"unit","integration_id":0}
+			]}}]`,
+			want: RequiredChecks{
+				Checks:  []RequiredCheck{{Context: "unit"}},
+				Sources: []string{"ruleset"},
+			},
+		},
+		{
+			name:             "both sources plan limited returns all",
+			branch:           "main",
+			protectionStatus: http.StatusForbidden,
+			protectionBody:   `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`,
+			rulesetStatus:    http.StatusForbidden,
+			rulesetBody:      `{"message":"MAKE THIS REPOSITORY PUBLIC TO ENABLE THIS FEATURE"}`,
+			want:             RequiredChecks{All: true},
+		},
+		{
 			name:             "slash branch keeps path separators",
 			branch:           "release/v1",
 			protectionStatus: http.StatusOK,
@@ -372,6 +453,316 @@ func TestRequiredChecksErrors(t *testing.T) {
 			t.Fatalf("requests = %+v; want only protection request", reqs)
 		}
 	})
+}
+
+// TestRequiredChecksPlanLimitForbidden checks plan-limited 403 handling, error priority, and fail-closed classification.
+func TestRequiredChecksPlanLimitForbidden(t *testing.T) {
+	protectionPath := metaTestProtectionPath("main")
+	rulesetPath := metaTestRulesetPath("main")
+	const planMessage = `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`
+
+	t.Run("protection plan limit and ruleset auth returns auth", func(t *testing.T) {
+		h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				metaTestWriteJSON(w, http.StatusForbidden, planMessage)
+			case rulesetPath:
+				metaTestWriteJSON(w, http.StatusForbidden, `{"message":"Resource not accessible by integration"}`)
+			default:
+				metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, nil)
+
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err == nil {
+			t.Fatal("RequiredChecks() error = nil, want auth error from ruleset")
+		}
+		kind, ok := KindOf(err)
+		if !ok || kind != Auth {
+			t.Fatalf("KindOf(err) = %q, %v; want %q, true", kind, ok, Auth)
+		}
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+			t.Fatalf("error = %#v; want status 403", err)
+		}
+		if !reflect.DeepEqual(got, RequiredChecks{}) {
+			t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+		}
+		reqs := h.requestsSnapshot()
+		if len(reqs) != 2 || reqs[0].path != protectionPath || reqs[1].path != rulesetPath {
+			t.Fatalf("requests = %+v; want protection then ruleset", reqs)
+		}
+	})
+
+	t.Run("protection plan limit and ruleset decode error returns decode error", func(t *testing.T) {
+		h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				metaTestWriteJSON(w, http.StatusForbidden, planMessage)
+			case rulesetPath:
+				metaTestWriteJSON(w, http.StatusOK, `[`)
+			default:
+				metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, nil)
+
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err == nil {
+			t.Fatal("RequiredChecks() error = nil, want decode error from ruleset")
+		}
+		kind, ok := KindOf(err)
+		if !ok || kind != GitHub {
+			t.Fatalf("KindOf(err) = %q, %v; want %q, true", kind, ok, GitHub)
+		}
+		if !reflect.DeepEqual(got, RequiredChecks{}) {
+			t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+		}
+		reqs := h.requestsSnapshot()
+		if len(reqs) != 2 || reqs[0].path != protectionPath || reqs[1].path != rulesetPath {
+			t.Fatalf("requests = %+v; want protection then ruleset", reqs)
+		}
+	})
+
+	t.Run("protection retry-after rate limit wins over plan message", func(t *testing.T) {
+		h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				w.Header().Set("Retry-After", "30")
+				metaTestWriteJSON(w, http.StatusForbidden, planMessage)
+			case rulesetPath:
+				metaTestWriteJSON(w, http.StatusOK, `[]`)
+			default:
+				metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, nil)
+
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err == nil {
+			t.Fatal("RequiredChecks() error = nil, want rate-limited error")
+		}
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Kind != RateLimited || apiErr.Status != http.StatusForbidden || apiErr.RetryAfter != 30*time.Second {
+			t.Fatalf("error = %#v; want 403 rate-limited with retry after 30s", err)
+		}
+		if !reflect.DeepEqual(got, RequiredChecks{}) {
+			t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+		}
+		reqs := h.requestsSnapshot()
+		if len(reqs) != 1 || reqs[0].path != protectionPath {
+			t.Fatalf("requests = %+v; want only protection request", reqs)
+		}
+	})
+
+	t.Run("ruleset primary rate limit wins over plan message", func(t *testing.T) {
+		h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				metaTestWriteJSON(w, http.StatusForbidden, planMessage)
+			case rulesetPath:
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", "1700000030")
+				metaTestWriteJSON(w, http.StatusForbidden, planMessage)
+			default:
+				metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, nil)
+
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err == nil {
+			t.Fatal("RequiredChecks() error = nil, want rate-limited error")
+		}
+		var apiErr *Error
+		if !errors.As(err, &apiErr) || apiErr.Kind != RateLimited || apiErr.Status != http.StatusForbidden || !apiErr.ResetAt.Equal(time.Unix(1700000030, 0)) {
+			t.Fatalf("error = %#v; want 403 primary rate-limited with reset 1700000030", err)
+		}
+		if !reflect.DeepEqual(got, RequiredChecks{}) {
+			t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+		}
+		reqs := h.requestsSnapshot()
+		if len(reqs) != 2 || reqs[0].path != protectionPath || reqs[1].path != rulesetPath {
+			t.Fatalf("requests = %+v; want protection then ruleset", reqs)
+		}
+	})
+
+	t.Run("protection marker wins over plan message", func(t *testing.T) {
+		h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				metaTestWriteJSON(w, http.StatusForbidden,
+					`{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature. Repository rule violations found","errors":[{"resource":"RepositoryRule","code":"rule_violation","message":"protected branch"}]}`)
+			case rulesetPath:
+				metaTestWriteJSON(w, http.StatusOK, `[]`)
+			default:
+				metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, nil)
+
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err == nil {
+			t.Fatal("RequiredChecks() error = nil, want branch-protected error")
+		}
+		kind, ok := KindOf(err)
+		if !ok || kind != BranchProtected {
+			t.Fatalf("KindOf(err) = %q, %v; want %q, true", kind, ok, BranchProtected)
+		}
+		if !reflect.DeepEqual(got, RequiredChecks{}) {
+			t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+		}
+		reqs := h.requestsSnapshot()
+		if len(reqs) != 1 || reqs[0].path != protectionPath {
+			t.Fatalf("requests = %+v; want only protection request", reqs)
+		}
+	})
+
+	t.Run("non-403 status with plan message stays an error", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			status   int
+			wantKind Kind
+		}{
+			{name: "unauthorized", status: http.StatusUnauthorized, wantKind: Auth},
+			{name: "unprocessable", status: http.StatusUnprocessableEntity, wantKind: GitHub},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case protectionPath:
+						metaTestWriteJSON(w, tt.status, planMessage)
+					case rulesetPath:
+						metaTestWriteJSON(w, http.StatusOK, `[]`)
+					default:
+						metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+					}
+				}, nil)
+
+				got, err := h.view.RequiredChecks(context.Background(), "main")
+				if err == nil {
+					t.Fatal("RequiredChecks() error = nil, want error")
+				}
+				kind, ok := KindOf(err)
+				if !ok || kind != tt.wantKind {
+					t.Fatalf("KindOf(err) = %q, %v; want %q, true", kind, ok, tt.wantKind)
+				}
+				var apiErr *Error
+				if !errors.As(err, &apiErr) || apiErr.Status != tt.status {
+					t.Fatalf("error = %#v; want status %d", err, tt.status)
+				}
+				if !reflect.DeepEqual(got, RequiredChecks{}) {
+					t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+				}
+				reqs := h.requestsSnapshot()
+				if len(reqs) != 1 || reqs[0].path != protectionPath {
+					t.Fatalf("requests = %+v; want only protection request", reqs)
+				}
+			})
+		}
+	})
+
+	t.Run("non-plan 403 stays auth", func(t *testing.T) {
+		tests := []struct {
+			name string
+			body string
+		}{
+			{name: "resource not accessible", body: `{"message":"Resource not accessible by integration"}`},
+			{name: "saml enforcement", body: `{"message":"Resource protected by organization SAML enforcement. You must grant your OAuth token access to this organization."}`},
+			{name: "admin rights", body: `{"message":"Must have admin rights to Repository."}`},
+			{name: "generic forbidden", body: `{"message":"Forbidden"}`},
+			{name: "unauthorized only", body: `{"message":"unauthorized"}`},
+			{name: "permission only", body: `{"message":"permission"}`},
+			{name: "missing message", body: `{}`},
+			{name: "empty message", body: `{"message":""}`},
+			{name: "unknown message", body: `{"message":"Something went wrong"}`},
+			{name: "docs url is not a plan marker", body: `{"message":"Forbidden","documentation_url":"https://docs.github.com/en/rest/upgrade-to-github-pro"}`},
+			{name: "docs url in message", body: `{"message":"https://docs.github.com/en/rest/upgrade-to-github-pro"}`},
+			{name: "docs url appended to plan message", body: `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature. See https://docs.github.com/en/rest/upgrade-to-github-pro"}`},
+			{name: "plan message mixed with forbidden", body: `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature. Forbidden"}`},
+			{name: "plan message mixed with not accessible", body: `{"message":"Resource not accessible by integration. Upgrade to GitHub Pro or make this repository public to enable this feature."}`},
+			{name: "plan message mixed with saml", body: `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature. Resource protected by organization SAML enforcement."}`},
+			{name: "plan message mixed with admin", body: `{"message":"Must have admin rights to Repository. Upgrade to GitHub Pro or make this repository public to enable this feature."}`},
+			{name: "plan message with extra sentence", body: `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature. Contact support."}`},
+			{name: "html wrapper", body: `{"message":"<p>Upgrade to GitHub Pro or make this repository public to enable this feature.</p>"}`},
+			{name: "html plain body", body: `<html><body>Upgrade to GitHub Pro or make this repository public to enable this feature.</body></html>`},
+			{name: "html entity", body: `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature.&lt;br&gt;"}`},
+			{name: "upgrade phrase prefix near miss", body: `{"message":"Upgrade to GitHub Professional or make this repository publicly visible to enable this feature."}`},
+			{name: "upgrade phrase suffix near miss", body: `{"message":"Upgrade to GitHub Project is not available"}`},
+			{name: "public phrase without enable semantics", body: `{"message":"Unable to make this repository public"}`},
+			{name: "public phrase only", body: `{"message":"Make this repository public"}`},
+			{name: "pro requirement without upgrade phrase", body: `{"message":"This endpoint requires GitHub Pro"}`},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				h := newMetaTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case protectionPath:
+						metaTestWriteJSON(w, http.StatusForbidden, tt.body)
+					case rulesetPath:
+						metaTestWriteJSON(w, http.StatusOK, `[]`)
+					default:
+						metaTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+					}
+				}, nil)
+
+				got, err := h.view.RequiredChecks(context.Background(), "main")
+				if err == nil {
+					t.Fatal("RequiredChecks() error = nil, want auth error")
+				}
+				kind, ok := KindOf(err)
+				if !ok || kind != Auth {
+					t.Fatalf("KindOf(err) = %q, %v; want %q, true", kind, ok, Auth)
+				}
+				var apiErr *Error
+				if !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+					t.Fatalf("error = %#v; want status 403", err)
+				}
+				if !reflect.DeepEqual(got, RequiredChecks{}) {
+					t.Fatalf("RequiredChecks() = %#v; want zero value", got)
+				}
+				reqs := h.requestsSnapshot()
+				if len(reqs) != 1 || reqs[0].path != protectionPath {
+					t.Fatalf("requests = %+v; want only protection request", reqs)
+				}
+			})
+		}
+	})
+}
+
+// TestPlanLimitForbiddenClassification checks plan-limit eligibility requires status 403, auth kind, and an exact message shape.
+func TestPlanLimitForbiddenClassification(t *testing.T) {
+	const planMessage = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+	const publicMessage = "Make this repository public to enable this feature."
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "exact upgrade message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: planMessage}, want: true},
+		{name: "exact public message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: publicMessage}, want: true},
+		{name: "case insensitive", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "MAKE THIS REPOSITORY PUBLIC TO ENABLE THIS FEATURE"}, want: true},
+		{name: "without trailing period", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "Upgrade to GitHub Pro or make this repository public to enable this feature"}, want: true},
+		{name: "normalized whitespace upgrade message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "  Upgrade to GitHub Pro or\n\tmake this repository public to enable this feature.  "}, want: true},
+		{name: "normalized whitespace public message without period", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "   Make this repository\n\tpublic to enable this feature   "}, want: true},
+		{name: "unauthorized-only message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "unauthorized"}, want: false},
+		{name: "permission-only message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "permission"}, want: false},
+		{name: "unauthorized status", err: &Error{Kind: Auth, Status: http.StatusUnauthorized, Message: planMessage}, want: false},
+		{name: "unprocessable status", err: &Error{Kind: Auth, Status: http.StatusUnprocessableEntity, Message: planMessage}, want: false},
+		{name: "rate limited kind", err: &Error{Kind: RateLimited, Status: http.StatusForbidden, Message: planMessage}, want: false},
+		{name: "branch protected kind", err: &Error{Kind: BranchProtected, Status: http.StatusForbidden, Message: planMessage}, want: false},
+		{name: "missing message", err: &Error{Kind: Auth, Status: http.StatusForbidden}, want: false},
+		{name: "unknown message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "Something went wrong"}, want: false},
+		{name: "mixed forbidden message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: planMessage + " Forbidden"}, want: false},
+		{name: "mixed not accessible message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "Resource not accessible by integration. " + planMessage}, want: false},
+		{name: "docs url message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "https://docs.github.com/en/rest/upgrade-to-github-pro"}, want: false},
+		{name: "html message", err: &Error{Kind: Auth, Status: http.StatusForbidden, Message: "<p>" + planMessage + "</p>"}, want: false},
+		{name: "non github error", err: errors.New(planMessage), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isPlanLimitedForbidden(tt.err); got != tt.want {
+				t.Fatalf("isPlanLimitedForbidden(%v) = %v; want %v", tt.err, got, tt.want)
+			}
+		})
+	}
 }
 
 // TestRequiredChecksCaching304 checks conditional requests and 304 cache reuse for protection and ruleset reads.

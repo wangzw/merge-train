@@ -318,7 +318,7 @@ check-run 是判定单位，workflow run 是运行容器，job 是证据来源�
 
 ### required checks 的来源
 
-required checks 取分支保护与应用于该分支的 ruleset 中 `required_status_checks` 规则的并集。分支保护不存在不算错误，继续读 ruleset；两者都不存在，或存在但没有 `required_status_checks` 声明时返回 `All=true`。每条检查的身份是 context 名与绑定 app：绑定 app 时，只有 `CheckRun.AppID` 相同才算满足；未绑定 app 时任意 app 的同名 check-run 都算。GitHub 的 `app_id` 为 `null` 或 `-1` 时，以及 ruleset 的 `integration_id` 为 `0` 时，映射为未绑定 app（`AppID=0`）。同名 check-run 取最新一条。
+required checks 取分支保护与应用于该分支的 ruleset 中 `required_status_checks` 规则的并集。来源返回 404，或返回 403 且消息规范化后精确等于 `Upgrade to GitHub Pro or make this repository public to enable this feature.` 或 `Make this repository public to enable this feature.`（忽略大小写、空白差异与末尾句号）时，视为该来源未声明并继续读取另一来源；分支保护与 ruleset 对此对称。消息缺失、未知、混合其他文本，或含鉴权与权限语义（如 `Resource not accessible by integration`、SAML、admin、`Forbidden`）、URL 或 HTML 的 403，以及限流 403、保护标记 403、401 与 422 等其他状态、5xx 与解码错误，均按错误映射传播，不降级为未声明；一个来源的套餐不可用 403 不掩盖另一来源的错误。两者都不存在、均为套餐不可用 403，或存在但没有 `required_status_checks` 声明时返回 `All=true`。每条检查的身份是 context 名与绑定 app：绑定 app 时，只有 `CheckRun.AppID` 相同才算满足；未绑定 app 时任意 app 的同名 check-run 都算。GitHub 的 `app_id` 为 `null` 或 `-1` 时，以及 ruleset 的 `integration_id` 为 `0` 时，映射为未绑定 app（`AppID=0`）。同名 check-run 取最新一条。
 
 commit status 只对未绑定 app 的 required check 生效：context 相同且 `RequiredCheck.AppID=0` 时，commit status 的 `State=success` 算满足；绑定 app 的 required check 不能由 commit status 满足。同一 context 有多条 commit status 时取 `CreatedAt` 最新一条；`All=true` 时 commit status 也计入必须通过的检查。同一 context 同时存在 check-run 与 commit status 时，取两者中时间最新的一条（check-run 用 `StartedAt`/`CompletedAt`，commit status 用 `CreatedAt`；时间相同则 check-run 优先）；绑定 app 的 required check 只看 check-run。
 
@@ -381,7 +381,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 
 1. 网络错误、超时、响应解码失败归 `github-error`。
 2. 401 归 `auth`。
-3. 403 先按限流表判定；不是限流时，带保护标记归 `branch-protected`，否则归 `auth`。
+3. 403 先按限流表判定；不是限流时，带保护标记归 `branch-protected`，否则归 `auth`。`RequiredChecks` 读取分支保护与 ruleset 时仅把消息精确匹配套餐不可用文案的 403 视为该来源未声明，不新增错误类型；消息缺失、未知、混合其他文本或含鉴权、URL、HTML 的 403 仍归 `auth`。
 4. 404 与 410 归 `not-found`；`JobLog` 的 410 视为日志不可得。
 5. 409 归 `conflict`。
 6. 422 先看保护标记，再看非快进标记；命中分别归 `branch-protected` 与 `conflict`；创建 check request 的“已存在”由 `EnsureCheckRequest` 消化，不报错；其余 422 归 `github-error`。
@@ -402,7 +402,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 
 | 错误类型 | 触发 | train 侧行为 | 自动重试 |
 |---|---|---|---|
-| `auth` | 401；403 且非限流、非保护 | 返回 `auth-error`，要求修复凭据或权限 | 否 |
+| `auth` | 401；403 且非限流、非保护（`RequiredChecks` 读取中精确匹配套餐不可用文案的 403 视为该来源未声明） | 返回 `auth-error`，要求修复凭据或权限 | 否 |
 | `not-found` | 404 | 返回 `not-found`；分支、pull request 或 run 不存在 | 否 |
 | `conflict` | 409；422 非快进 | 返回 `conflict`，带当前 head；train 重新对账 | 否 |
 | `branch-protected` | 422 或 403 带保护标记 | 返回 `branch-protected`；train 置 `blocked_by=branch_protected` 并给出规则消息 | 否 |

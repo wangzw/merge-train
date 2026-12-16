@@ -39,7 +39,7 @@
 
 - **验收**：分支保护或 ruleset 声明 required checks 时，只有这些检查参与判定；没有保护规则时，检查请求上的全部检查都算必须通过。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`、`internal/testkit/suites/l3/unrelated_workflow_test.go` `TestUnrelatedWorkflow`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesUnionAndSingleSources`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksBindingAndCommitStatusIdentity`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksQueryFilterUsesLatest`
+- **端到端测试**：`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`、`internal/testkit/suites/l3/unrelated_workflow_test.go` `TestUnrelatedWorkflow`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesUnionAndSingleSources`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksBindingAndCommitStatusIdentity`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksQueryFilterUsesLatest`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesPlanUnavailableProtection`
 
 ### REQ-checking-003
 
@@ -47,7 +47,7 @@
 
 - **验收**：仍有 required check 未完成时，合并段保持检查中，不进入通过或失败。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesUnionAndSingleSources`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksBindingAndCommitStatusIdentity`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksQueryFilterUsesLatest`
+- **端到端测试**：`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesUnionAndSingleSources`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksBindingAndCommitStatusIdentity`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksQueryFilterUsesLatest`、`internal/testkit/suites/l1/checks_sources_test.go` `TestChecksSourcesPlanUnavailableProtection`
 
 ### REQ-checking-004
 
