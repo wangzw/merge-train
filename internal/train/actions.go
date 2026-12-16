@@ -134,6 +134,10 @@ func newActionExecutor(s *Service) *actionExecutor {
 
 // Enqueue persists a pending action intent inside tx and returns its action row id.
 func (x *actionExecutor) Enqueue(ctx context.Context, tx *gorm.DB, repo string, intent actionIntent) (int64, error) {
+	return x.enqueueAction(ctx, tx, repo, intent, x.now())
+}
+
+func (x *actionExecutor) enqueueAction(ctx context.Context, tx *gorm.DB, repo string, intent actionIntent, created time.Time) (int64, error) {
 	if x == nil || x.store == nil {
 		return 0, errors.New("train: action executor is not configured")
 	}
@@ -156,7 +160,7 @@ func (x *actionExecutor) Enqueue(ctx context.Context, tx *gorm.DB, repo string, 
 		Kind:    intent.Kind,
 		Intent:  string(raw),
 		Status:  string(actionPending),
-		Created: x.now(),
+		Created: utcTime(created),
 	})
 }
 

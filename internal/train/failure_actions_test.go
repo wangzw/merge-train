@@ -1254,3 +1254,139 @@ func TestCancelDuringPendingRerunDoesNotRerun(t *testing.T) {
 		}
 	})
 }
+
+// TestActionRetryTimestampsSampledAtCommit checks retry action and event timestamps use the clock at commit even when Retry waits in the actor queue.
+func TestActionRetryTimestampsSampledAtCommit(t *testing.T) {
+	env := newFailureActionsEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/retry-queue", "head-retry", "segment", "failed", nil)
+	failureActionsSeedFailedRuns(env, seg.ID, []faRunSeed{
+		{RunID: 601, Attempt: 1, Demand: `{"hosted":1}`},
+		{RunID: 602, Attempt: 1, Demand: `{"hosted":1}`},
+	})
+
+	blockerEntered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseActor := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releaseActor()
+	blockerDone := make(chan struct{})
+	go func() {
+		_ = env.actor.run(context.Background(), func() error {
+			close(blockerEntered)
+			<-release
+			return nil
+		})
+		close(blockerDone)
+	}()
+	select {
+	case <-blockerEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for actor blocker")
+	}
+
+	type retryCall struct {
+		resp RetryResponse
+		err  error
+	}
+	retryDone := make(chan retryCall, 1)
+	go func() {
+		resp, err := env.svc.Retry(context.Background(), RetryRequest{ID: seg.ID, RequestedBy: "ops"})
+		retryDone <- retryCall{resp: resp, err: err}
+	}()
+
+	deadline := time.After(2 * time.Second)
+	for {
+		env.actor.mu.Lock()
+		pending := env.actor.pending
+		change := env.actor.change
+		env.actor.mu.Unlock()
+		if pending >= 2 {
+			break
+		}
+		select {
+		case <-change:
+		case <-deadline:
+			releaseActor()
+			t.Fatal("timed out waiting for Retry to queue behind actor blocker")
+		}
+	}
+
+	const midAdvance = 2 * time.Second
+	const commitAdvance = 2 * time.Second
+	env.clk.Advance(midAdvance)
+	mid := env.clk.Now()
+	priorID, err := env.st.insertAction(env.db, actionRow{
+		Repo:     env.repo,
+		Target:   env.target,
+		Kind:     actionKindCreateCheckRequest,
+		Intent:   `{"target":"main","head":"head-prior"}`,
+		Status:   string(actionDone),
+		Created:  mid,
+		Finished: &mid,
+		Result:   `{}`,
+	})
+	if err != nil {
+		t.Fatalf("inserting prior action: %v", err)
+	}
+	env.clk.Advance(commitAdvance)
+	commitAt := env.clk.Now()
+	releaseActor()
+
+	select {
+	case res := <-retryDone:
+		if res.err != nil {
+			t.Fatalf("Retry: %v", res.err)
+		}
+		if res.resp.State != "checking" {
+			t.Fatalf("Retry state = %q, want checking", res.resp.State)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Retry commit")
+	}
+	select {
+	case <-blockerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for actor blocker to exit")
+	}
+	env.waitIdle()
+
+	rows := env.actions()
+	if len(rows) != 3 {
+		t.Fatalf("actions = %+v, want prior action plus two rerun actions", rows)
+	}
+	if rows[0].ID != priorID || !rows[0].Created.Equal(mid) || rows[0].Finished == nil || !rows[0].Finished.Equal(mid) {
+		t.Errorf("prior action = %+v, want id %d created/finished %v", rows[0], priorID, mid)
+	}
+	for _, row := range rows[1:] {
+		if row.ID <= priorID {
+			t.Errorf("retry action id %d <= prior action id %d", row.ID, priorID)
+		}
+		if row.Kind != actionKindRerunFailedJobs || row.Status != string(actionDone) {
+			t.Errorf("retry action = kind %q status %q, want done rerun_failed_jobs", row.Kind, row.Status)
+		}
+		if !row.Created.Equal(commitAt) {
+			t.Errorf("retry action %d created = %v, want commit time %v", row.ID, row.Created, commitAt)
+		}
+		if row.Finished == nil {
+			t.Errorf("retry action %d finished = nil, want %v", row.ID, commitAt)
+			continue
+		}
+		if !row.Finished.Equal(commitAt) {
+			t.Errorf("retry action %d finished = %v, want %v", row.ID, *row.Finished, commitAt)
+		}
+		if row.Finished.Before(row.Created) {
+			t.Errorf("retry action %d finished %v precedes created %v", row.ID, *row.Finished, row.Created)
+		}
+	}
+	assertActionTimestampsMonotonic(t, rows)
+	events := env.events()
+	if len(events) != 1 || events[0].Type != "segment_retry_requested" {
+		t.Fatalf("events = %+v, want one segment_retry_requested", events)
+	}
+	if !events[0].At.Equal(commitAt) {
+		t.Errorf("segment_retry_requested at = %v, want commit time %v", events[0].At, commitAt)
+	}
+}

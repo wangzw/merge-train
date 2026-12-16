@@ -3,14 +3,13 @@ package train
 import (
 	"context"
 	"encoding/json"
-	"time"
 
 	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/github"
 )
 
-func stageBreakage(ctx context.Context, s *Service, a *targetActor, now time.Time) error {
+func stageBreakage(ctx context.Context, s *Service, a *targetActor) error {
 	if s == nil || s.store == nil || s.db == nil || a == nil {
 		return nil
 	}
@@ -48,10 +47,10 @@ func stageBreakage(ctx context.Context, s *Service, a *targetActor, now time.Tim
 		return nil
 	}
 	if evaluation.State == checkStateFailed {
-		return applyBreakageFailure(ctx, s, a, repo, head, client, evaluation, now)
+		return applyBreakageFailure(ctx, s, a, repo, head, client, evaluation)
 	}
 	if evaluation.State == checkStatePassed {
-		return applyBreakagePassed(ctx, s, a, repo, head, now)
+		return applyBreakagePassed(ctx, s, a, repo, head)
 	}
 	return nil
 }
@@ -76,7 +75,7 @@ func handleTargetCheckError(ctx context.Context, s *Service, a *targetActor, err
 	return err
 }
 
-func applyBreakageFailure(ctx context.Context, s *Service, a *targetActor, repo, head string, client github.Client, evaluation checkEvaluation, now time.Time) error {
+func applyBreakageFailure(ctx context.Context, s *Service, a *targetActor, repo, head string, client github.Client, evaluation checkEvaluation) error {
 	failing, err := buildTargetFailure(ctx, client, failedCheckInputs(evaluation.Failures, nil))
 	if err != nil {
 		return err
@@ -89,6 +88,7 @@ func applyBreakageFailure(ctx context.Context, s *Service, a *targetActor, repo,
 		return err
 	}
 	_, err = a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now := s.clockNow()
 		target, found, err := s.store.targetByKey(tx, repo, a.target)
 		if err != nil {
 			return err
@@ -123,8 +123,9 @@ func applyBreakageFailure(ctx context.Context, s *Service, a *targetActor, repo,
 	return err
 }
 
-func applyBreakagePassed(ctx context.Context, s *Service, a *targetActor, repo, head string, now time.Time) error {
+func applyBreakagePassed(ctx context.Context, s *Service, a *targetActor, repo, head string) error {
 	_, err := a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now := s.clockNow()
 		target, found, err := s.store.targetByKey(tx, repo, a.target)
 		if err != nil {
 			return err

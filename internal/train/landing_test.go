@@ -76,7 +76,7 @@ type landingStageExtension struct {
 }
 
 func (x landingStageExtension) ExtendTick(ctx context.Context, a *targetActor, st *tickState) error {
-	return stageLandAndBreakage(ctx, x.env.svc, x.env.arb, x.env.act, x.env.svc.repoRoot, a, st, st.At)
+	return stageLandAndBreakage(ctx, x.env.svc, x.env.arb, x.env.act, x.env.svc.repoRoot, a, st)
 }
 
 type landingTestEnv struct {
@@ -271,7 +271,7 @@ func (e *landingTestEnv) runStage(t *testing.T, target string) error {
 		if err != nil {
 			return err
 		}
-		return stageLandAndBreakage(context.Background(), e.svc, e.arb, e.act, e.svc.repoRoot, a, st, e.now)
+		return stageLandAndBreakage(context.Background(), e.svc, e.arb, e.act, e.svc.repoRoot, a, st)
 	})
 }
 
@@ -2478,4 +2478,382 @@ func TestBreakageStaysOpenAfterExternalHealthyPush(t *testing.T) {
 			t.Errorf("unexpected target_breakage_closed event: %+v", ev)
 		}
 	}
+}
+
+// TestLandingTimestampsSampledAtCompletion checks landing results use the clock at commit rather than tick start.
+func TestLandingTimestampsSampledAtCompletion(t *testing.T) {
+	t.Run("fast-forward landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", nil)
+		pr := 811
+		acceptedAt := env.now.Add(-90 * time.Second)
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", &pr, acceptedAt)
+
+		const tickAdvance = 3 * time.Second
+		const remoteAdvance = 2 * time.Second
+		landedAt := env.now.Add(tickAdvance + remoteAdvance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(tickAdvance) })
+			}
+			return "", nil, false
+		})
+		env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+			env.clk.Advance(remoteAdvance)
+			return nil
+		})
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		if got := env.clk.Now(); !got.Equal(landedAt) {
+			t.Fatalf("clock after landing = %v, want %v", got, landedAt)
+		}
+
+		actions := env.actionRows(t, "main")
+		lands := landingActionsByKind(actions, actionKindLand)
+		if len(lands) != 1 {
+			t.Fatalf("land actions = %+v, want 1", lands)
+		}
+		land := lands[0]
+		if land.Status != string(actionDone) {
+			t.Errorf("land action status = %q, want done", land.Status)
+		}
+		if wantCreated := env.now.Add(tickAdvance); !land.Created.Equal(wantCreated) {
+			t.Errorf("land action created = %v, want intent commit time %v", land.Created, wantCreated)
+		}
+		if land.Finished == nil {
+			t.Fatal("land action finished = nil, want completion time")
+		}
+		if !land.Finished.Equal(landedAt) {
+			t.Errorf("land action finished = %v, want completion time %v", *land.Finished, landedAt)
+		}
+		if land.Finished.Before(land.Created) {
+			t.Errorf("land action finished %v precedes created %v", *land.Finished, land.Created)
+		}
+
+		got := env.loadSegment(t, seg.ID)
+		if got.State != "landed" || got.Ended == nil || !got.Ended.Equal(landedAt) {
+			t.Errorf("segment state=%q ended=%v, want landed at %v", got.State, got.Ended, landedAt)
+		}
+		target := env.loadTarget(t, "main")
+		if target.ObservedAt == nil || !target.ObservedAt.Equal(landedAt) || !target.Updated.Equal(landedAt) {
+			t.Errorf("target timestamps observed=%v updated=%v, want %v", target.ObservedAt, target.Updated, landedAt)
+		}
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "segment_landed" {
+			t.Fatalf("events = %+v, want one segment_landed", events)
+		}
+		event := events[0]
+		if !event.At.Equal(landedAt) || !event.LandedAt.Equal(landedAt) || event.DurationSeconds != 95 {
+			t.Errorf("segment_landed at=%v landed_at=%v duration=%d, want %v/%v/95", event.At, event.LandedAt, event.DurationSeconds, landedAt, landedAt)
+		}
+
+		closes := landingActionsByKind(actions, actionKindCloseCheckRequest)
+		if len(closes) != 1 || !closes[0].Created.Equal(landedAt) {
+			t.Errorf("close_check_request actions = %+v, want created %v", closes, landedAt)
+		}
+		deletes := landingActionsByKind(actions, actionKindDeleteBranch)
+		if len(deletes) != 1 || !deletes[0].Created.Equal(landedAt) {
+			t.Errorf("delete_branch actions = %+v, want created %v", deletes, landedAt)
+		}
+		assertActionTimestampsMonotonic(t, actions)
+
+		env.waitIdle(t)
+		assertActionTimestampsMonotonic(t, env.actionRows(t, "main"))
+	})
+
+	t.Run("idempotent landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", func(row *targetRow) {
+			row.LastLandedHead = "base-0"
+			row.NextBase = "head-1"
+		})
+		pr := 812
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", &pr, env.now.Add(-12*time.Second))
+		pendingID := landingEnqueueLandAction(t, env, seg)
+
+		const advance = 4 * time.Second
+		landedAt := env.now.Add(advance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(advance) })
+			}
+			return "", nil, false
+		})
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		got := env.loadSegment(t, seg.ID)
+		if got.State != "landed" || got.Ended == nil || !got.Ended.Equal(landedAt) {
+			t.Errorf("segment state=%q ended=%v, want landed at %v", got.State, got.Ended, landedAt)
+		}
+		target := env.loadTarget(t, "main")
+		if target.ObservedAt == nil || !target.ObservedAt.Equal(landedAt) || !target.Updated.Equal(landedAt) {
+			t.Errorf("target timestamps observed=%v updated=%v, want %v", target.ObservedAt, target.Updated, landedAt)
+		}
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "segment_landed" {
+			t.Fatalf("events = %+v, want one segment_landed", events)
+		}
+		if !events[0].At.Equal(landedAt) || !events[0].LandedAt.Equal(landedAt) || events[0].DurationSeconds != 16 {
+			t.Errorf("segment_landed at=%v landed_at=%v duration=%d, want %v/%v/16", events[0].At, events[0].LandedAt, events[0].DurationSeconds, landedAt, landedAt)
+		}
+		land := env.loadActionRow(t, pendingID)
+		if land.Status != string(actionDone) {
+			t.Errorf("land action status = %q, want done", land.Status)
+		}
+		if land.Finished == nil || !land.Finished.Equal(landedAt) {
+			t.Errorf("land action finished = %v, want completion time %v", land.Finished, landedAt)
+		}
+		if !land.Created.Equal(env.now) {
+			t.Errorf("land action created = %v, want intent time %v", land.Created, env.now)
+		}
+		actions := env.actionRows(t, "main")
+		closes := landingActionsByKind(actions, actionKindCloseCheckRequest)
+		if len(closes) != 1 || !closes[0].Created.Equal(landedAt) {
+			t.Errorf("close_check_request actions = %+v, want created %v", closes, landedAt)
+		}
+		deletes := landingActionsByKind(actions, actionKindDeleteBranch)
+		if len(deletes) != 1 || !deletes[0].Created.Equal(landedAt) {
+			t.Errorf("delete_branch actions = %+v, want created %v", deletes, landedAt)
+		}
+		assertActionTimestampsMonotonic(t, actions)
+		env.waitIdle(t)
+		assertActionTimestampsMonotonic(t, env.actionRows(t, "main"))
+	})
+}
+
+// TestLandingFailureTimestampsSampledAtHandling checks failed land actions record the clock at error handling time.
+func TestLandingFailureTimestampsSampledAtHandling(t *testing.T) {
+	cases := []struct {
+		name          string
+		err           error
+		wantErrorKind string
+		wantTickErr   bool
+	}{
+		{
+			name:          "conflict",
+			err:           &github.Error{Kind: github.Conflict, Status: 422, Message: "Update is not a fast forward", CurrentHead: "remote-head"},
+			wantErrorKind: "conflict",
+		},
+		{
+			name:          "branch-protected",
+			err:           &github.Error{Kind: github.BranchProtected, Status: 422, Message: "required status checks must pass"},
+			wantErrorKind: "branch-protected",
+			wantTickErr:   true,
+		},
+		{
+			name:          "auth",
+			err:           &github.Error{Kind: github.Auth, Status: 401, Message: "bad credentials"},
+			wantErrorKind: "auth-error",
+			wantTickErr:   true,
+		},
+		{
+			name:          "not-found",
+			err:           &github.Error{Kind: github.NotFound, Status: 404, Message: "target branch not found"},
+			wantErrorKind: "not-found",
+			wantTickErr:   true,
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			env := newLandingTestEnv(t, nil)
+			env.gh.setBranch("main", "base-0")
+			env.seedTarget(t, "main", "base-0", nil)
+			seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+
+			const tickAdvance = 3 * time.Second
+			const errorAdvance = 2 * time.Second
+			finishedAt := env.now.Add(tickAdvance + errorAdvance)
+			var advanced sync.Once
+			env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+				if branch == "main" {
+					advanced.Do(func() { env.clk.Advance(tickAdvance) })
+				}
+				return "", nil, false
+			})
+			env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+				env.clk.Advance(errorAdvance)
+				return tc.err
+			})
+
+			err := env.svc.TickNow(context.Background(), "main")
+			if tc.wantTickErr && err == nil {
+				t.Fatal("TickNow = nil, want problem error")
+			}
+			if !tc.wantTickErr && err != nil {
+				t.Fatalf("TickNow: %v", err)
+			}
+			if got := env.clk.Now(); !got.Equal(finishedAt) {
+				t.Fatalf("clock after failure = %v, want %v", got, finishedAt)
+			}
+			lands := landingActionsByKind(env.actionRows(t, "main"), actionKindLand)
+			if len(lands) != 1 {
+				t.Fatalf("land actions = %+v, want 1", lands)
+			}
+			land := lands[0]
+			if land.Status != string(actionFailed) {
+				t.Errorf("land action status = %q, want failed", land.Status)
+			}
+			if wantCreated := env.now.Add(tickAdvance); !land.Created.Equal(wantCreated) {
+				t.Errorf("land action created = %v, want intent commit time %v", land.Created, wantCreated)
+			}
+			if land.Finished == nil {
+				t.Fatal("land action finished = nil, want failure handling time")
+			}
+			if !land.Finished.Equal(finishedAt) {
+				t.Errorf("land action finished = %v, want failure handling time %v", *land.Finished, finishedAt)
+			}
+			if land.Finished.Before(land.Created) {
+				t.Errorf("land action finished %v precedes created %v", *land.Finished, land.Created)
+			}
+			if res := landingActionResult(t, land); res.ErrorKind != tc.wantErrorKind {
+				t.Errorf("land result error_kind = %q, want %q", res.ErrorKind, tc.wantErrorKind)
+			}
+			if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
+				t.Errorf("segment = state %q ended %v, want passed", got.State, got.Ended)
+			}
+			if events := env.events(t, "main"); len(events) != 0 {
+				t.Errorf("events = %+v, want none", events)
+			}
+		})
+	}
+}
+
+// TestBreakageTimestampsSampledAtCommit checks breakage updates and events use the commit clock after landing rather than tick start.
+func TestBreakageTimestampsSampledAtCommit(t *testing.T) {
+	t.Run("opens during breaking landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", nil)
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now.Add(-20*time.Second))
+		landingSetRequiredCI(env, "main")
+		landingSetCheckRun(env, "head-1", "completed", "failure", 77)
+
+		const tickAdvance = 3 * time.Second
+		const remoteAdvance = 2 * time.Second
+		committedAt := env.now.Add(tickAdvance + remoteAdvance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(tickAdvance) })
+			}
+			return "", nil, false
+		})
+		env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+			env.clk.Advance(remoteAdvance)
+			return nil
+		})
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		got := env.loadSegment(t, seg.ID)
+		if got.State != "landed" || got.Ended == nil || !got.Ended.Equal(committedAt) {
+			t.Fatalf("segment state=%q ended=%v, want landed at %v", got.State, got.Ended, committedAt)
+		}
+		target := env.loadTarget(t, "main")
+		if target.ObservedAt == nil || !target.ObservedAt.Equal(committedAt) || !target.Updated.Equal(committedAt) {
+			t.Fatalf("target timestamps observed=%v updated=%v, want %v", target.ObservedAt, target.Updated, committedAt)
+		}
+		if target.BrokenAt == nil || !target.BrokenAt.Equal(committedAt) || target.BrokenHead != "head-1" {
+			t.Errorf("target breakage at=%v head=%q, want %v/head-1", target.BrokenAt, target.BrokenHead, committedAt)
+		}
+		if target.Updated.Before(*target.ObservedAt) {
+			t.Errorf("target updated %v precedes observed_at %v", target.Updated, *target.ObservedAt)
+		}
+		if target.BrokenAt != nil && target.BrokenAt.Before(*target.ObservedAt) {
+			t.Errorf("target broken_at %v precedes observed_at %v", *target.BrokenAt, *target.ObservedAt)
+		}
+		events := env.events(t, "main")
+		if len(events) != 2 || events[0].Type != "segment_landed" || events[1].Type != "target_breakage_opened" {
+			t.Fatalf("events = %+v, want segment_landed then target_breakage_opened", events)
+		}
+		if !events[0].At.Equal(committedAt) || !events[1].At.Equal(committedAt) {
+			t.Errorf("event timestamps landed=%v opened=%v, want %v", events[0].At, events[1].At, committedAt)
+		}
+		if events[1].At.Before(events[0].At) {
+			t.Errorf("target_breakage_opened at %v precedes segment_landed at %v", events[1].At, events[0].At)
+		}
+		if !events[1].Since.Equal(committedAt) {
+			t.Errorf("target_breakage_opened since = %v, want %v", events[1].Since, committedAt)
+		}
+		env.waitIdle(t)
+		assertActionTimestampsMonotonic(t, env.actionRows(t, "main"))
+	})
+
+	t.Run("closes during fix landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		brokenAt := env.now.Add(-10 * time.Minute)
+		env.seedTarget(t, "main", "head-1", func(row *targetRow) {
+			row.BrokenAt = &brokenAt
+			row.BrokenHead = "head-1"
+			row.BrokenDetail = `[{"check":"ci","app_id":0,"source":"check_run","tests":[]}]`
+		})
+		landingSetRequiredCI(env, "main")
+		landingSetCheckRun(env, "head-2", "completed", "success", 77)
+		seg := env.seedSegment(t, "main", "train/main/fix", "head-1", "head-2", "passed", "urgent", nil, env.now.Add(-15*time.Second))
+
+		const tickAdvance = 3 * time.Second
+		const remoteAdvance = 2 * time.Second
+		committedAt := env.now.Add(tickAdvance + remoteAdvance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(tickAdvance) })
+			}
+			return "", nil, false
+		})
+		env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+			env.clk.Advance(remoteAdvance)
+			return nil
+		})
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		got := env.loadSegment(t, seg.ID)
+		if got.State != "landed" || got.Ended == nil || !got.Ended.Equal(committedAt) {
+			t.Fatalf("segment state=%q ended=%v, want landed at %v", got.State, got.Ended, committedAt)
+		}
+		target := env.loadTarget(t, "main")
+		if target.TargetHead != "head-2" {
+			t.Fatalf("target head = %q, want head-2", target.TargetHead)
+		}
+		if target.BrokenAt != nil || target.BrokenHead != "" || target.BrokenDetail != "" || target.FixSegmentID != nil {
+			t.Errorf("target after breakage close = %+v, want cleared", target)
+		}
+		if target.ObservedAt == nil || !target.ObservedAt.Equal(committedAt) || !target.Updated.Equal(committedAt) {
+			t.Errorf("target timestamps observed=%v updated=%v, want %v", target.ObservedAt, target.Updated, committedAt)
+		}
+		if target.ObservedAt != nil && target.Updated.Before(*target.ObservedAt) {
+			t.Errorf("target updated %v precedes observed_at %v", target.Updated, *target.ObservedAt)
+		}
+		events := env.events(t, "main")
+		if len(events) != 2 || events[0].Type != "segment_landed" || events[1].Type != "target_breakage_closed" {
+			t.Fatalf("events = %+v, want segment_landed then target_breakage_closed", events)
+		}
+		if !events[0].At.Equal(committedAt) || !events[1].At.Equal(committedAt) {
+			t.Errorf("event timestamps landed=%v closed=%v, want %v", events[0].At, events[1].At, committedAt)
+		}
+		if events[1].At.Before(events[0].At) {
+			t.Errorf("target_breakage_closed at %v precedes segment_landed at %v", events[1].At, events[0].At)
+		}
+		if !events[1].Since.Equal(brokenAt) || !events[1].ClosedAt.Equal(committedAt) {
+			t.Errorf("target_breakage_closed since=%v closed_at=%v, want %v/%v", events[1].Since, events[1].ClosedAt, brokenAt, committedAt)
+		}
+		if events[1].FixedBy == nil || events[1].FixedBy.SegmentID != seg.ID || events[1].FixedBy.Head != "head-2" {
+			t.Errorf("fixed_by = %+v, want %d/head-2", events[1].FixedBy, seg.ID)
+		}
+		env.waitIdle(t)
+		assertActionTimestampsMonotonic(t, env.actionRows(t, "main"))
+	})
 }

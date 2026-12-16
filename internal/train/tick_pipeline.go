@@ -38,7 +38,7 @@ func (d *pipelineDeps) ExtendTick(ctx context.Context, a *targetActor, st *tickS
 	if _, err := stageFailureTimeout(ctx, d.svc, d.arb, d.act, a, st, now, d.failureTimeout); err != nil {
 		return err
 	}
-	landErr := stageLandAndBreakage(ctx, d.svc, d.arb, d.act, d.repoRoot, a, st, now)
+	landErr := stageLandAndBreakage(ctx, d.svc, d.arb, d.act, d.repoRoot, a, st)
 	scheduleErr := stageSchedule(ctx, d.svc, d.arb, d.act, a, st, now)
 	if landErr != nil || scheduleErr != nil {
 		return joinStageErrors(landErr, scheduleErr)

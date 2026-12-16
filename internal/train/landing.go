@@ -12,19 +12,18 @@ import (
 	"github.com/wangzw/merge-train/internal/github"
 )
 
-func stageLandAndBreakage(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, repoRoot string, a *targetActor, st *tickState, now time.Time) error {
+func stageLandAndBreakage(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, repoRoot string, a *targetActor, st *tickState) error {
 	if s == nil || a == nil || st == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	now = utcTime(now)
-	landErr := stageLanding(ctx, s, arb, act, a, now)
+	landErr := stageLanding(ctx, s, arb, act, a)
 	if err := ctxErr(ctx); err != nil {
 		return joinStageErrors(landErr, err)
 	}
-	breakErr := stageBreakage(ctx, s, a, now)
+	breakErr := stageBreakage(ctx, s, a)
 	return joinStageErrors(landErr, breakErr)
 }
 
@@ -39,7 +38,7 @@ func joinStageErrors(first, second error) error {
 	}
 }
 
-func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, a *targetActor, now time.Time) error {
+func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, a *targetActor) error {
 	if s == nil || s.store == nil || s.db == nil || a == nil {
 		return nil
 	}
@@ -80,7 +79,7 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 		head = target.LastLandedHead
 	}
 	if head == seg.Head {
-		if err := completeLanding(ctx, s, act, a, repo, seg, now); err != nil {
+		if err := completeLanding(ctx, s, act, a, repo, seg); err != nil {
 			return err
 		}
 		if arb != nil {
@@ -101,7 +100,7 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if conflicted {
 		return nil
 	}
-	actionID, err := ensureLandIntent(ctx, s, act, a, repo, a.target, seg, now)
+	actionID, err := ensureLandIntent(ctx, s, act, a, repo, a.target, seg)
 	if err != nil {
 		return err
 	}
@@ -112,7 +111,7 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	a.beginLanding(seg.Head)
 	updateErr := client.UpdateRef(ctx, a.target, seg.Head)
 	if updateErr == nil {
-		completeErr := completeLanding(ctx, s, act, a, repo, seg, now)
+		completeErr := completeLanding(ctx, s, act, a, repo, seg)
 		a.endLanding()
 		if completeErr != nil {
 			return completeErr
@@ -126,7 +125,7 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 		return nil
 	}
 	a.endLanding()
-	return handleLandingError(ctx, s, a, act, actionID, updateErr, now)
+	return handleLandingError(ctx, s, a, act, actionID, updateErr)
 }
 
 func earlierUnlandedBlocking(s *Service, db *gorm.DB, repo, target string, id int64) (bool, error) {
@@ -140,7 +139,7 @@ func earlierUnlandedBlocking(s *Service, db *gorm.DB, repo, target string, id in
 	return count > 0, nil
 }
 
-func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo, target string, seg segmentRow, now time.Time) (int64, error) {
+func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo, target string, seg segmentRow) (int64, error) {
 	existing, err := findPendingLandAction(s, s.db, repo, target, seg.ID, seg.Head)
 	if err != nil {
 		return 0, err
@@ -158,7 +157,7 @@ func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *t
 			Base:      seg.Base,
 			Head:      seg.Head,
 			SHA:       seg.Head,
-		}, now)
+		}, s.clockNow())
 		if err != nil {
 			return err
 		}
@@ -173,7 +172,7 @@ func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *t
 
 func enqueueActionIntent(ctx context.Context, s *Service, act *actionExecutor, tx *gorm.DB, repo string, intent actionIntent, created time.Time) (int64, error) {
 	if act != nil {
-		return act.Enqueue(ctx, tx, repo, intent)
+		return act.enqueueAction(ctx, tx, repo, intent, created)
 	}
 	raw, err := json.Marshal(intent)
 	if err != nil {
@@ -265,7 +264,7 @@ func storedActionResult(raw string) actionResult {
 	return result
 }
 
-func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *actionExecutor, actionID int64, updateErr error, now time.Time) error {
+func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *actionExecutor, actionID int64, updateErr error) error {
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
@@ -276,13 +275,13 @@ func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *ac
 	switch ghErr.Kind {
 	case github.Conflict:
 		result := actionResult{Error: updateErr.Error(), ErrorKind: "conflict", ConflictHead: ghErr.CurrentHead}
-		if err := markLandActionFailed(ctx, s, a, actionID, result, now); err != nil {
+		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
 			return err
 		}
 		return nil
 	case github.BranchProtected:
 		result := actionResult{Error: updateErr.Error(), ErrorKind: "branch-protected"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result, now); err != nil {
+		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
 			return err
 		}
 		if s.logger != nil {
@@ -291,13 +290,13 @@ func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *ac
 		return problemFromGitHub(updateErr, "", "target branch protection rejected the update")
 	case github.Auth:
 		result := actionResult{Error: updateErr.Error(), ErrorKind: "auth-error"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result, now); err != nil {
+		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
 			return err
 		}
 		return problemFromGitHub(updateErr, "", "")
 	case github.NotFound:
 		result := actionResult{Error: updateErr.Error(), ErrorKind: "not-found"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result, now); err != nil {
+		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
 			return err
 		}
 		return problemFromGitHub(updateErr, "target branch not found", "")
@@ -312,7 +311,7 @@ func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *ac
 	}
 }
 
-func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actionID int64, result actionResult, now time.Time) error {
+func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actionID int64, result actionResult) error {
 	if actionID <= 0 {
 		return nil
 	}
@@ -321,7 +320,7 @@ func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actio
 		return err
 	}
 	finish := func(tx *gorm.DB) error {
-		return finishActionRowTx(s, tx, actionID, string(actionFailed), string(raw), now)
+		return finishActionRowTx(s, tx, actionID, string(actionFailed), string(raw), s.clockNow())
 	}
 	if a != nil {
 		_, err = a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
@@ -342,9 +341,9 @@ func finishActionRowTx(s *Service, tx *gorm.DB, id int64, status, result string,
 		}).Error
 }
 
-func completeLanding(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo string, seg segmentRow, now time.Time) error {
+func completeLanding(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo string, seg segmentRow) error {
 	finish := func(tx *gorm.DB, b *eventBatch) error {
-		return completeLandingTx(ctx, s, act, tx, repo, seg.Target, seg.ID, now, b)
+		return completeLandingTx(ctx, s, act, tx, repo, seg.Target, seg.ID, s.clockNow(), b)
 	}
 	if a == nil {
 		if foundActor, ok := s.actorByTarget(seg.Target); ok {
@@ -591,15 +590,14 @@ func (x *actionExecutor) completeReconciledLanding(ctx context.Context, target s
 	if repo == "" {
 		repo = x.repo
 	}
-	now := x.now()
 	actor, ok := x.s.actorByTarget(target)
 	if ok && actor != nil {
 		if err := actor.run(ctx, func() error {
-			return completeLanding(ctx, x.s, x, actor, repo, seg, now)
+			return completeLanding(ctx, x.s, x, actor, repo, seg)
 		}); err != nil {
 			return err
 		}
-	} else if err := completeLanding(ctx, x.s, x, nil, repo, seg, now); err != nil {
+	} else if err := completeLanding(ctx, x.s, x, nil, repo, seg); err != nil {
 		return err
 	}
 	x.Kick()
@@ -720,12 +718,11 @@ func executeLandAction(ctx context.Context, s *Service, act *actionExecutor, act
 		}
 	}
 	if hasSeg && seg.State != "landed" {
-		now := s.clock.Now().UTC()
 		segRepo := seg.Repo
 		if segRepo == "" {
 			segRepo = repo
 		}
-		if err := completeLanding(ctx, s, act, actor, segRepo, seg, now); err != nil {
+		if err := completeLanding(ctx, s, act, actor, segRepo, seg); err != nil {
 			return actionResult{}, "", err
 		}
 		if act != nil {

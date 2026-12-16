@@ -1221,3 +1221,62 @@ func mustIntentJSON(t *testing.T, intent actionIntent) string {
 	}
 	return string(raw)
 }
+
+// TestActionTimestampsMonotonicAfterLanding checks terminal actions finish after they were created and timestamps never regress by id.
+func TestActionTimestampsMonotonicAfterLanding(t *testing.T) {
+	env := newLandingTestEnv(t, nil)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", nil)
+	pr := 821
+	env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", &pr, env.now.Add(-30*time.Second))
+
+	var advanced sync.Once
+	env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+		if branch == "main" {
+			advanced.Do(func() { env.clk.Advance(3 * time.Second) })
+		}
+		return "", nil, false
+	})
+	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		env.clk.Advance(2 * time.Second)
+		return nil
+	})
+
+	if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+		t.Fatalf("TickNow: %v", err)
+	}
+	env.waitIdle(t)
+	rows := env.actionRows(t, "main")
+	if len(rows) < 3 {
+		t.Fatalf("actions = %+v, want land, close and delete actions", rows)
+	}
+	assertActionTimestampsMonotonic(t, rows)
+}
+
+func assertActionTimestampsMonotonic(t *testing.T, rows []actionRow) {
+	t.Helper()
+	var prevCreated time.Time
+	var prevFinished time.Time
+	haveFinished := false
+	for _, row := range rows {
+		if !prevCreated.IsZero() && row.Created.Before(prevCreated) {
+			t.Errorf("action %d (%s) created %v precedes prior action created %v", row.ID, row.Kind, row.Created, prevCreated)
+		}
+		prevCreated = row.Created
+		if row.Status != string(actionDone) && row.Status != string(actionFailed) {
+			continue
+		}
+		if row.Finished == nil {
+			t.Errorf("action %d (%s) status %s has nil finished", row.ID, row.Kind, row.Status)
+			continue
+		}
+		if row.Finished.Before(row.Created) {
+			t.Errorf("action %d (%s) finished %v precedes created %v", row.ID, row.Kind, *row.Finished, row.Created)
+		}
+		if haveFinished && row.Finished.Before(prevFinished) {
+			t.Errorf("action %d (%s) finished %v precedes prior action finished %v", row.ID, row.Kind, *row.Finished, prevFinished)
+		}
+		prevFinished = *row.Finished
+		haveFinished = true
+	}
+}

@@ -41,7 +41,7 @@ func (s *Service) Retry(ctx context.Context, in RetryRequest) (RetryResponse, er
 	}
 	act := s.failureActionExecutor()
 	arb := s.failureArbiter()
-	now := s.clock.Now().UTC()
+	var now time.Time
 	var actionIDs []int64
 	var pools map[string]int
 	var targetName string
@@ -49,6 +49,7 @@ func (s *Service) Retry(ctx context.Context, in RetryRequest) (RetryResponse, er
 	var acceptedAt time.Time
 	applied := false
 	result, err := actor.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now = s.clockNow()
 		cur, ok, err := s.store.segmentByID(tx, in.ID)
 		if err != nil {
 			return err
