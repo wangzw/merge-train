@@ -1015,9 +1015,33 @@ func TestEvaluateTargetChecks(t *testing.T) {
 				CheckRunID: 11,
 				SuiteID:    10,
 				Conclusion: "failure",
-				URL:        "https://example.test/checks/11",
 			}},
 			wantCheckRunIDs: []int64{11},
+		},
+		{
+			name:     "declared target pull_request failure maps no evidence links",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{func() github.CheckRun {
+				run := checkTestRun(12, "unit", 7, 10, "completed", "failure", t0)
+				run.DetailsURL = "https://example.test/pr-jobs/1011"
+				return run
+			}()},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 101, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{42}, URL: "https://example.test/runs/101"},
+			},
+			jobs: map[int64][]github.Job{
+				101: {{ID: 1011, Name: "unit", URL: "https://example.test/pr-jobs/1011"}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:     "check_run",
+				CheckName:  "unit",
+				AppID:      7,
+				CheckRunID: 12,
+				SuiteID:    10,
+				Conclusion: "failure",
+			}},
+			wantCheckRunIDs: []int64{12},
 		},
 		{
 			name:     "declared push run maps job and evidence",
@@ -1050,6 +1074,70 @@ func TestEvaluateTargetChecks(t *testing.T) {
 			}},
 			wantCheckRunIDs: []int64{21},
 			wantRunIDs:      []int64{200},
+		},
+		{
+			name:     "declared target push run without same-name job falls back to run URL",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{func() github.CheckRun {
+				run := checkTestRun(22, "unit", 7, 20, "completed", "failure", t0)
+				run.DetailsURL = "https://example.test/pr-jobs/2201"
+				return run
+			}()},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 220, Event: "pull_request", CheckSuiteID: 20, PullRequests: []int{42}, URL: "https://example.test/runs/220"},
+				{ID: 210, Event: "push", CheckSuiteID: 20, URL: "https://example.test/runs/210"},
+			},
+			jobs: map[int64][]github.Job{
+				220: {{ID: 2201, Name: "unit", URL: "https://example.test/pr-jobs/2201"}},
+				210: {{ID: 2101, Name: "build", URL: "https://example.test/jobs/2101"}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         7,
+				CheckRunID:    22,
+				SuiteID:       20,
+				WorkflowRunID: 210,
+				Conclusion:    "failure",
+				URL:           "https://example.test/runs/210",
+				PushRun:       true,
+			}},
+			wantCheckRunIDs: []int64{22},
+			wantRunIDs:      []int64{210},
+		},
+		{
+			name:     "declared target push job with empty URL falls back to run URL",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{func() github.CheckRun {
+				run := checkTestRun(23, "unit", 7, 20, "completed", "failure", t0)
+				run.DetailsURL = "https://example.test/pr-jobs/2301"
+				return run
+			}()},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 230, Event: "pull_request", CheckSuiteID: 20, PullRequests: []int{42}, URL: "https://example.test/runs/230"},
+				{ID: 211, Event: "push", CheckSuiteID: 20, URL: "https://example.test/runs/211"},
+			},
+			jobs: map[int64][]github.Job{
+				230: {{ID: 2301, Name: "unit", URL: "https://example.test/pr-jobs/2301"}},
+				211: {{ID: 2111, Name: "unit", URL: ""}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         7,
+				CheckRunID:    23,
+				SuiteID:       20,
+				WorkflowRunID: 211,
+				Conclusion:    "failure",
+				URL:           "https://example.test/runs/211",
+				JobName:       "unit",
+				JobID:         2111,
+				PushRun:       true,
+			}},
+			wantCheckRunIDs: []int64{23},
+			wantRunIDs:      []int64{211},
 		},
 		{
 			name:     "declared target pending status stays checking",

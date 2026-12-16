@@ -144,7 +144,7 @@ func evaluateDeclaredChecks(ctx context.Context, gh github.Client, reqs []github
 		CheckRuns: selectedRuns,
 		Statuses:  selectedStatuses,
 	}
-	evaluateOutcomes(&ev, outcomes, observations)
+	evaluateOutcomes(&ev, outcomes, observations, target)
 	return ev, nil
 }
 
@@ -233,11 +233,11 @@ func evaluateAllChecks(ctx context.Context, gh github.Client, rawCheckRuns []git
 		CheckRuns: selectedRuns,
 		Statuses:  selectedStatuses,
 	}
-	evaluateOutcomes(&ev, outcomes, observations)
+	evaluateOutcomes(&ev, outcomes, observations, target)
 	return ev, nil
 }
 
-func evaluateOutcomes(ev *checkEvaluation, outcomes []checkOutcome, observations []runObservation) {
+func evaluateOutcomes(ev *checkEvaluation, outcomes []checkOutcome, observations []runObservation, target bool) {
 	for _, outcome := range outcomes {
 		switch {
 		case outcome.pendingName != "":
@@ -251,7 +251,7 @@ func evaluateOutcomes(ev *checkEvaluation, outcomes []checkOutcome, observations
 			if checkConclusionPasses(run.Conclusion) {
 				continue
 			}
-			ev.Failures = appendFailureUnique(ev.Failures, buildCheckRunFailure(run, observations))
+			ev.Failures = appendFailureUnique(ev.Failures, buildCheckRunFailure(run, observations, target))
 		case outcome.hasStatus:
 			status := outcome.status
 			switch status.State {
@@ -329,7 +329,7 @@ func observeRuns(ctx context.Context, gh github.Client, runs []github.WorkflowRu
 	return observations, nil
 }
 
-func buildCheckRunFailure(run github.CheckRun, observations []runObservation) failedCheck {
+func buildCheckRunFailure(run github.CheckRun, observations []runObservation, target bool) failedCheck {
 	failed := failedCheck{
 		Source:     "check_run",
 		CheckName:  run.Name,
@@ -337,7 +337,10 @@ func buildCheckRunFailure(run github.CheckRun, observations []runObservation) fa
 		CheckRunID: run.ID,
 		SuiteID:    run.CheckSuiteID,
 		Conclusion: run.Conclusion,
-		URL:        run.DetailsURL,
+	}
+	if !target {
+		// Segment evidence keeps the check-run link; target evidence maps only push runs.
+		failed.URL = run.DetailsURL
 	}
 	for _, observation := range observations {
 		if observation.Run.CheckSuiteID != run.CheckSuiteID {

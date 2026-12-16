@@ -291,7 +291,7 @@ func TestL0CheckOutcomeVerdict(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ev := checkEvaluation{}
-			evaluateOutcomes(&ev, tc.outcomes, nil)
+			evaluateOutcomes(&ev, tc.outcomes, nil, false)
 			if ev.State != tc.wantState {
 				t.Fatalf("evaluateOutcomes() state = %q, want %q", ev.State, tc.wantState)
 			}

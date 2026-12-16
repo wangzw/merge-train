@@ -1089,6 +1089,452 @@ func TestBreakageOpenPendingChecks(t *testing.T) {
 	})
 }
 
+// TestBreakageEvidencePushMapping checks target breakage evidence maps only push runs and remains unaffected by PR-only check-runs.
+func TestBreakageEvidencePushMapping(t *testing.T) {
+	t.Run("PR-only failure opens breakage with null evidence links", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", nil)
+		landingSetRequiredCI(env, "main")
+		env.gh.setCheckRuns("head-1", github.CheckRun{
+			ID:           11,
+			Name:         "ci",
+			Status:       "completed",
+			Conclusion:   "failure",
+			CheckSuiteID: 77,
+			HeadSHA:      "head-1",
+			StartedAt:    env.now.Add(-time.Minute),
+			DetailsURL:   "https://example.test/pr-jobs/81",
+		})
+		env.gh.setWorkflowRuns(github.WorkflowRun{
+			ID:           800,
+			Name:         "ci",
+			Event:        "pull_request",
+			Status:       "completed",
+			Conclusion:   "failure",
+			HeadSHA:      "head-1",
+			CheckSuiteID: 77,
+			PullRequests: []int{42},
+			URL:          "https://example.test/runs/800",
+		})
+		env.gh.setJobs(800, github.Job{
+			ID:         81,
+			RunID:      800,
+			Name:       "ci",
+			Status:     "completed",
+			Conclusion: "failure",
+			URL:        "https://example.test/pr-jobs/81",
+		})
+		env.gh.setJobLog(81, "--- FAIL: TestPullRequest (0.01s)\n")
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		target := env.loadTarget(t, "main")
+		if target.BrokenAt == nil || target.BrokenHead != "head-1" {
+			t.Fatalf("target breakage fields = %+v, want broken at head-1", target)
+		}
+		checks := landingFailureChecks(t, target.BrokenDetail)
+		if len(checks) != 1 {
+			t.Fatalf("broken detail checks = %+v, want 1", checks)
+		}
+		landingAssertUnmappedTargetCheck(t, "broken detail", checks[0])
+
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "target_breakage_opened" {
+			t.Fatalf("events = %+v, want target_breakage_opened", events)
+		}
+		if len(events[0].Failing) != 1 {
+			t.Fatalf("breakage opened failing = %+v, want 1", events[0].Failing)
+		}
+		landingAssertUnmappedTargetCheck(t, "breakage opened event", events[0].Failing[0])
+
+		payloads := env.eventPayloads(t, "main")
+		failing, ok := payloads[0]["failing"].([]any)
+		if !ok || len(failing) != 1 {
+			t.Fatalf("breakage opened failing payload = %#v, want 1 entry", payloads[0]["failing"])
+		}
+		entry, ok := failing[0].(map[string]any)
+		if !ok {
+			t.Fatalf("breakage opened failing[0] = %#v, want object", failing[0])
+		}
+		for _, key := range []string{"run_id", "job", "log_url", "target_url"} {
+			value, exists := entry[key]
+			if !exists || value != nil {
+				t.Errorf("target_breakage_opened.failing[0].%s = %#v (exists=%v), want null", key, value, exists)
+			}
+		}
+		testsValue, ok := entry["tests"].([]any)
+		if !ok || len(testsValue) != 0 {
+			t.Errorf("target_breakage_opened.failing[0].tests = %#v, want []", entry["tests"])
+		}
+	})
+
+	t.Run("matching push run maps push job over pull_request run", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", nil)
+		landingSetRequiredCI(env, "main")
+		landingSetCheckRun(env, "head-1", "completed", "failure", 77)
+		env.gh.setWorkflowRuns(
+			github.WorkflowRun{
+				ID:           800,
+				Name:         "ci",
+				Event:        "pull_request",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				PullRequests: []int{42},
+				URL:          "https://example.test/runs/800",
+			},
+			github.WorkflowRun{
+				ID:           900,
+				Name:         "ci",
+				Event:        "push",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				URL:          "https://example.test/runs/900",
+			},
+		)
+		env.gh.setJobs(800, github.Job{
+			ID: 81, RunID: 800, Name: "ci", Status: "completed", Conclusion: "failure",
+			URL: "https://example.test/pr-jobs/81",
+		})
+		env.gh.setJobs(900, github.Job{
+			ID: 91, RunID: 900, Name: "ci", Status: "completed", Conclusion: "failure",
+			URL: "https://example.test/jobs/91",
+		})
+		env.gh.setJobLog(81, "--- FAIL: TestPullRequest (0.01s)\n")
+		env.gh.setJobLog(91, "--- FAIL: TestPush (0.01s)\n")
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		target := env.loadTarget(t, "main")
+		if target.BrokenAt == nil || target.BrokenHead != "head-1" {
+			t.Fatalf("target breakage fields = %+v, want broken at head-1", target)
+		}
+		checks := landingFailureChecks(t, target.BrokenDetail)
+		if len(checks) != 1 {
+			t.Fatalf("broken detail checks = %+v, want 1", checks)
+		}
+		check := checks[0]
+		evidenceRequireInt64Ptr(t, "target run_id", check.RunID, 900)
+		evidenceRequireStringPtr(t, "target job", check.Job, "ci")
+		evidenceRequireStringPtr(t, "target log_url", check.LogURL, "https://example.test/jobs/91")
+		if len(check.Tests) != 1 || check.Tests[0] != "TestPush" {
+			t.Errorf("target tests = %v, want [TestPush]", check.Tests)
+		}
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "target_breakage_opened" || len(events[0].Failing) != 1 {
+			t.Fatalf("events = %+v, want target_breakage_opened with one failing check", events)
+		}
+		eventCheck := events[0].Failing[0]
+		evidenceRequireInt64Ptr(t, "event run_id", eventCheck.RunID, 900)
+		evidenceRequireStringPtr(t, "event log_url", eventCheck.LogURL, "https://example.test/jobs/91")
+	})
+
+	t.Run("push run without same-name job falls back to push run URL", func(t *testing.T) {
+		const (
+			detailsURL = "https://example.test/pr-jobs/81"
+			prRunURL   = "https://example.test/runs/800"
+			pushRunURL = "https://example.test/runs/900"
+		)
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", nil)
+		landingSetRequiredCI(env, "main")
+		env.gh.setCheckRuns("head-1", github.CheckRun{
+			ID:           21,
+			Name:         "ci",
+			Status:       "completed",
+			Conclusion:   "failure",
+			CheckSuiteID: 77,
+			HeadSHA:      "head-1",
+			StartedAt:    env.now.Add(-time.Minute),
+			DetailsURL:   detailsURL,
+		})
+		env.gh.setWorkflowRuns(
+			github.WorkflowRun{
+				ID:           800,
+				Name:         "ci",
+				Event:        "pull_request",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				PullRequests: []int{42},
+				URL:          prRunURL,
+			},
+			github.WorkflowRun{
+				ID:           900,
+				Name:         "ci",
+				Event:        "push",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				URL:          pushRunURL,
+			},
+		)
+		env.gh.setJobs(800, github.Job{
+			ID: 81, RunID: 800, Name: "ci", Status: "completed", Conclusion: "failure",
+			URL: detailsURL,
+		})
+		env.gh.setJobs(900, github.Job{
+			ID: 91, RunID: 900, Name: "build", Status: "completed", Conclusion: "failure",
+			URL: "https://example.test/jobs/91",
+		})
+		env.gh.setJobLog(81, "--- FAIL: TestPullRequest (0.01s)\n")
+		env.gh.setJobLog(91, "--- FAIL: TestBuildOnly (0.01s)\n")
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		target := env.loadTarget(t, "main")
+		if target.BrokenAt == nil || target.BrokenHead != "head-1" {
+			t.Fatalf("target breakage fields = %+v, want broken at head-1", target)
+		}
+		checks := landingFailureChecks(t, target.BrokenDetail)
+		if len(checks) != 1 {
+			t.Fatalf("broken detail checks = %+v, want 1", checks)
+		}
+		check := checks[0]
+		if check.Check != "ci" || check.Source != "check_run" || check.AppID != 0 {
+			t.Errorf("target check = %+v, want ci/check_run/app 0", check)
+		}
+		evidenceRequireStringPtr(t, "target conclusion", check.Conclusion, "failure")
+		evidenceRequireInt64Ptr(t, "target run_id", check.RunID, 900)
+		evidenceRequireNilString(t, "target job", check.Job)
+		evidenceRequireStringPtr(t, "target log_url", check.LogURL, pushRunURL)
+		evidenceRequireNilString(t, "target target_url", check.TargetURL)
+		if check.Tests == nil || len(check.Tests) != 0 {
+			t.Errorf("target tests = %#v, want empty non-nil slice", check.Tests)
+		}
+		if check.LogURL != nil && (*check.LogURL == detailsURL || *check.LogURL == prRunURL) {
+			t.Errorf("target log_url = %q, want push run URL %q, not %q or PR run %q", *check.LogURL, pushRunURL, detailsURL, prRunURL)
+		}
+		if check.RunID != nil && *check.RunID == 800 {
+			t.Errorf("target run_id = %d, want push run 900, not PR run 800", *check.RunID)
+		}
+		if strings.Contains(target.BrokenDetail, detailsURL) || strings.Contains(target.BrokenDetail, prRunURL) {
+			t.Errorf("broken detail leaks non-push links: %s", target.BrokenDetail)
+		}
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "target_breakage_opened" || len(events[0].Failing) != 1 {
+			t.Fatalf("events = %+v, want target_breakage_opened with one failing check", events)
+		}
+		eventCheck := events[0].Failing[0]
+		evidenceRequireInt64Ptr(t, "event run_id", eventCheck.RunID, 900)
+		evidenceRequireNilString(t, "event job", eventCheck.Job)
+		evidenceRequireStringPtr(t, "event log_url", eventCheck.LogURL, pushRunURL)
+		evidenceRequireNilString(t, "event target_url", eventCheck.TargetURL)
+		if eventCheck.Tests == nil || len(eventCheck.Tests) != 0 {
+			t.Errorf("event tests = %#v, want empty non-nil slice", eventCheck.Tests)
+		}
+	})
+
+	t.Run("push run same-name job with empty URL falls back to push run URL", func(t *testing.T) {
+		const (
+			detailsURL = "https://example.test/pr-jobs/82"
+			prRunURL   = "https://example.test/runs/802"
+			pushRunURL = "https://example.test/runs/902"
+		)
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", nil)
+		landingSetRequiredCI(env, "main")
+		env.gh.setCheckRuns("head-1", github.CheckRun{
+			ID:           22,
+			Name:         "ci",
+			Status:       "completed",
+			Conclusion:   "failure",
+			CheckSuiteID: 77,
+			HeadSHA:      "head-1",
+			StartedAt:    env.now.Add(-time.Minute),
+			DetailsURL:   detailsURL,
+		})
+		env.gh.setWorkflowRuns(
+			github.WorkflowRun{
+				ID:           802,
+				Name:         "ci",
+				Event:        "pull_request",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				PullRequests: []int{42},
+				URL:          prRunURL,
+			},
+			github.WorkflowRun{
+				ID:           902,
+				Name:         "ci",
+				Event:        "push",
+				Status:       "completed",
+				Conclusion:   "failure",
+				HeadSHA:      "head-1",
+				CheckSuiteID: 77,
+				URL:          pushRunURL,
+			},
+		)
+		env.gh.setJobs(802, github.Job{
+			ID: 82, RunID: 802, Name: "ci", Status: "completed", Conclusion: "failure",
+			URL: detailsURL,
+		})
+		env.gh.setJobs(902, github.Job{
+			ID: 92, RunID: 902, Name: "ci", Status: "completed", Conclusion: "failure",
+			URL: "",
+		})
+		env.gh.setJobLog(82, "--- FAIL: TestPullRequest (0.01s)\n")
+		env.gh.setJobLog(92, "--- FAIL: TestPush (0.01s)\n")
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		target := env.loadTarget(t, "main")
+		if target.BrokenAt == nil || target.BrokenHead != "head-1" {
+			t.Fatalf("target breakage fields = %+v, want broken at head-1", target)
+		}
+		checks := landingFailureChecks(t, target.BrokenDetail)
+		if len(checks) != 1 {
+			t.Fatalf("broken detail checks = %+v, want 1", checks)
+		}
+		check := checks[0]
+		if check.Check != "ci" || check.Source != "check_run" || check.AppID != 0 {
+			t.Errorf("target check = %+v, want ci/check_run/app 0", check)
+		}
+		evidenceRequireStringPtr(t, "target conclusion", check.Conclusion, "failure")
+		evidenceRequireInt64Ptr(t, "target run_id", check.RunID, 902)
+		evidenceRequireStringPtr(t, "target job", check.Job, "ci")
+		evidenceRequireStringPtr(t, "target log_url", check.LogURL, pushRunURL)
+		evidenceRequireNilString(t, "target target_url", check.TargetURL)
+		if len(check.Tests) != 1 || check.Tests[0] != "TestPush" {
+			t.Errorf("target tests = %v, want [TestPush]", check.Tests)
+		}
+		if check.LogURL != nil && (*check.LogURL == detailsURL || *check.LogURL == prRunURL) {
+			t.Errorf("target log_url = %q, want push run URL %q, not %q or PR run %q", *check.LogURL, pushRunURL, detailsURL, prRunURL)
+		}
+		if check.RunID != nil && *check.RunID == 802 {
+			t.Errorf("target run_id = %d, want push run 902, not PR run 802", *check.RunID)
+		}
+		for _, test := range check.Tests {
+			if test == "TestPullRequest" {
+				t.Errorf("target tests = %v, want push job tests, not PR job test", check.Tests)
+			}
+		}
+		if strings.Contains(target.BrokenDetail, detailsURL) || strings.Contains(target.BrokenDetail, prRunURL) {
+			t.Errorf("broken detail leaks non-push links: %s", target.BrokenDetail)
+		}
+		events := env.events(t, "main")
+		if len(events) != 1 || events[0].Type != "target_breakage_opened" || len(events[0].Failing) != 1 {
+			t.Fatalf("events = %+v, want target_breakage_opened with one failing check", events)
+		}
+		eventCheck := events[0].Failing[0]
+		evidenceRequireInt64Ptr(t, "event run_id", eventCheck.RunID, 902)
+		evidenceRequireStringPtr(t, "event job", eventCheck.Job, "ci")
+		evidenceRequireStringPtr(t, "event log_url", eventCheck.LogURL, pushRunURL)
+		evidenceRequireNilString(t, "event target_url", eventCheck.TargetURL)
+		if len(eventCheck.Tests) != 1 || eventCheck.Tests[0] != "TestPush" {
+			t.Errorf("event tests = %v, want [TestPush]", eventCheck.Tests)
+		}
+	})
+
+	t.Run("PR-only passing checks close breakage after fix landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head-1")
+		env.seedTarget(t, "main", "head-1", nil)
+		landingSetRequiredCI(env, "main")
+		landingSetCheckRun(env, "head-1", "completed", "failure", 77)
+		env.gh.setWorkflowRuns(github.WorkflowRun{
+			ID:           800,
+			Name:         "ci",
+			Event:        "pull_request",
+			Status:       "completed",
+			Conclusion:   "failure",
+			HeadSHA:      "head-1",
+			CheckSuiteID: 77,
+			PullRequests: []int{42},
+			URL:          "https://example.test/runs/800",
+		})
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow opening breakage: %v", err)
+		}
+		opened := env.loadTarget(t, "main")
+		if opened.BrokenAt == nil || opened.BrokenHead != "head-1" {
+			t.Fatalf("target after opening = %+v, want broken at head-1", opened)
+		}
+		openedAt := *opened.BrokenAt
+
+		seg := env.seedSegment(t, "main", "train/main/fix", "head-1", "head-2", "passed", "urgent", nil, env.now)
+		env.gh.setWorkflowRuns(github.WorkflowRun{
+			ID:           801,
+			Name:         "ci",
+			Event:        "pull_request",
+			Status:       "completed",
+			Conclusion:   "success",
+			HeadSHA:      "head-2",
+			CheckSuiteID: 88,
+			PullRequests: []int{43},
+			URL:          "https://example.test/runs/801",
+		})
+		env.gh.setCheckRuns("head-2", github.CheckRun{
+			ID:           12,
+			Name:         "ci",
+			Status:       "completed",
+			Conclusion:   "success",
+			CheckSuiteID: 88,
+			HeadSHA:      "head-2",
+			StartedAt:    env.now.Add(-time.Minute),
+			DetailsURL:   "https://example.test/checks/12",
+		})
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow closing breakage: %v", err)
+		}
+		target := env.loadTarget(t, "main")
+		if target.TargetHead != "head-2" {
+			t.Fatalf("target head = %q, want head-2", target.TargetHead)
+		}
+		if target.BrokenAt != nil || target.BrokenHead != "" || target.BrokenDetail != "" || target.FixSegmentID != nil {
+			t.Errorf("target after breakage close = %+v, want cleared", target)
+		}
+		var closed *Event
+		events := env.events(t, "main")
+		for i := range events {
+			if events[i].Type == "target_breakage_closed" {
+				closed = &events[i]
+			}
+		}
+		if closed == nil {
+			t.Fatalf("events = %+v, want target_breakage_closed", events)
+		}
+		if !closed.Since.Equal(openedAt) || !closed.ClosedAt.Equal(env.now) || closed.FixedBy == nil {
+			t.Errorf("breakage closed event = %+v", closed)
+		}
+		if closed.FixedBy != nil && (closed.FixedBy.SegmentID != seg.ID || closed.FixedBy.Head != "head-2") {
+			t.Errorf("fixed_by = %+v, want %d/head-2", closed.FixedBy, seg.ID)
+		}
+	})
+}
+
+func landingAssertUnmappedTargetCheck(t *testing.T, label string, check FailureCheck) {
+	t.Helper()
+	if check.Check != "ci" || check.Source != "check_run" || check.AppID != 0 {
+		t.Errorf("%s check = %+v, want ci/check_run/app 0", label, check)
+	}
+	evidenceRequireStringPtr(t, label+" conclusion", check.Conclusion, "failure")
+	evidenceRequireNilInt64Ptr(t, label+" run_id", check.RunID)
+	evidenceRequireNilString(t, label+" job", check.Job)
+	evidenceRequireNilString(t, label+" state", check.State)
+	evidenceRequireNilString(t, label+" log_url", check.LogURL)
+	evidenceRequireNilString(t, label+" target_url", check.TargetURL)
+	if check.Tests == nil || len(check.Tests) != 0 {
+		t.Errorf("%s tests = %#v, want empty non-nil slice", label, check.Tests)
+	}
+}
+
 // TestBreakageLastPassedAndClose checks last_passed updates, pending close gating, ordinary landing and breakage closing.
 func TestBreakageLastPassedAndClose(t *testing.T) {
 	env := newLandingTestEnv(t, nil)
