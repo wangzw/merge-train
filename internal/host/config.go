@@ -62,8 +62,8 @@ mcp:
 db.sqlite:
   dsn: "file:.merge-train/state.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 github:
-  owner: example
-  repo: project
+  owner: __GITHUB_OWNER__
+  repo: __GITHUB_REPO__
   base-url: https://api.github.com
 observe:
   train-endpoint: api
@@ -98,21 +98,27 @@ func hostConfigTextFormatForPath(path string) (hostConfigTextFormat, error) {
 }
 
 func renderProjectConfig(port, backupKeep int, daemon, clientName string) []byte {
+	return renderProjectConfigWithGitHub(port, backupKeep, daemon, clientName, placeholderGitHubRepository)
+}
+
+func renderProjectConfigWithGitHub(port, backupKeep int, daemon, clientName string, repository githubRepository) []byte {
 	replacer := strings.NewReplacer(
 		"__BACKUP_KEEP__", strconv.Itoa(backupKeep),
 		"__DAEMON__", hostYAMLScalarText(daemon),
 		"__MCP_CLIENT_NAME__", hostYAMLScalarText(clientName),
 		"__PORT__", strconv.Itoa(port),
+		"__GITHUB_OWNER__", hostYAMLScalarText(repository.Owner),
+		"__GITHUB_REPO__", hostYAMLScalarText(repository.Repo),
 	)
 	return []byte(replacer.Replace(projectConfigTemplate))
 }
 
-func renderProjectConfigForPath(path string, port, backupKeep int, daemon, clientName string) ([]byte, error) {
+func renderProjectConfigForPath(path string, port, backupKeep int, daemon, clientName string, repository githubRepository) ([]byte, error) {
 	format, err := hostConfigTextFormatForPath(path)
 	if err != nil {
 		return nil, err
 	}
-	rendered := renderProjectConfig(port, backupKeep, daemon, clientName)
+	rendered := renderProjectConfigWithGitHub(port, backupKeep, daemon, clientName, repository)
 	if format == hostConfigFormatYAML {
 		return rendered, nil
 	}
@@ -391,7 +397,8 @@ func ensureProjectConfig(paths runtimePaths, opts setupOptions, global hostGloba
 	}
 
 	if opts.Force || !exists {
-		rendered, err := renderProjectConfigForPath(paths.Config, port, global.BackupKeep, daemon, clientName)
+		repository := resolveGitHubRepository(paths.Root)
+		rendered, err := renderProjectConfigForPath(paths.Config, port, global.BackupKeep, daemon, clientName, repository)
 		if err != nil {
 			return 0, &problem.ConfigError{
 				Key:    "config",

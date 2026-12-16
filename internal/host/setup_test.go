@@ -656,6 +656,97 @@ func TestSetupSelectiveFlagsAndForceUpdateKeys(t *testing.T) {
 	}
 }
 
+// TestSetupDerivesGitHubRepositoryFromOriginRemote checks setup writes github.owner and github.repo from a GitHub origin remote and falls back to placeholders.
+func TestSetupDerivesGitHubRepositoryFromOriginRemote(t *testing.T) {
+	cases := []struct {
+		name       string
+		configFile string
+		origin     string
+		owner      string
+		repo       string
+		forbidden  string
+	}{
+		{"yaml https credentials", "", "https://user:secret-token@github.com/Acme/Widget.git", "Acme", "Widget", "secret-token"},
+		{"json ssh with port", "config.json", "ssh://git@github.com:2222/Other-Org/Repo.Name.git", "Other-Org", "Repo.Name", ""},
+		{"yaml scp-like", "", "git@github.com:ScpOrg/ScpRepo.git", "ScpOrg", "ScpRepo", ""},
+		{"yaml no origin", "", "", "example", "project", ""},
+		{"json non github origin", "config.json", "https://gitlab.com/acme/widget.git", "example", "project", ""},
+		{"yaml invalid github path", "", "https://github.com/acme/widget/extra", "example", "project", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := projectTestRepo(t)
+			if c.origin != "" {
+				projectTestGit(t, root, "remote", "add", "origin", c.origin)
+			}
+			configPath := ""
+			if c.configFile != "" {
+				configPath = filepath.Join(root, ".merge-train", c.configFile)
+			}
+			result := setupTestRun(t, "setup", root, configPath, setupOptions{MCP: false}, setupTestMissingGlobal(t), setupTestInfo(t))
+			if result.Error != "" || result.Identifier != "" || result.ExitCode != 0 {
+				t.Fatalf("setup result = %+v, want success", result)
+			}
+			if result.Stdout != "" {
+				t.Errorf("setup stdout = %q, want empty", result.Stdout)
+			}
+			resolvedPath := filepath.Join(root, ".merge-train", "config.yaml")
+			if configPath != "" {
+				resolvedPath = configPath
+			}
+			data := hostCfgTestReadFile(t, resolvedPath)
+			var document map[string]any
+			if c.configFile == "config.json" {
+				document = hostCfgTestParseJSONConfig(t, resolvedPath)
+			} else {
+				document = hostCfgTestYAMLDocument(t, data)
+			}
+			github := hostCfgTestConfigMap(t, document, "github")
+			if github["owner"] != c.owner || github["repo"] != c.repo {
+				t.Errorf("github identity = %v/%v, want %s/%s", github["owner"], github["repo"], c.owner, c.repo)
+			}
+			if github["base-url"] != "https://api.github.com" {
+				t.Errorf("github.base-url = %v, want https://api.github.com", github["base-url"])
+			}
+			if c.forbidden != "" && strings.Contains(string(data), c.forbidden) {
+				t.Errorf("setup config leaked %q: %s", c.forbidden, data)
+			}
+		})
+	}
+}
+
+// TestSetupForceDerivesGitHubRepositoryAndPreservesExistingSettings checks existing config stays byte-identical without --force and --force derives identity while preserving selected settings.
+func TestSetupForceDerivesGitHubRepositoryAndPreservesExistingSettings(t *testing.T) {
+	root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/ForceOrg/ForceRepo.git")
+	paths := setupTestPaths(root)
+	port := hostCfgTestFreePort(t)
+	existing := []byte("# keep this comment\n" + strings.Replace(string(renderProjectConfig(port, 5, "none", "merge-train")), "poll-interval: 20s", "poll-interval: 7s", 1))
+	hostCfgTestWriteFile(t, paths.Config, existing)
+	info := setupTestInfo(t)
+	global := setupTestMissingGlobal(t)
+
+	result := setupTestRunSetup(t, root, setupOptions{MCP: false}, global, info)
+	if result.Error != "" {
+		t.Fatalf("setup existing config error = %s", result.Error)
+	}
+	if got := hostCfgTestReadFile(t, paths.Config); !bytes.Equal(got, existing) {
+		t.Errorf("existing config changed without --force:\n%s", got)
+	}
+	github := hostCfgTestConfigMap(t, hostCfgTestYAMLDocument(t, existing), "github")
+	if github["owner"] != "example" || github["repo"] != "project" {
+		t.Errorf("existing github identity = %v/%v, want placeholders", github["owner"], github["repo"])
+	}
+
+	result = setupTestRunSetup(t, root, setupOptions{Force: true, MCP: false}, global, info)
+	if result.Error != "" {
+		t.Fatalf("setup --force error = %s", result.Error)
+	}
+	want := renderProjectConfigWithGitHub(port, 5, "none", "merge-train", githubRepository{Owner: "ForceOrg", Repo: "ForceRepo"})
+	if got := hostCfgTestReadFile(t, paths.Config); !bytes.Equal(got, want) {
+		t.Errorf("forced config = %q, want %q", got, want)
+	}
+}
+
 // TestSetupMCPFalseSkipsMCPConfigFileAndValidation checks --mcp=false ignores an invalid .mcp.json without touching it.
 func TestSetupMCPFalseSkipsMCPConfigFileAndValidation(t *testing.T) {
 	root := t.TempDir()

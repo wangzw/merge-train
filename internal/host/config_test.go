@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -283,6 +284,510 @@ func TestConfigTemplateRenderMatchesGoldenAndDesignDefaults(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("parsed template = %+v, want %+v", got, want)
 	}
+}
+
+// TestRemoteParseGitHubURLs checks supported GitHub remote URLs extract owner and repo while unsupported or unsafe forms are rejected.
+func TestRemoteParseGitHubURLs(t *testing.T) {
+	accepted := []struct {
+		name  string
+		raw   string
+		owner string
+		repo  string
+	}{
+		{"https", "https://github.com/acme/widget", "acme", "widget"},
+		{"http", "http://github.com/acme/widget", "acme", "widget"},
+		{"https git suffix", "https://github.com/acme/widget.git", "acme", "widget"},
+		{"https trailing slash", "https://github.com/acme/widget/", "acme", "widget"},
+		{"https git suffix trailing slash", "https://github.com/acme/widget.git/", "acme", "widget"},
+		{"https leading slash", "https://github.com//acme/widget", "acme", "widget"},
+		{"https uppercase host and scheme", "HTTPS://GitHub.COM/Acme/Widget", "Acme", "Widget"},
+		{"https userinfo credentials", "https://x-access-token:secret-token@github.com/Acme/Widget.git", "Acme", "Widget"},
+		{"ssh without user", "ssh://github.com/acme/widget", "acme", "widget"},
+		{"ssh with user", "ssh://git@github.com/acme/widget.git", "acme", "widget"},
+		{"ssh with port", "ssh://git@github.com:2222/acme/widget", "acme", "widget"},
+		{"ssh uppercase host", "ssh://git@GITHUB.COM/acme/widget.git/", "acme", "widget"},
+		{"git scheme", "git://github.com/acme/widget.git", "acme", "widget"},
+		{"scp with user", "git@github.com:acme/widget.git", "acme", "widget"},
+		{"scp without user", "github.com:acme/widget", "acme", "widget"},
+		{"scp normalized slashes", "git@github.com:/acme/widget/", "acme", "widget"},
+		{"scp uppercase host", "git@GITHUB.COM:Acme/Widget.git", "Acme", "Widget"},
+		{"repository punctuation", "https://github.com/Acme-Org/my_repo.name", "Acme-Org", "my_repo.name"},
+		{"percent encoded scalar", "https://github.com/%23owner/true", "#owner", "true"},
+		{"percent encoded dot", "https://github.com/acme/repo%2Ename", "acme", "repo.name"},
+	}
+	for _, c := range accepted {
+		t.Run("accept/"+c.name, func(t *testing.T) {
+			got, ok := parseGitHubRemoteURL(c.raw)
+			if !ok {
+				t.Fatalf("parseGitHubRemoteURL(%q) rejected, want %s/%s", c.raw, c.owner, c.repo)
+			}
+			want := githubRepository{Owner: c.owner, Repo: c.repo}
+			if got != want {
+				t.Errorf("parseGitHubRemoteURL(%q) = %+v, want %+v", c.raw, got, want)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"whitespace only", " "},
+		{"leading space", " https://github.com/acme/widget"},
+		{"trailing newline", "https://github.com/acme/widget\n"},
+		{"path space", "https://github.com/acme/widget one"},
+		{"unicode space", "https://github.com/acme/wi dget"},
+		{"encoded space", "https://github.com/acme/widget%20one"},
+		{"encoded control", "https://github.com/acme/widget%00"},
+		{"encoded newline", "https://github.com/acme/widget%0A"},
+		{"invalid utf8", "https://github.com/acme/widget\xff"},
+		{"non github host", "https://gitlab.com/acme/widget"},
+		{"github host suffix", "https://github.com.evil/acme/widget"},
+		{"github subdomain", "https://api.github.com/acme/widget"},
+		{"userinfo host trick", "https://github.com@evil.com/acme/widget"},
+		{"unknown scheme", "ftp://github.com/acme/widget"},
+		{"file scheme", "file://github.com/acme/widget"},
+		{"relative path", "github.com/acme/widget"},
+		{"missing scheme slashes", "https:github.com/acme/widget"},
+		{"https explicit port", "https://github.com:443/acme/widget"},
+		{"https empty port", "https://github.com:/acme/widget"},
+		{"ssh empty port", "ssh://git@github.com:/acme/widget"},
+		{"ssh nonnumeric port", "ssh://git@github.com:abc/acme/widget"},
+		{"ssh zero port", "ssh://git@github.com:0/acme/widget"},
+		{"ssh large port", "ssh://git@github.com:65536/acme/widget"},
+		{"git userinfo", "git://git@github.com/acme/widget"},
+		{"missing host slash", "https:///github.com/acme/widget"},
+		{"malformed brackets", "https://[::1/acme/widget"},
+		{"malformed escape", "https://github.com/acme/widget%zz"},
+		{"missing owner", "https://github.com/widget"},
+		{"missing repo", "https://github.com/acme"},
+		{"empty path", "https://github.com/"},
+		{"empty segment", "https://github.com/acme//widget"},
+		{"extra segment", "https://github.com/acme/widget/extra"},
+		{"extra after git suffix", "https://github.com/acme/widget.git/extra"},
+		{"dot owner", "https://github.com/./widget"},
+		{"dot repo", "https://github.com/acme/."},
+		{"dotdot segment", "https://github.com/acme/.."},
+		{"encoded dotdot", "https://github.com/acme/%2e%2e/widget"},
+		{"encoded slash", "https://github.com/acme%2Fwidget"},
+		{"only git suffix repo", "https://github.com/acme/.git"},
+		{"query", "https://github.com/acme/widget?ref=main"},
+		{"empty query", "https://github.com/acme/widget?"},
+		{"fragment", "https://github.com/acme/widget#readme"},
+		{"empty fragment", "https://github.com/acme/widget#"},
+		{"scp missing path", "git@github.com:"},
+		{"scp missing owner", "git@github.com:widget"},
+		{"scp missing repo", "git@github.com:acme/"},
+		{"scp empty segment", "git@github.com:acme//widget"},
+		{"scp extra segment", "git@github.com:acme/widget/extra"},
+		{"scp dot segment", "git@github.com:acme/."},
+		{"scp dotdot segment", "git@github.com:../widget"},
+		{"scp non github host", "git@gitlab.com:acme/widget"},
+		{"scp empty user", "@github.com:acme/widget"},
+		{"scp multiple at", "a@b@github.com:acme/widget"},
+		{"scp port in path", "git@github.com:22/acme/widget"},
+		{"scp whitespace", "git@github.com:acme/widget name"},
+		{"scp query", "git@github.com:acme/widget?ref=main"},
+		{"scp fragment", "git@github.com:acme/widget#readme"},
+	}
+	for _, c := range rejected {
+		t.Run("reject/"+c.name, func(t *testing.T) {
+			got, ok := parseGitHubRemoteURL(c.raw)
+			if ok {
+				t.Fatalf("parseGitHubRemoteURL(%q) = %+v, want rejection", c.raw, got)
+			}
+		})
+	}
+}
+
+// TestOriginRemoteReadUsesOnlyLocalGitConfig checks origin lookup ignores global git configuration and falls back when git fails.
+func TestOriginRemoteReadUsesOnlyLocalGitConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	globalConfig := filepath.Join(home, ".gitconfig")
+	hostCfgTestWriteFile(t, globalConfig, []byte("[remote \"origin\"]\n\turl = https://github.com/Global/Evil.git\n"))
+
+	noOrigin := projectTestRepo(t)
+	if got := readOriginRemoteURL(noOrigin); got != "" {
+		t.Errorf("readOriginRemoteURL() with only global origin = %q, want empty", got)
+	}
+	if got := resolveGitHubRepository(noOrigin); got != placeholderGitHubRepository {
+		t.Errorf("resolveGitHubRepository() with only global origin = %+v, want placeholders", got)
+	}
+
+	local := hostCfgTestGitRepoWithOrigin(t, "git@github.com:Local/Repo.git")
+	if err := os.WriteFile(globalConfig, []byte("[\n"), 0o644); err != nil {
+		t.Fatalf("writing malformed global git config: %v", err)
+	}
+	if got := resolveGitHubRepository(local); got != (githubRepository{Owner: "Local", Repo: "Repo"}) {
+		t.Errorf("resolveGitHubRepository() local origin = %+v, want Local/Repo", got)
+	}
+
+	missingGit := hostCfgTestGitRepoWithOrigin(t, "https://github.com/Missing/Git.git")
+	t.Setenv("PATH", "")
+	if got := readOriginRemoteURL(missingGit); got != "" {
+		t.Errorf("readOriginRemoteURL() without git command = %q, want empty", got)
+	}
+	if got := resolveGitHubRepository(missingGit); got != placeholderGitHubRepository {
+		t.Errorf("resolveGitHubRepository() without git command = %+v, want placeholders", got)
+	}
+}
+
+// TestConfigTemplateEncodesGitHubIdentifiersSafely checks derived owner and repo stay quoted scalar values without altering other configuration keys.
+func TestConfigTemplateEncodesGitHubIdentifiersSafely(t *testing.T) {
+	repository, ok := parseGitHubRemoteURL("https://github.com/%23owner/true")
+	if !ok {
+		t.Fatal("parseGitHubRemoteURL() rejected scalar fixture")
+	}
+	yamlData := renderProjectConfigWithGitHub(41731, 5, "none", "merge-train", repository)
+	yamlDocument := hostCfgTestYAMLDocument(t, yamlData)
+	want := hostCfgTestYAMLDocument(t, renderProjectConfig(41731, 5, "none", "merge-train"))
+	githubSection := hostCfgTestConfigMap(t, want, "github")
+	githubSection["owner"] = "#owner"
+	githubSection["repo"] = "true"
+	if !reflect.DeepEqual(yamlDocument, want) {
+		t.Errorf("rendered YAML document = %#v, want %#v", yamlDocument, want)
+	}
+	if got, wantLines := strings.Count(string(yamlData), "\n"), strings.Count(string(renderProjectConfig(41731, 5, "none", "merge-train")), "\n"); got != wantLines {
+		t.Errorf("rendered YAML line count = %d, want %d", got, wantLines)
+	}
+
+	jsonData, err := renderProjectConfigForPath("config.json", 41731, 5, "none", "merge-train", repository)
+	if err != nil {
+		t.Fatalf("renderProjectConfigForPath() JSON error = %v", err)
+	}
+	jsonDocument, err := parseProjectConfigBytes(jsonData, "config.json")
+	if err != nil {
+		t.Fatalf("parseProjectConfigBytes() JSON error = %v", err)
+	}
+	if !reflect.DeepEqual(jsonDocument, want) {
+		t.Errorf("rendered JSON document = %#v, want %#v", jsonDocument, want)
+	}
+}
+
+// TestOriginRemoteReadSelectsFirstFetchURL checks multiple origin URLs use the first fetch URL rather than the last configured value.
+func TestOriginRemoteReadSelectsFirstFetchURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		urls     []string
+		wantURL  string
+		wantRepo githubRepository
+	}{
+		{
+			name:     "first github second non-github",
+			urls:     []string{"https://github.com/First/Good.git", "https://gitlab.com/Second/Bad.git"},
+			wantURL:  "https://github.com/First/Good.git",
+			wantRepo: githubRepository{Owner: "First", Repo: "Good"},
+		},
+		{
+			name:     "two github urls",
+			urls:     []string{"https://github.com/First/One.git", "https://github.com/Second/Two.git"},
+			wantURL:  "https://github.com/First/One.git",
+			wantRepo: githubRepository{Owner: "First", Repo: "One"},
+		},
+		{
+			name:     "first non-github second github",
+			urls:     []string{"https://gitlab.com/First/Bad.git", "https://github.com/Second/Two.git"},
+			wantURL:  "https://gitlab.com/First/Bad.git",
+			wantRepo: placeholderGitHubRepository,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := hostCfgTestGitRepoWithOrigin(t, c.urls[0])
+			for _, remoteURL := range c.urls[1:] {
+				projectTestGit(t, root, "config", "--add", "remote.origin.url", remoteURL)
+			}
+			if got := readOriginRemoteURL(root); got != c.wantURL {
+				t.Errorf("readOriginRemoteURL() = %q, want %q", got, c.wantURL)
+			}
+			if got := resolveGitHubRepository(root); got != c.wantRepo {
+				t.Errorf("resolveGitHubRepository() = %+v, want %+v", got, c.wantRepo)
+			}
+		})
+	}
+}
+
+// TestOriginRemoteReadRejectsTrailingValueWhitespace checks URL values ending in newline or space are rejected instead of trimmed.
+func TestOriginRemoteReadRejectsTrailingValueWhitespace(t *testing.T) {
+	cases := []struct {
+		name   string
+		origin string
+		want   string
+	}{
+		{"trailing newline", "https://github.com/Acme/Widget\n", "https://github.com/Acme/Widget\n"},
+		{"trailing space", "https://github.com/Acme/Widget ", "https://github.com/Acme/Widget "},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := hostCfgTestGitRepoWithOrigin(t, c.origin)
+			if got := readOriginRemoteURL(root); got != c.want {
+				t.Errorf("readOriginRemoteURL() = %q, want %q", got, c.want)
+			}
+			if got := resolveGitHubRepository(root); got != placeholderGitHubRepository {
+				t.Errorf("resolveGitHubRepository() = %+v, want placeholders", got)
+			}
+		})
+	}
+}
+
+// TestOriginRemoteReadUsesWorktreeConfig checks a linked worktree with extensions.worktreeConfig reads origin from its own worktree config.
+func TestOriginRemoteReadUsesWorktreeConfig(t *testing.T) {
+	main := projectTestRepo(t)
+	projectTestGit(t, main, "config", "user.email", "test@example.com")
+	projectTestGit(t, main, "config", "user.name", "Test")
+	projectTestGit(t, main, "commit", "--allow-empty", "-m", "init")
+	projectTestGit(t, main, "config", "extensions.worktreeConfig", "true")
+	linked := filepath.Join(t.TempDir(), "linked")
+	projectTestGit(t, main, "worktree", "add", "-q", linked, "-b", "linked-worktree")
+	projectTestGit(t, linked, "config", "--worktree", "remote.origin.url", "https://github.com/Worktree/Only.git")
+
+	if got := readOriginRemoteURL(linked); got != "https://github.com/Worktree/Only.git" {
+		t.Errorf("readOriginRemoteURL() = %q, want worktree origin URL", got)
+	}
+	if got := resolveGitHubRepository(linked); got != (githubRepository{Owner: "Worktree", Repo: "Only"}) {
+		t.Errorf("resolveGitHubRepository() = %+v, want Worktree/Only", got)
+	}
+}
+
+// TestOriginRemoteReadAllowsValidatedRootWithSafeDirectory checks origin lookup accepts the validated project root when git treats it as a different owner.
+func TestOriginRemoteReadAllowsValidatedRootWithSafeDirectory(t *testing.T) {
+	root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/Safe/Repo.git")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("LookPath(git): %v", err)
+	}
+	bin := t.TempDir()
+	wrapper := filepath.Join(bin, "git")
+	script := "#!/bin/sh\nGIT_TEST_ASSUME_DIFFERENT_OWNER=1 exec " + hostCfgTestShellQuote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("writing git wrapper: %v", err)
+	}
+	t.Setenv("PATH", bin)
+	if got := readOriginRemoteURL(root); got != "https://github.com/Safe/Repo.git" {
+		t.Errorf("readOriginRemoteURL() = %q, want Safe/Repo URL", got)
+	}
+	if got := resolveGitHubRepository(root); got != (githubRepository{Owner: "Safe", Repo: "Repo"}) {
+		t.Errorf("resolveGitHubRepository() = %+v, want Safe/Repo", got)
+	}
+}
+
+// TestOriginRemoteReadIgnoresAmbientGitEnvironment checks origin lookup reads the validated root instead of GIT_DIR, GIT_WORK_TREE or config overrides from the environment.
+func TestOriginRemoteReadIgnoresAmbientGitEnvironment(t *testing.T) {
+	root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/Validated/Root.git")
+	decoy := hostCfgTestGitRepoWithOrigin(t, "https://github.com/Decoy/Evil.git")
+	t.Setenv("GIT_DIR", filepath.Join(decoy, ".git"))
+	t.Setenv("GIT_WORK_TREE", decoy)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(decoy, ".git", "config"))
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'remote.origin.url=https://github.com/Injected/URL.git'")
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "remote.origin.url")
+	t.Setenv("GIT_CONFIG_VALUE_0", "https://github.com/Injected/URL.git")
+	if got := readOriginRemoteURL(root); got != "https://github.com/Validated/Root.git" {
+		t.Errorf("readOriginRemoteURL() = %q, want validated root URL", got)
+	}
+	if got := resolveGitHubRepository(root); got != (githubRepository{Owner: "Validated", Repo: "Root"}) {
+		t.Errorf("resolveGitHubRepository() = %+v, want Validated/Root", got)
+	}
+}
+
+func hostCfgTestShellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+}
+
+func hostCfgTestGitRepoWithOrigin(t *testing.T, originURL string) string {
+	t.Helper()
+	root := projectTestRepo(t)
+	if originURL != "" {
+		projectTestGit(t, root, "remote", "add", "origin", originURL)
+	}
+	return root
+}
+
+// TestConfigEnsureDerivesGitHubRepositoryFromOrigin checks missing config, --force and existing config paths use the origin remote identity correctly.
+func TestConfigEnsureDerivesGitHubRepositoryFromOrigin(t *testing.T) {
+	t.Run("yaml creation", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "https://x-access-token:secret-token@github.com/Acme/Widget.git")
+		paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.yaml"))
+		port := hostCfgTestFreePort(t)
+		global := defaultGlobalConfig()
+		global.PortRange = fmt.Sprintf("%d-%d", port, port)
+		gotPort, err := ensureProjectConfig(paths, setupOptions{}, global)
+		if err != nil {
+			t.Fatalf("ensureProjectConfig() error = %v", err)
+		}
+		if gotPort != port {
+			t.Errorf("ensureProjectConfig() port = %d, want %d", gotPort, port)
+		}
+		data := hostCfgTestReadFile(t, paths.Config)
+		want := renderProjectConfigWithGitHub(port, 5, "none", "merge-train", githubRepository{Owner: "Acme", Repo: "Widget"})
+		if !bytes.Equal(data, want) {
+			t.Errorf("generated config = %q, want %q", data, want)
+		}
+		for _, forbidden := range []string{"secret-token", "x-access-token"} {
+			if strings.Contains(string(data), forbidden) {
+				t.Errorf("generated config leaked %q: %s", forbidden, data)
+			}
+		}
+	})
+
+	t.Run("json creation", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "ssh://git@github.com:2222/Other-Org/Repo.Name.git")
+		paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.json"))
+		port := hostCfgTestFreePort(t)
+		global := defaultGlobalConfig()
+		global.PortRange = fmt.Sprintf("%d-%d", port, port)
+		if _, err := ensureProjectConfig(paths, setupOptions{}, global); err != nil {
+			t.Fatalf("ensureProjectConfig() JSON error = %v", err)
+		}
+		document := hostCfgTestParseJSONConfig(t, paths.Config)
+		want := hostCfgTestYAMLDocument(t, renderProjectConfigWithGitHub(port, 5, "none", "merge-train", githubRepository{Owner: "Other-Org", Repo: "Repo.Name"}))
+		if !reflect.DeepEqual(document, want) {
+			t.Errorf("generated JSON config = %#v, want %#v", document, want)
+		}
+	})
+
+	t.Run("yaml force", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "git@github.com:NewOrg/NewRepo.git")
+		existingPort := hostCfgTestFreePort(t)
+		paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.yaml"))
+		existing := "# stale comment\n" + strings.Replace(string(renderProjectConfig(existingPort, 5, "launchd", "saved-client")), "poll-interval: 20s", "poll-interval: 5s", 1)
+		hostCfgTestWriteFile(t, paths.Config, []byte(existing))
+		global := defaultGlobalConfig()
+		global.BackupKeep = 6
+		gotPort, err := ensureProjectConfig(paths, setupOptions{Force: true}, global)
+		if err != nil {
+			t.Fatalf("ensureProjectConfig() force error = %v", err)
+		}
+		if gotPort != existingPort {
+			t.Errorf("force port = %d, want %d", gotPort, existingPort)
+		}
+		want := renderProjectConfigWithGitHub(existingPort, 6, "launchd", "saved-client", githubRepository{Owner: "NewOrg", Repo: "NewRepo"})
+		if data := hostCfgTestReadFile(t, paths.Config); !bytes.Equal(data, want) {
+			t.Errorf("force config = %q, want %q", data, want)
+		}
+
+		newPort := hostCfgTestFreePort(t)
+		if _, err := ensureProjectConfig(paths, setupOptions{
+			Force:      true,
+			Port:       hostCfgTestIntPtr(newPort),
+			Daemon:     hostCfgTestStringPtr("systemd"),
+			ClientName: hostCfgTestStringPtr("flag-client"),
+		}, global); err != nil {
+			t.Fatalf("ensureProjectConfig() force override error = %v", err)
+		}
+		want = renderProjectConfigWithGitHub(newPort, 6, "systemd", "flag-client", githubRepository{Owner: "NewOrg", Repo: "NewRepo"})
+		if data := hostCfgTestReadFile(t, paths.Config); !bytes.Equal(data, want) {
+			t.Errorf("force override config = %q, want %q", data, want)
+		}
+	})
+
+	t.Run("json force", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/JsonOrg/JsonRepo")
+		existingPort := hostCfgTestFreePort(t)
+		paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.json"))
+		existing := hostCfgTestYAMLDocument(t, renderProjectConfig(existingPort, 5, "none", "merge-train"))
+		hostCfgTestConfigMap(t, existing, "github")["owner"] = "stale"
+		hostCfgTestConfigMap(t, existing, "github")["repo"] = "stale"
+		existing["custom"] = map[string]any{"stale": true}
+		hostCfgTestWriteFile(t, paths.Config, hostCfgTestJSONFromDocument(t, existing))
+		global := defaultGlobalConfig()
+		global.BackupKeep = 6
+		if _, err := ensureProjectConfig(paths, setupOptions{Force: true}, global); err != nil {
+			t.Fatalf("ensureProjectConfig() JSON force error = %v", err)
+		}
+		document := hostCfgTestParseJSONConfig(t, paths.Config)
+		want := hostCfgTestYAMLDocument(t, renderProjectConfigWithGitHub(existingPort, 6, "none", "merge-train", githubRepository{Owner: "JsonOrg", Repo: "JsonRepo"}))
+		if !reflect.DeepEqual(document, want) {
+			t.Errorf("force JSON config = %#v, want %#v", document, want)
+		}
+	})
+
+	t.Run("existing config without force unchanged", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/RemoteOrg/RemoteRepo.git")
+		existingPort := hostCfgTestFreePort(t)
+		yamlPaths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.yaml"))
+		originalYAML := []byte("# keep this comment\n" + string(renderProjectConfig(existingPort, 5, "none", "merge-train")) + "# trailing comment\n")
+		hostCfgTestWriteFile(t, yamlPaths.Config, originalYAML)
+		if _, err := ensureProjectConfig(yamlPaths, setupOptions{}, defaultGlobalConfig()); err != nil {
+			t.Fatalf("ensureProjectConfig() existing YAML error = %v", err)
+		}
+		if data := hostCfgTestReadFile(t, yamlPaths.Config); !bytes.Equal(data, originalYAML) {
+			t.Errorf("existing YAML config was rewritten:\n%s", data)
+		}
+		yamlGitHub := hostCfgTestConfigMap(t, hostCfgTestYAMLDocument(t, hostCfgTestReadFile(t, yamlPaths.Config)), "github")
+		if yamlGitHub["owner"] != "example" || yamlGitHub["repo"] != "project" {
+			t.Errorf("existing YAML github identity = %v/%v, want placeholders", yamlGitHub["owner"], yamlGitHub["repo"])
+		}
+
+		jsonPaths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.json"))
+		originalJSON := hostCfgTestJSONFromDocument(t, hostCfgTestYAMLDocument(t, renderProjectConfig(existingPort, 5, "none", "merge-train")))
+		hostCfgTestWriteFile(t, jsonPaths.Config, originalJSON)
+		if _, err := ensureProjectConfig(jsonPaths, setupOptions{}, defaultGlobalConfig()); err != nil {
+			t.Fatalf("ensureProjectConfig() existing JSON error = %v", err)
+		}
+		if data := hostCfgTestReadFile(t, jsonPaths.Config); !bytes.Equal(data, originalJSON) {
+			t.Errorf("existing JSON config was rewritten:\n%s", data)
+		}
+		jsonGitHub := hostCfgTestConfigMap(t, hostCfgTestParseJSONConfig(t, jsonPaths.Config), "github")
+		if jsonGitHub["owner"] != "example" || jsonGitHub["repo"] != "project" {
+			t.Errorf("existing JSON github identity = %v/%v, want placeholders", jsonGitHub["owner"], jsonGitHub["repo"])
+		}
+	})
+
+	t.Run("fallback without usable origin", func(t *testing.T) {
+		cases := []struct {
+			name string
+			root func(t *testing.T) string
+		}{
+			{"no origin", func(t *testing.T) string { return projectTestRepo(t) }},
+			{"non github origin", func(t *testing.T) string {
+				return hostCfgTestGitRepoWithOrigin(t, "https://gitlab.com/acme/widget.git")
+			}},
+			{"invalid github path", func(t *testing.T) string {
+				return hostCfgTestGitRepoWithOrigin(t, "https://github.com/acme/widget/extra")
+			}},
+			{"non git directory", func(t *testing.T) string { return t.TempDir() }},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				root := c.root(t)
+				paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.yaml"))
+				port := hostCfgTestFreePort(t)
+				global := defaultGlobalConfig()
+				global.PortRange = fmt.Sprintf("%d-%d", port, port)
+				gotPort, err := ensureProjectConfig(paths, setupOptions{}, global)
+				if err != nil {
+					t.Fatalf("ensureProjectConfig() fallback error = %v", err)
+				}
+				if gotPort != port {
+					t.Errorf("fallback port = %d, want %d", gotPort, port)
+				}
+				want := renderProjectConfig(port, 5, "none", "merge-train")
+				if data := hostCfgTestReadFile(t, paths.Config); !bytes.Equal(data, want) {
+					t.Errorf("fallback config = %q, want placeholder template %q", data, want)
+				}
+			})
+		}
+	})
+
+	t.Run("independent of working directory", func(t *testing.T) {
+		root := hostCfgTestGitRepoWithOrigin(t, "https://github.com/CwdOrg/CwdRepo.git")
+		paths := hostCfgTestPaths(root, filepath.Join(root, ".merge-train", "config.yaml"))
+		port := hostCfgTestFreePort(t)
+		global := defaultGlobalConfig()
+		global.PortRange = fmt.Sprintf("%d-%d", port, port)
+		t.Chdir(t.TempDir())
+		if _, err := ensureProjectConfig(paths, setupOptions{}, global); err != nil {
+			t.Fatalf("ensureProjectConfig() from other directory error = %v", err)
+		}
+		githubSection := hostCfgTestConfigMap(t, hostCfgTestYAMLDocument(t, hostCfgTestReadFile(t, paths.Config)), "github")
+		if githubSection["owner"] != "CwdOrg" || githubSection["repo"] != "CwdRepo" {
+			t.Errorf("github identity from other directory = %v/%v, want CwdOrg/CwdRepo", githubSection["owner"], githubSection["repo"])
+		}
+	})
 }
 
 // TestConfigEnsureGeneratesTemplateWhenMissing checks a missing config is generated from the template with the selected port and global defaults.
