@@ -18,9 +18,14 @@ const (
 )
 
 var (
-	ansiEscapePattern = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
-	jestDurationRE    = regexp.MustCompile(`(?i)\s*\(\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds?)\)\s*$`)
-	logLevelRE        = regexp.MustCompile(`^(?:\[(?:ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\]|(?:ERROR|WARN|WARNING|INFO|DEBUG|TRACE):)\s*`)
+	ansiEscapePattern         = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+	actionsTimestampPrefixRE  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z[ \t]+`)
+	partialTimestampResidueRE = regexp.MustCompile(`^[0-9:.T-]*Z[ \t]+`)
+	partialCSIResidueRE       = regexp.MustCompile(`^(?:\x1b)?(?:\[[0-?]*[ -/]*[@-~]|[0-?]+[ -/]*[@-~]|[mGKABCDHfJlsun])[ \t]*`)
+	partialOSCResidueRE       = regexp.MustCompile(`^(?:\x1b)?\]?[^\x07\x1b]*(?:\x07|\x1b\\)[ \t]*`)
+	jestDurationRE            = regexp.MustCompile(`(?i)(?:\s*\(\s*\d+(?:\.\d+)?\s*(?:seconds?|secs?|ms|s)\s*\)|\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|ms|s))\s*$`)
+	logLevelRE                = regexp.MustCompile(`^(?:\[(?:ERROR|WARN|WARNING|INFO|DEBUG|TRACE)\]|(?:ERROR|WARN|WARNING|INFO|DEBUG|TRACE):)\s*`)
+	testSummaryRE             = regexp.MustCompile(`^(?:Tests run:|Failures:\s*\d+|Errors:\s*\d+)`)
 )
 
 type failedCheckInput struct {
@@ -66,17 +71,26 @@ func extractFailedTests(logText string) []string {
 	if logText == "" {
 		return tests
 	}
+	partialFirstLine := false
 	if len(logText) > evidenceLogTailBytes {
-		logText = logText[len(logText)-evidenceLogTailBytes:]
+		cut := len(logText) - evidenceLogTailBytes
+		partialFirstLine = logText[cut-1] != '\n'
+		logText = logText[cut:]
 	}
-	cleaned := stripANSI(logText)
 	seen := make(map[string]struct{})
-	for _, raw := range strings.Split(cleaned, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+	for i, raw := range strings.Split(logText, "\n") {
+		line := normalizeLogLine(raw)
 		if line == "" {
 			continue
 		}
 		name, ok := extractTestName(line)
+		if !ok && i == 0 && partialFirstLine {
+			line = normalizeTruncatedLogLine(raw)
+			if line == "" {
+				continue
+			}
+			name, ok = extractTestName(line)
+		}
 		if !ok {
 			continue
 		}
@@ -94,6 +108,37 @@ func extractFailedTests(logText string) []string {
 
 func stripANSI(text string) string {
 	return ansiEscapePattern.ReplaceAllString(text, "")
+}
+
+func normalizeLogLine(raw string) string {
+	line := strings.TrimSpace(strings.TrimSuffix(stripANSI(raw), "\r"))
+	line = actionsTimestampPrefixRE.ReplaceAllString(line, "")
+	line = stripLogLevelPrefixes(line)
+	return strings.TrimSpace(line)
+}
+
+func normalizeTruncatedLogLine(raw string) string {
+	line := normalizeLogLine(raw)
+	for i := 0; i < 2; i++ {
+		next := stripTruncatedLogPrefixResidue(line)
+		next = actionsTimestampPrefixRE.ReplaceAllString(next, "")
+		next = stripLogLevelPrefixes(next)
+		next = strings.TrimSpace(next)
+		if next == line {
+			break
+		}
+		line = next
+	}
+	return line
+}
+
+func stripTruncatedLogPrefixResidue(line string) string {
+	for _, re := range []*regexp.Regexp{partialTimestampResidueRE, partialOSCResidueRE, partialCSIResidueRE} {
+		if loc := re.FindStringIndex(line); loc != nil {
+			return strings.TrimSpace(line[loc[1]:])
+		}
+	}
+	return line
 }
 
 func extractTestName(line string) (string, bool) {
@@ -117,45 +162,36 @@ func extractTestName(line string) (string, bool) {
 
 func goFailedTestName(line string) (string, bool) {
 	const marker = "--- FAIL:"
-	idx := strings.Index(line, marker)
-	if idx < 0 {
+	if !strings.HasPrefix(line, marker) {
 		return "", false
 	}
-	rest := strings.TrimSpace(line[idx+len(marker):])
-	fields := strings.Fields(rest)
-	if len(fields) == 0 || strings.HasPrefix(fields[0], "(") {
+	fields := strings.Fields(line[len(marker):])
+	if len(fields) == 0 {
 		return "", false
 	}
-	return fields[0], true
+	name := fields[0]
+	if strings.HasPrefix(name, "(") {
+		return "", false
+	}
+	return name, true
 }
 
 func jestFailedTestName(line string) (string, bool) {
-	markers := []string{"✕", "●"}
-	bestIndex := -1
-	bestMarker := ""
-	for _, marker := range markers {
-		idx := strings.Index(line, marker)
-		if idx >= 0 && (bestIndex < 0 || idx < bestIndex) {
-			bestIndex = idx
-			bestMarker = marker
+	for _, marker := range []string{"✕", "●", "×"} {
+		if !strings.HasPrefix(line, marker) {
+			continue
 		}
+		rest := strings.TrimSpace(line[len(marker):])
+		if rest == "" {
+			return "", false
+		}
+		rest = strings.TrimSpace(jestDurationRE.ReplaceAllString(rest, ""))
+		if rest == "" {
+			return "", false
+		}
+		return rest, true
 	}
-	if bestIndex < 0 && strings.HasPrefix(line, "×") {
-		bestIndex = 0
-		bestMarker = "×"
-	}
-	if bestIndex < 0 {
-		return "", false
-	}
-	rest := strings.TrimSpace(line[bestIndex+len(bestMarker):])
-	if rest == "" {
-		return "", false
-	}
-	rest = strings.TrimSpace(jestDurationRE.ReplaceAllString(rest, ""))
-	if rest == "" {
-		return "", false
-	}
-	return rest, true
+	return "", false
 }
 
 func failedLineTestName(line string) (string, bool) {
@@ -173,7 +209,11 @@ func failedLineTestName(line string) (string, bool) {
 		}
 	}
 	if rest, ok := cutTrailingToken(core, "FAILED"); ok {
-		rest = trimMavenElapsed(strings.TrimSpace(rest))
+		rest = strings.TrimSpace(rest)
+		if isTestSummaryLine(rest) || isShellEchoLine(core) {
+			return "", false
+		}
+		rest = trimMavenElapsed(rest)
 		if rest != "" {
 			return rest, true
 		}
@@ -181,19 +221,39 @@ func failedLineTestName(line string) (string, bool) {
 	return "", false
 }
 
+func isShellEchoLine(line string) bool {
+	if strings.Contains(line, "||") || strings.Contains(line, "&&") || strings.Contains(line, ";") {
+		return true
+	}
+	for _, field := range strings.Fields(line) {
+		if idx := strings.LastIndex(field, "/"); idx >= 0 {
+			field = field[idx+1:]
+		}
+		if field == "echo" {
+			return true
+		}
+	}
+	return false
+}
+
 func isGradleStatusLine(core string) bool {
-	return strings.HasPrefix(core, "> Task ") || core == "BUILD FAILED" || strings.HasPrefix(core, "BUILD FAILED ")
+	return strings.HasPrefix(core, "> Task ") ||
+		core == "BUILD FAILED" || strings.HasPrefix(core, "BUILD FAILED ") ||
+		core == "BUILD SUCCESSFUL" || strings.HasPrefix(core, "BUILD SUCCESSFUL ")
+}
+
+func isTestSummaryLine(line string) bool {
+	return testSummaryRE.MatchString(line)
 }
 
 func mavenFailureTestName(line string) (string, bool) {
 	const marker = "<<< FAILURE!"
-	idx := strings.Index(line, marker)
-	if idx < 0 {
+	if !strings.HasSuffix(line, marker) {
 		return "", false
 	}
-	prefix := strings.TrimSpace(line[:idx])
+	prefix := strings.TrimSpace(line[:len(line)-len(marker)])
 	prefix = stripLogLevelPrefixes(prefix)
-	if prefix == "" || strings.HasPrefix(prefix, "Tests run:") || strings.Contains(prefix, "Failures:") {
+	if prefix == "" || isTestSummaryLine(prefix) || isShellEchoLine(prefix) {
 		return "", false
 	}
 	prefix = trimMavenElapsed(prefix)
@@ -205,25 +265,17 @@ func mavenFailureTestName(line string) (string, bool) {
 
 func genericFailedTestName(line string) (string, bool) {
 	const marker = "FAIL:"
-	offset := 0
-	for {
-		idx := strings.Index(line[offset:], marker)
-		if idx < 0 {
-			return "", false
-		}
-		idx += offset
-		if idx == 0 || !isWordByte(line[idx-1]) {
-			rest := strings.TrimSpace(line[idx+len(marker):])
-			if cut := strings.Index(rest, " - "); cut >= 0 {
-				rest = strings.TrimSpace(rest[:cut])
-			}
-			if rest != "" {
-				return rest, true
-			}
-			return "", false
-		}
-		offset = idx + len(marker)
+	if !strings.HasPrefix(line, marker) {
+		return "", false
 	}
+	rest := strings.TrimSpace(line[len(marker):])
+	if cut := strings.Index(rest, " - "); cut >= 0 {
+		rest = strings.TrimSpace(rest[:cut])
+	}
+	if rest == "" {
+		return "", false
+	}
+	return rest, true
 }
 
 func stripLogLevelPrefixes(line string) string {
@@ -274,10 +326,6 @@ func trimMavenElapsed(text string) string {
 		return strings.TrimSpace(text[:idx])
 	}
 	return text
-}
-
-func isWordByte(b byte) bool {
-	return b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func buildFailureCheck(ctx context.Context, gh github.Client, in failedCheckInput) FailureCheck {

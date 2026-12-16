@@ -40,6 +40,16 @@ func TestExtractFailedTestsFormats(t *testing.T) {
 			want: []string{"vitest failure name"},
 		},
 		{
+			name: "vitest cross unparenthesized milliseconds",
+			log:  "   × vitest slow failure 12ms\n",
+			want: []string{"vitest slow failure"},
+		},
+		{
+			name: "vitest cross unparenthesized seconds",
+			log:  "   × vitest slower failure 1.5s\n",
+			want: []string{"vitest slower failure"},
+		},
+		{
 			name: "pytest failed",
 			log:  "FAILED tests/test_cache.py::test_eviction - AssertionError: assert 1 == 2\n",
 			want: []string{"tests/test_cache.py::test_eviction"},
@@ -68,6 +78,26 @@ func TestExtractFailedTestsFormats(t *testing.T) {
 			name: "generic fail reason",
 			log:  "FAIL: another generic - expected 1\n",
 			want: []string{"another generic"},
+		},
+		{
+			name: "go subtest apostrophe in name",
+			log:  "--- FAIL: TestParent/doesn't_retry (0.00s)\n",
+			want: []string{"TestParent/doesn't_retry"},
+		},
+		{
+			name: "go subtest double quote in name",
+			log:  "--- FAIL: TestParent/quoted\"name (0.00s)\n",
+			want: []string{"TestParent/quoted\"name"},
+		},
+		{
+			name: "generic fail double quoted name",
+			log:  "FAIL: \"quoted generic\"\n",
+			want: []string{"\"quoted generic\""},
+		},
+		{
+			name: "generic fail apostrophe in name",
+			log:  "FAIL: can't parse\n",
+			want: []string{"can't parse"},
 		},
 		{
 			name: "first seen order",
@@ -125,6 +155,36 @@ func TestExtractFailedTestsTailLimit(t *testing.T) {
 	exact := marker + strings.Repeat("x", evidenceLogTailBytes-len(marker))
 	got = extractFailedTests(exact)
 	evidenceAssertStrings(t, got, []string{"BoundaryTest"}, "marker at start of exact tail")
+
+	truncatedTailLog := func(prefix, firstLine string, cut int, extraLines ...string) string {
+		t.Helper()
+		content := firstLine + strings.Join(extraLines, "")
+		padLen := cut + evidenceLogTailBytes - len(prefix) - len(content)
+		if padLen < 1 {
+			t.Fatalf("tail construction padding = %d, want positive", padLen)
+		}
+		logText := prefix + content + strings.Repeat("x", padLen)
+		if len(logText) <= evidenceLogTailBytes {
+			t.Fatalf("log length = %d, want > %d", len(logText), evidenceLogTailBytes)
+		}
+		return logText
+	}
+
+	timestampPrefix := "2026-12-16T03:21:10.1234567Z "
+	got = extractFailedTests(truncatedTailLog(timestampPrefix, "--- FAIL: BoundaryTimestampTest (0.00s)\n", 5))
+	evidenceAssertStrings(t, got, []string{"BoundaryTimestampTest"}, "marker after truncated actions timestamp")
+
+	ansiPrefix := "\x1b[31m"
+	got = extractFailedTests(truncatedTailLog(ansiPrefix, "--- FAIL: BoundaryAnsiTest (0.00s)\n", 3, "  ✕ BoundaryFollowingTest (3 ms)\n"))
+	evidenceAssertStrings(t, got, []string{"BoundaryAnsiTest", "BoundaryFollowingTest"}, "marker after truncated ANSI escape with following line")
+
+	mixedPrefix := "2026-12-16T03:21:10.1234567Z \x1b[31m"
+	got = extractFailedTests(truncatedTailLog(mixedPrefix, "--- FAIL: BoundaryMixedTest (0.00s)\n", 5))
+	evidenceAssertStrings(t, got, []string{"BoundaryMixedTest"}, "marker after truncated actions timestamp and ANSI escape")
+
+	oscPrefix := "\x1b]8;;https://example.test\x07"
+	got = extractFailedTests(truncatedTailLog(oscPrefix, "--- FAIL: BoundaryOSCTest (0.00s)\n", 12))
+	evidenceAssertStrings(t, got, []string{"BoundaryOSCTest"}, "marker after truncated OSC escape")
 }
 
 // TestExtractFailedTestsDedupAndLimit checks first-occurrence deduplication and the 50-name cap.
@@ -196,6 +256,226 @@ func TestExtractFailedTestsGradleBuildStatus(t *testing.T) {
 	mixed := "> Task :app:test FAILED\ncom.example.CacheTest > testEvictsOldest FAILED\nBUILD FAILED\n"
 	got := extractFailedTests(mixed)
 	evidenceAssertStrings(t, got, []string{"com.example.CacheTest > testEvictsOldest"}, "gradle test among status lines")
+}
+
+// TestExtractFailedTestsActionsLogReproduction checks echoed workflow commands with GitHub Actions prefixes never become failed tests.
+func TestExtractFailedTestsActionsLogReproduction(t *testing.T) {
+	plain := strings.Join([]string{
+		`2026-12-16T03:21:10.1234567Z echo "--- FAIL: TestForcedFailure"`,
+		`2026-12-16T03:21:10.1234568Z echo "--- FAIL: TestRetryOnce"`,
+		`2026-12-16T03:21:10.1234569Z shell: /usr/bin/bash -e {0}`,
+		`2026-12-16T03:21:10.1234570Z --- FAIL: TestRetryOnce (0.01s)`,
+		`2026-12-16T03:21:10.1234571Z --- FAIL: TestRetryOnce (0.02s)`,
+	}, "\n") + "\n"
+	evidenceAssertStrings(t, extractFailedTests(plain), []string{"TestRetryOnce"}, "actions echo reproduction")
+
+	decorated := "\x1b[31m2026-12-16T03:21:10.1234567Z echo \"--- FAIL: TestForcedFailure\"\x1b[0m\r\n" +
+		"\x1b[33m2026-12-16T03:21:10.1234568Z echo \"--- FAIL: TestRetryOnce\"\x1b[0m\r\n" +
+		"\x1b[0m2026-12-16T03:21:10.1234569Z shell: /usr/bin/bash -e {0}\x1b[0m\r\n" +
+		"\x1b[32m2026-12-16T03:21:10.1234570Z --- FAIL: TestRetryOnce (0.01s)\x1b[0m\r\n"
+	evidenceAssertStrings(t, extractFailedTests(decorated), []string{"TestRetryOnce"}, "actions echo reproduction with ANSI and CRLF")
+}
+
+// TestExtractFailedTestsMarkerFamilies checks every marker family with Actions prefixes, ANSI decoration, and format-specific names.
+func TestExtractFailedTestsMarkerFamilies(t *testing.T) {
+	cases := []struct {
+		name string
+		log  string
+		want []string
+	}{
+		{
+			name: "go actions prefix",
+			log:  "2026-12-16T03:21:10.1234567Z --- FAIL: TestPrefixed (0.01s)\n",
+			want: []string{"TestPrefixed"},
+		},
+		{
+			name: "go actions prefix without fraction",
+			log:  "2026-12-16T03:21:10Z --- FAIL: TestNoFraction (0.01s)\n",
+			want: []string{"TestNoFraction"},
+		},
+		{
+			name: "go actions prefix ansi",
+			log:  "\x1b[31m2026-12-16T03:21:10Z \x1b[1m--- FAIL:\x1b[0m \x1b[1mTestAnsi\x1b[0m (0.00s)\x1b[0m\n",
+			want: []string{"TestAnsi"},
+		},
+		{
+			name: "go actions prefix subtest",
+			log:  "2026-12-16T03:21:10.1234567Z     --- FAIL: TestParent/child (0.00s)\n",
+			want: []string{"TestParent/child"},
+		},
+		{
+			name: "go actions prefix log level",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] --- FAIL: TestLevel (0.00s)\n",
+			want: []string{"TestLevel"},
+		},
+		{
+			name: "jest cross actions prefix",
+			log:  "2026-12-16T03:21:10.1234567Z   ✕ renders missing files (12 ms)\n",
+			want: []string{"renders missing files"},
+		},
+		{
+			name: "jest bullet actions prefix ansi and quotes",
+			log:  "\x1b[31m2026-12-16T03:21:10Z \x1b[1m● \x1b[0mcache › evicts \"old\" entry\x1b[0m\n",
+			want: []string{"cache › evicts \"old\" entry"},
+		},
+		{
+			name: "vitest cross actions prefix duration quotes",
+			log:  "2026-12-16T03:21:10.1234567Z    × vitest \"quoted\" failure (1.5 s)\n",
+			want: []string{"vitest \"quoted\" failure"},
+		},
+		{
+			name: "vitest cross actions prefix unparenthesized duration",
+			log:  "2026-12-16T03:21:10.1234567Z    × vitest \"quoted\" failure 12ms\n",
+			want: []string{"vitest \"quoted\" failure"},
+		},
+		{
+			name: "pytest actions prefix",
+			log:  "2026-12-16T03:21:10.1234567Z FAILED tests/test_cache.py::test_eviction - AssertionError: assert 1 == 2\n",
+			want: []string{"tests/test_cache.py::test_eviction"},
+		},
+		{
+			name: "pytest actions prefix ansi and quotes",
+			log:  "\x1b[31m2026-12-16T03:21:10Z \x1b[0mFAILED\x1b[1m tests/test_x.py::test_quote[\"a b\"]\x1b[0m - boom\n",
+			want: []string{"tests/test_x.py::test_quote[\"a b\"]"},
+		},
+		{
+			name: "gradle actions prefix",
+			log:  "2026-12-16T03:21:10.1234567Z com.example.CacheTest > testEvictsOldest FAILED\n",
+			want: []string{"com.example.CacheTest > testEvictsOldest"},
+		},
+		{
+			name: "gradle actions prefix ansi",
+			log:  "\x1b[31m2026-12-16T03:21:10Z com.example.CacheTest > testEvictsOldest FAILED\x1b[0m\n",
+			want: []string{"com.example.CacheTest > testEvictsOldest"},
+		},
+		{
+			name: "maven failed actions prefix level",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] com.example.CacheTest.testEvictsAll FAILED\n",
+			want: []string{"com.example.CacheTest.testEvictsAll"},
+		},
+		{
+			name: "maven failure marker actions prefix ansi",
+			log:  "\x1b[31m2026-12-16T03:21:10.1234567Z [ERROR] testEvictsOldest(com.example.CacheTest) Time elapsed: 0.01 s \x1b[1m<<< FAILURE!\x1b[0m\x1b[0m\n",
+			want: []string{"testEvictsOldest(com.example.CacheTest)"},
+		},
+		{
+			name: "maven failure marker name containing errors",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] testErrors: retries(com.example.CacheTest) Time elapsed: 0.01 s <<< FAILURE!\n",
+			want: []string{"testErrors: retries(com.example.CacheTest)"},
+		},
+		{
+			name: "maven failed name containing failures",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] com.example.CacheTest.testFailures: edge FAILED\n",
+			want: []string{"com.example.CacheTest.testFailures: edge"},
+		},
+		{
+			name: "gradle failed name containing errors",
+			log:  "2026-12-16T03:21:10.1234567Z com.example.Errors:Test > testErrors FAILED\n",
+			want: []string{"com.example.Errors:Test > testErrors"},
+		},
+		{
+			name: "generic fail actions prefix level",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] FAIL: generic prefixed - expected 1\n",
+			want: []string{"generic prefixed"},
+		},
+		{
+			name: "generic fail actions prefix ansi",
+			log:  "\x1b[31m2026-12-16T03:21:10Z \x1b[0m\x1b[1mFAIL:\x1b[0m ansi generic\n",
+			want: []string{"ansi generic"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractFailedTests(tc.log)
+			evidenceAssertStrings(t, got, tc.want, "extractFailedTests")
+		})
+	}
+}
+
+// TestExtractFailedTestsIgnoresNonTestLines checks echoed source, unanchored markers, and build summaries produce no test names.
+func TestExtractFailedTestsIgnoresNonTestLines(t *testing.T) {
+	cases := []struct {
+		name string
+		log  string
+	}{
+		{name: "echoed go", log: "2026-12-16T03:21:10.1234567Z echo \"--- FAIL: TestForcedFailure\"\n"},
+		{name: "echoed jest cross", log: "2026-12-16T03:21:10.1234567Z echo \"✕ echoed jest (1 ms)\"\n"},
+		{name: "echoed jest bullet", log: "2026-12-16T03:21:10.1234567Z echo \"● echoed bullet\"\n"},
+		{name: "echoed vitest", log: "2026-12-16T03:21:10.1234567Z echo \"× echoed vitest\"\n"},
+		{name: "echoed pytest", log: "2026-12-16T03:21:10.1234567Z echo \"FAILED tests/test_echo.py::test_echo - boom\"\n"},
+		{name: "echoed gradle", log: "2026-12-16T03:21:10.1234567Z echo com.example.CacheTest > testEcho FAILED\n"},
+		{name: "echoed maven marker", log: "2026-12-16T03:21:10.1234567Z make check || echo testEcho(com.example.CacheTest) Time elapsed: 0.01 s <<< FAILURE!\n"},
+		{name: "echoed trailing failed shell fallback", log: "2026-12-16T03:21:10.1234567Z make check || echo FAILED\n"},
+		{name: "echoed trailing failed bare echo", log: "2026-12-16T03:21:10.1234567Z echo FAILED\n"},
+		{name: "echoed maven failed", log: "2026-12-16T03:21:10.1234567Z echo com.example.CacheTest.testEcho FAILED\n"},
+		{name: "echoed generic", log: "2026-12-16T03:21:10.1234567Z echo \"FAIL: echoed generic\"\n"},
+		{name: "go marker inline", log: "prefix --- FAIL: TestInline (0.00s)\n"},
+		{name: "go empty name", log: "2026-12-16T03:21:10.1234567Z --- FAIL:\n"},
+		{name: "go duration only", log: "2026-12-16T03:21:10.1234567Z --- FAIL: (0.01s)\n"},
+		{name: "jest marker inline", log: "prefix ✕ jest inline\n"},
+		{name: "vitest marker inline", log: "prefix × vitest inline\n"},
+		{name: "generic xfail prefixed", log: "2026-12-16T03:21:10.1234567Z XFAIL: known issue\n"},
+		{name: "generic marker inline", log: "prefix FAIL: generic inline\n"},
+		{name: "gradle task status prefixed", log: "2026-12-16T03:21:10.1234567Z > Task :app:test FAILED\n"},
+		{name: "gradle build failed prefixed", log: "2026-12-16T03:21:10.1234567Z BUILD FAILED\n"},
+		{name: "gradle build failed duration", log: "2026-12-16T03:21:10.1234567Z BUILD FAILED in 3s\n"},
+		{name: "gradle build successful prefixed", log: "2026-12-16T03:21:10.1234567Z BUILD SUCCESSFUL\n"},
+		{name: "gradle build successful duration", log: "2026-12-16T03:21:10.1234567Z BUILD SUCCESSFUL in 2s\n"},
+		{
+			name: "maven tests run summary",
+			log:  "2026-12-16T03:21:10.1234567Z [ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.01 s <<< FAILURE!\n",
+		},
+		{
+			name: "maven failures summary",
+			log:  "2026-12-16T03:21:10.1234567Z Failures: 1, Errors: 0 <<< FAILURE!\n",
+		},
+		{
+			name: "maven errors summary",
+			log:  "2026-12-16T03:21:10.1234567Z Errors: 1 <<< FAILURE!\n",
+		},
+		{
+			name: "maven marker not at line end",
+			log:  "2026-12-16T03:21:10.1234567Z testEcho(com.example.CacheTest) Time elapsed: 0.01 s <<< FAILURE! - in com.example\n",
+		},
+		{name: "maven marker only", log: "2026-12-16T03:21:10.1234567Z <<< FAILURE!\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractFailedTests(tc.log)
+			if got == nil {
+				t.Fatalf("extractFailedTests returned nil, want empty non-nil slice")
+			}
+			if len(got) != 0 {
+				t.Errorf("extractFailedTests = %#v, want empty", got)
+			}
+		})
+	}
+}
+
+// TestExtractFailedTestsActionsDedupAndLimit checks Actions-prefixed markers keep first-seen deduplication and the 50-name cap.
+func TestExtractFailedTestsActionsDedupAndLimit(t *testing.T) {
+	log := strings.Join([]string{
+		"2026-12-16T03:21:10.1234567Z --- FAIL: TestA (0.00s)",
+		"2026-12-16T03:21:10.1234567Z   ✕ TestB (1 ms)",
+		"2026-12-16T03:21:10.1234567Z echo \"--- FAIL: TestA\"",
+		"2026-12-16T03:21:10.1234567Z --- FAIL: TestA (0.01s)",
+		"2026-12-16T03:21:10.1234567Z   ● TestB",
+		"2026-12-16T03:21:10.1234567Z FAILED TestC - boom",
+		"2026-12-16T03:21:10.1234567Z --- FAIL: TestA (0.02s)",
+	}, "\n")
+	evidenceAssertStrings(t, extractFailedTests(log), []string{"TestA", "TestB", "TestC"}, "actions deduplication")
+
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "2026-12-16T03:21:10.1234567Z --- FAIL: Test%02d (0.00s)\n", i)
+	}
+	got := extractFailedTests(b.String())
+	if len(got) != evidenceMaxTests {
+		t.Fatalf("extractFailedTests returned %d names, want %d", len(got), evidenceMaxTests)
+	}
+	if got[0] != "Test00" || got[evidenceMaxTests-1] != "Test49" {
+		t.Fatalf("extractFailedTests cap bounds = %q..%q, want Test00..Test49", got[0], got[evidenceMaxTests-1])
+	}
 }
 
 type evidenceLogGitHub struct {
