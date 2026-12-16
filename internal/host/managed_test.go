@@ -19,6 +19,7 @@ const (
 	managedGoldenLogsDir     = "/opt/merge-train/demo/.merge-train/logs"
 	managedGoldenBinary      = "/usr/local/bin/merge-train"
 	managedGoldenLabelPrefix = "com.merge-train"
+	managedGoldenHome        = "/home/operator"
 )
 
 func managedTestIdentifier(err error) string {
@@ -30,6 +31,18 @@ func managedTestIdentifier(err error) string {
 		return identified.identifier()
 	}
 	return ""
+}
+
+func managedTestAssertSystemdGolden(t *testing.T, home string, got []byte) {
+	t.Helper()
+	want, err := os.ReadFile(filepath.Join("testdata", "systemd.service.golden"))
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	normalized := bytes.ReplaceAll(got, []byte(home), []byte(managedGoldenHome))
+	if !bytes.Equal(normalized, want) {
+		t.Fatalf("systemd unit mismatch:\ngot:\n%s\nwant:\n%s", normalized, want)
+	}
 }
 
 func managedTestOptions(home, root string) managedConfigOptions {
@@ -136,13 +149,7 @@ func TestManagedSystemdGolden(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", res.File, err)
 	}
-	want, err := os.ReadFile(filepath.Join("testdata", "systemd.service.golden"))
-	if err != nil {
-		t.Fatalf("read golden: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("systemd unit mismatch:\ngot:\n%s\nwant:\n%s", got, want)
-	}
+	managedTestAssertSystemdGolden(t, home, got)
 	info, err := os.Stat(res.File)
 	if err != nil {
 		t.Fatalf("stat %s: %v", res.File, err)
@@ -386,6 +393,7 @@ func TestManagedRendersPathsWithSpaces(t *testing.T) {
 		for _, want := range []string{
 			wantExec + "\n",
 			"WorkingDirectory=" + root + "\n",
+			"EnvironmentFile=-" + filepath.Join(home, ".config", "merge-train", "github.env") + "\n",
 			"StandardOutput=append:" + filepath.Join(logsDir, "daemon.out.log") + "\n",
 			"StandardError=append:" + filepath.Join(logsDir, "daemon.err.log") + "\n",
 		} {
@@ -394,6 +402,92 @@ func TestManagedRendersPathsWithSpaces(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestManagedSystemdEnvironmentFileRendering checks that the generated unit renders the optional GitHub environment file path with raw EnvironmentFile semantics without creating it or writing token content.
+func TestManagedSystemdEnvironmentFileRendering(t *testing.T) {
+	t.Setenv("MERGE_TRAIN_GITHUB_TOKEN", "github-token-value")
+	base := t.TempDir()
+	cases := []struct {
+		name     string
+		homeName string
+		want     string
+	}{
+		{
+			name:     "plain",
+			homeName: "home",
+			want:     `EnvironmentFile=-<BASE>/home/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "space",
+			homeName: "home dir",
+			want:     `EnvironmentFile=-<BASE>/home dir/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "percent",
+			homeName: "home%p",
+			want:     `EnvironmentFile=-<BASE>/home%%p/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "dollar",
+			homeName: "home$q",
+			want:     `EnvironmentFile=-<BASE>/home$q/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "quotes",
+			homeName: `home "q" 's'`,
+			want:     `EnvironmentFile=-<BASE>/home "q" 's'/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "backslash",
+			homeName: `home \b`,
+			want:     `EnvironmentFile=-<BASE>/home \b/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "percent and dollar",
+			homeName: "home%p$q",
+			want:     `EnvironmentFile=-<BASE>/home%%p$q/.config/merge-train/github.env` + "\n",
+		},
+		{
+			name:     "combined",
+			homeName: `home %p$q "q" 's' \b`,
+			want:     `EnvironmentFile=-<BASE>/home %%p$q "q" 's' \b/.config/merge-train/github.env` + "\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := filepath.Join(base, tc.homeName)
+			res, err := writeManagedConfig(managedTestOptions(home, filepath.Join(home, "demo")))
+			if err != nil {
+				t.Fatalf("writeManagedConfig: %v", err)
+			}
+			content, err := os.ReadFile(res.File)
+			if err != nil {
+				t.Fatalf("read %s: %v", res.File, err)
+			}
+			text := string(content)
+			wantLine := strings.ReplaceAll(tc.want, "<BASE>", base)
+			if !strings.Contains(text, wantLine) {
+				t.Errorf("unit missing %q:\n%s", wantLine, text)
+			}
+			if got := strings.Count(text, "EnvironmentFile="); got != 1 {
+				t.Errorf("EnvironmentFile count = %d, want 1:\n%s", got, text)
+			}
+			for _, forbidden := range []string{"MERGE_TRAIN_GITHUB_TOKEN", "github-token-value"} {
+				if strings.Contains(text, forbidden) {
+					t.Errorf("unit contains %q:\n%s", forbidden, text)
+				}
+			}
+			for _, missing := range []string{
+				filepath.Join(home, ".config", "merge-train", "github.env"),
+				filepath.Join(home, ".config", "merge-train"),
+			} {
+				if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("stat %s error = %v, want ErrNotExist", missing, err)
+				}
+			}
+		})
+	}
 }
 
 // TestManagedReplacesExistingFileAtomically checks that rerunning replaces an existing unit with mode 0644 and no leftover temporary files.
@@ -423,13 +517,7 @@ func TestManagedReplacesExistingFileAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	want, err := os.ReadFile(filepath.Join("testdata", "systemd.service.golden"))
-	if err != nil {
-		t.Fatalf("read golden: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Fatalf("unit mismatch:\ngot:\n%s\nwant:\n%s", got, want)
-	}
+	managedTestAssertSystemdGolden(t, home, got)
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("stat %s: %v", path, err)

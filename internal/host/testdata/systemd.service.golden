@@ -5,6 +5,7 @@ Description=merge-train
 Type=simple
 WorkingDirectory=/opt/merge-train/demo
 ExecStart=/usr/local/bin/merge-train --project /opt/merge-train/demo --config /opt/merge-train/demo/.merge-train/config.yaml serve
+EnvironmentFile=-/home/operator/.config/merge-train/github.env
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:/opt/merge-train/demo/.merge-train/logs/daemon.out.log

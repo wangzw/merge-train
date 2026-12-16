@@ -69,7 +69,11 @@ func hostLifecycleExecStart(args []string) string {
 	return strings.Join(parts, " ")
 }
 
-func hostLifecycleExpectedSystemd(root, configPath, binary, logsDir string) string {
+func hostLifecycleEnvironmentFile(home string) string {
+	return "-" + hostLifecycleSystemdValue(filepath.Join(home, ".config", "merge-train", "github.env"))
+}
+
+func hostLifecycleExpectedSystemd(root, configPath, binary, logsDir, home string) string {
 	args := []string{binary, "--project", root, "--config", configPath, "serve"}
 	return fmt.Sprintf(`[Unit]
 Description=merge-train
@@ -78,6 +82,7 @@ Description=merge-train
 Type=simple
 WorkingDirectory=%s
 ExecStart=%s
+EnvironmentFile=%s
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:%s
@@ -88,6 +93,7 @@ WantedBy=default.target
 `,
 		hostLifecycleSystemdValue(root),
 		hostLifecycleExecStart(args),
+		hostLifecycleEnvironmentFile(home),
 		hostLifecycleSystemdValue(filepath.Join(logsDir, "daemon.out.log")),
 		hostLifecycleSystemdValue(filepath.Join(logsDir, "daemon.err.log")),
 	)
@@ -168,10 +174,25 @@ func TestHostDaemonManagedConfig(t *testing.T) {
 		unit := slug + ".service"
 		managed := filepath.Join(env.home, ".config", "systemd", "user", unit)
 		hostLifecycleRequireMode(t, managed, 0o644)
-		want := hostLifecycleExpectedSystemd(project, hostLifecycleConfigPath(project), filepath.Clean(env.binary), hostLifecycleLogsDir(project))
-		if got := string(hostLifecycleReadFile(t, managed)); got != want {
+		want := hostLifecycleExpectedSystemd(project, hostLifecycleConfigPath(project), filepath.Clean(env.binary), hostLifecycleLogsDir(project), env.home)
+		got := string(hostLifecycleReadFile(t, managed))
+		if got != want {
 			t.Errorf("systemd unit mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 		}
+		wantEnvFile := "EnvironmentFile=" + hostLifecycleEnvironmentFile(env.home) + "\n"
+		if !strings.Contains(got, wantEnvFile) {
+			t.Errorf("systemd unit missing optional environment file %q:\n%s", wantEnvFile, got)
+		}
+		if count := strings.Count(got, "EnvironmentFile=-"); count != 1 {
+			t.Errorf("optional EnvironmentFile count = %d, want 1:\n%s", count, got)
+		}
+		for _, forbidden := range []string{"MERGE_TRAIN_GITHUB_TOKEN", "host-lifecycle-token"} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("systemd unit contains %q:\n%s", forbidden, got)
+			}
+		}
+		hostLifecycleRequireMissing(t, filepath.Join(env.home, ".config", "merge-train"))
+		hostLifecycleRequireMissing(t, filepath.Join(env.home, ".config", "merge-train", "github.env"))
 		wantStdout := strings.Join([]string{
 			"systemctl --user daemon-reload",
 			"systemctl --user enable --now " + unit,
@@ -185,6 +206,40 @@ func TestHostDaemonManagedConfig(t *testing.T) {
 			t.Errorf("host.daemon = %q, want systemd", got)
 		}
 		hostLifecycleRequireMissing(t, hostLifecycleMCPPath(project))
+	})
+
+	t.Run("systemd environment file escaping", func(t *testing.T) {
+		env := newHostLifecycleEnv(t)
+		home := filepath.Join(env.baseDir, `home %p$q "q" \b`)
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			t.Fatalf("creating escaped home directory: %v", err)
+		}
+		env.home = home
+		project := env.initProject("demo-project")
+		port := hostLifecycleFreePort(t)
+		result := env.setup(project, nil, "--port", strconv.Itoa(port), "--daemon", "systemd", "--mcp=false")
+		hostLifecycleRequireSuccess(t, "setup --daemon systemd with escaped home", result)
+
+		slug := hostLifecycleSlug(project)
+		managed := filepath.Join(env.home, ".config", "systemd", "user", slug+".service")
+		hostLifecycleRequireMode(t, managed, 0o644)
+		want := hostLifecycleExpectedSystemd(project, hostLifecycleConfigPath(project), filepath.Clean(env.binary), hostLifecycleLogsDir(project), env.home)
+		got := string(hostLifecycleReadFile(t, managed))
+		if got != want {
+			t.Errorf("escaped-home systemd unit mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+		wantPath := env.baseDir + `/home %%p$q "q" \b/.config/merge-train/github.env`
+		wantEnvFile := "EnvironmentFile=-" + wantPath + "\n"
+		if !strings.Contains(got, wantEnvFile) {
+			t.Errorf("escaped-home systemd unit missing %q:\n%s", wantEnvFile, got)
+		}
+		for _, forbidden := range []string{"MERGE_TRAIN_GITHUB_TOKEN", "host-lifecycle-token"} {
+			if strings.Contains(got, forbidden) {
+				t.Errorf("escaped-home systemd unit contains %q:\n%s", forbidden, got)
+			}
+		}
+		hostLifecycleRequireMissing(t, filepath.Join(env.home, ".config", "merge-train"))
+		hostLifecycleRequireMissing(t, filepath.Join(env.home, ".config", "merge-train", "github.env"))
 	})
 
 	t.Run("launchd", func(t *testing.T) {

@@ -772,6 +772,7 @@ func TestSetupMCPFalseSkipsMCPConfigFileAndValidation(t *testing.T) {
 // TestSetupDaemonWritesManagedConfigAndPrintsCommands checks systemd, launchd and auto generate managed files and commands.
 func TestSetupDaemonWritesManagedConfigAndPrintsCommands(t *testing.T) {
 	t.Run("systemd", func(t *testing.T) {
+		t.Setenv("MERGE_TRAIN_GITHUB_TOKEN", "setup-token-value")
 		root := t.TempDir()
 		paths := setupTestPaths(root)
 		info := setupTestInfo(t)
@@ -797,6 +798,7 @@ func TestSetupDaemonWritesManagedConfigAndPrintsCommands(t *testing.T) {
 			"--project " + root,
 			"--config " + paths.Config,
 			"serve",
+			"EnvironmentFile=-" + filepath.Join(info.HomeDir, ".config", "merge-train", "github.env"),
 			"StandardOutput=append:" + filepath.Join(paths.Logs, "daemon.out.log"),
 			"StandardError=append:" + filepath.Join(paths.Logs, "daemon.err.log"),
 			"Restart=on-failure",
@@ -805,6 +807,15 @@ func TestSetupDaemonWritesManagedConfigAndPrintsCommands(t *testing.T) {
 			if !strings.Contains(content, fragment) {
 				t.Errorf("systemd unit missing %q:\n%s", fragment, content)
 			}
+		}
+		for _, forbidden := range []string{"MERGE_TRAIN_GITHUB_TOKEN", "setup-token-value"} {
+			if strings.Contains(content, forbidden) {
+				t.Errorf("systemd unit contains %q:\n%s", forbidden, content)
+			}
+		}
+		envFile := filepath.Join(info.HomeDir, ".config", "merge-train", "github.env")
+		if _, err := os.Stat(envFile); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s error = %v, want ErrNotExist", envFile, err)
 		}
 		cfg := setupTestConfig(t, paths.Config)
 		if cfg.Host.Daemon != daemon {
@@ -819,6 +830,73 @@ func TestSetupDaemonWritesManagedConfigAndPrintsCommands(t *testing.T) {
 		}
 		if strings.Index(result.Stdout, load) > strings.Index(result.Stdout, unload) {
 			t.Errorf("stdout prints unload before load:\n%s", result.Stdout)
+		}
+	})
+
+	t.Run("systemd special home path", func(t *testing.T) {
+		t.Setenv("MERGE_TRAIN_GITHUB_TOKEN", "special-token-value")
+		base := t.TempDir()
+		root := t.TempDir()
+		info := setupTestInfo(t)
+		info.HomeDir = filepath.Join(base, `home dir %p$q "q" 's' \b`)
+		daemon := "systemd"
+		result := setupTestRunSetup(t, root, setupOptions{Daemon: &daemon, MCP: false}, setupTestMissingGlobal(t), info)
+		if result.Error != "" {
+			t.Fatalf("setup error = %s", result.Error)
+		}
+		managedPath := filepath.Join(info.HomeDir, ".config", "systemd", "user", managedSlug(root)+".service")
+		content := strings.ReplaceAll(string(hostCfgTestReadFile(t, managedPath)), base, "<BASE>")
+		want := `EnvironmentFile=-<BASE>/home dir %%p$q "q" 's' \b/.config/merge-train/github.env` + "\n"
+		if !strings.Contains(content, want) {
+			t.Errorf("systemd unit missing %q:\n%s", want, content)
+		}
+		for _, forbidden := range []string{"MERGE_TRAIN_GITHUB_TOKEN", "special-token-value"} {
+			if strings.Contains(content, forbidden) {
+				t.Errorf("systemd unit contains %q:\n%s", forbidden, content)
+			}
+		}
+		for _, missing := range []string{
+			filepath.Join(info.HomeDir, ".config", "merge-train"),
+			filepath.Join(info.HomeDir, ".config", "merge-train", "github.env"),
+		} {
+			if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s stat error = %v, want ErrNotExist", missing, err)
+			}
+		}
+	})
+
+	t.Run("systemd keeps existing env file", func(t *testing.T) {
+		root := t.TempDir()
+		info := setupTestInfo(t)
+		envDir := filepath.Join(info.HomeDir, ".config", "merge-train")
+		if err := os.MkdirAll(envDir, 0o755); err != nil {
+			t.Fatalf("mkdir env dir: %v", err)
+		}
+		envFile := filepath.Join(envDir, "github.env")
+		envContent := []byte("MERGE_TRAIN_GITHUB_TOKEN=existing-secret\n")
+		if err := os.WriteFile(envFile, envContent, 0o600); err != nil {
+			t.Fatalf("write env file: %v", err)
+		}
+		daemon := "systemd"
+		result := setupTestRunSetup(t, root, setupOptions{Daemon: &daemon, MCP: false}, setupTestMissingGlobal(t), info)
+		if result.Error != "" {
+			t.Fatalf("setup error = %s", result.Error)
+		}
+		got := hostCfgTestReadFile(t, envFile)
+		if !bytes.Equal(got, envContent) {
+			t.Errorf("github.env = %q, want unchanged %q", got, envContent)
+		}
+		entry, err := os.Stat(envFile)
+		if err != nil {
+			t.Fatalf("stat env file: %v", err)
+		}
+		if entry.Mode().Perm() != 0o600 {
+			t.Errorf("github.env mode = %o, want 0600", entry.Mode().Perm())
+		}
+		managedPath := filepath.Join(info.HomeDir, ".config", "systemd", "user", managedSlug(root)+".service")
+		content := string(hostCfgTestReadFile(t, managedPath))
+		if strings.Contains(content, "existing-secret") {
+			t.Errorf("systemd unit contains env file content:\n%s", content)
 		}
 	})
 

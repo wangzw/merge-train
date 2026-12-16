@@ -70,6 +70,7 @@ type managedLaunchdData struct {
 type managedSystemdData struct {
 	WorkingDirectory string
 	ExecStart        string
+	EnvironmentFile  string
 	StandardOutput   string
 	StandardError    string
 }
@@ -112,6 +113,7 @@ Description=merge-train
 Type=simple
 WorkingDirectory={{ .WorkingDirectory }}
 ExecStart={{ .ExecStart }}
+EnvironmentFile={{ .EnvironmentFile }}
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:{{ .StandardOutput }}
@@ -176,6 +178,10 @@ func managedSlug(root string) string {
 
 func managedSystemdValue(value string) string {
 	return strings.ReplaceAll(value, "%", "%%")
+}
+
+func managedSystemdEnvironmentFile(homeDir string) string {
+	return "-" + managedSystemdValue(filepath.Join(homeDir, ".config", "merge-train", "github.env"))
 }
 
 func managedExecStart(args []string) string {
@@ -262,6 +268,7 @@ func writeManagedConfig(opts managedConfigOptions) (managedConfigResult, error) 
 		content, err := renderManagedSystemd(managedSystemdData{
 			WorkingDirectory: managedSystemdValue(opts.ProjectRoot),
 			ExecStart:        managedExecStart(args),
+			EnvironmentFile:  managedSystemdEnvironmentFile(opts.HomeDir),
 			StandardOutput:   managedSystemdValue(outLog),
 			StandardError:    managedSystemdValue(errLog),
 		})

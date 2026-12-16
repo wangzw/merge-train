@@ -640,7 +640,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		}
 		newUnit := filepath.Join(env.home, ".config", "systemd", "user", newSlug+".service")
 		hostLifecycleRequireMode(t, newUnit, 0o644)
-		wantUnit := hostLifecycleExpectedSystemd(newProject, newConfigPath, filepath.Clean(env.binary), hostLifecycleLogsDir(newProject))
+		wantUnit := hostLifecycleExpectedSystemd(newProject, newConfigPath, filepath.Clean(env.binary), hostLifecycleLogsDir(newProject), env.home)
 		if got := string(l3ptReadFile(t, newUnit)); got != wantUnit {
 			t.Fatalf("relocated systemd unit mismatch:\ngot:\n%s\nwant:\n%s", got, wantUnit)
 		}
