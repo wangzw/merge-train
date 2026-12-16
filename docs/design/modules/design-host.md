@@ -14,7 +14,7 @@
 
 - 解析命令行：speed 命令树提供根分组节点与 `serve`、`setup`、`migrate`、`version` 这些 Client 动词及帮助与补全，宿主在 ClientAction 内读取 `--project`、`--config`，把项目根解析为绝对路径并切换工作目录；`version` 不要求项目。结果：后续步骤拿到确定的项目根与配置路径（REQ-operations-001）。
 - 建立运行目录与单例锁：创建 `.merge-train/` 下的日志、备份、临时与 worktree 目录，取得 `daemon.lock` 的排他文件锁。结果：同一项目同时只有一个 `serve`、`migrate` 或 `setup` 在运行（REQ-operations-002、REQ-operations-003）。
-- 生成或校验项目配置：`setup` 在配置缺失时按模板生成，分配回环端口，写运行目录的 `.gitignore`；配置存在时校验并保留，`--force` 整份重写，其余开关只改对应键。
+- 生成或校验项目配置：`setup` 在配置缺失时按模板生成，从项目根的 `origin` remote 推导 `github.owner` 与 `github.repo`，无法推导时使用占位值 `example` 与 `project`，分配回环端口，写运行目录的 `.gitignore`；配置存在时校验并保留，不从 remote 推导，`--force` 整份重写并按同一规则推导这两项，其余开关只改对应键。
 - 校验宿主约束：监听地址只允许回环，端口非零，HTTP 排空时限大于 `train.events` 的 30 秒长轮询上限，监听写出时限为 `0s`，`mcp.max-result-bytes` 不小于 1 MiB 且 `mcp.max-event-bytes` 不小于 256 KiB，固定端点与 MCP 服务器存在且前缀覆盖必需路由，MCP 路径落在其端点前缀内，端点引用存在，`github.owner` 与 `github.repo` 必填，数据库定位符必须指向运行目录内的 `state.db`，日志文件落在运行目录内，托管类型受支持。结果：不满足时在装配之前失败，不打开端口（REQ-operations-006）。写出时限为 `0s` 是 `train.watch` 长连接的前提。
 - 装配并驱动模块：`serve` 纳入 config、log、db.sqlite、http、ops、mcp、observability、observe 与 train，创建进程内指标记录器并交给 train 与 observe，train 构造 github 客户端时传入记录接口，驱动到 `Serve`；`migrate` 与 `setup` 纳入 log、db.sqlite，静态纳入 train，驱动到 `Migrate`。
 - 备份与迁移：按迁移集指纹决定是否在迁移前备份 `state.db`，保留有限份数；迁移由 speed 的 db 模块执行，宿主决定备份时机、迁移命令与失败后的报告（REQ-operations-003、REQ-operations-007）。
@@ -75,9 +75,9 @@
 | `--daemon KIND` | 已有配置的 `host.daemon`，新建配置时取全局配置的 `host.daemon` | `none`、`auto`、`launchd` 或 `systemd`。`auto` 在 macOS 选 launchd，在 Linux 选 systemd，其他系统退回 `none`。 |
 | `--mcp BOOL` | `true` | 是否写入或更新 `.mcp.json`。 |
 | `--client-name NAME` | 已有配置的 `host.mcp-client-name`，新建配置时取全局配置的 `host.mcp-client-name` | `.mcp.json` 中本服务的键名。 |
-| `--force` | 关闭 | 按模板重新生成项目配置并覆盖已有值；`.mcp.json` 始终按合并规则更新，不需要这个开关。 |
+| `--force` | 关闭 | 按模板重新生成项目配置并覆盖已有值，从项目根的 `origin` remote 重新推导 `github.owner` 与 `github.repo`；`.mcp.json` 始终按合并规则更新，不需要这个开关。 |
 
-宿主参数接受 `--flag VALUE` 与 `--flag=VALUE` 两种写法，重复给出时最后一个值生效。`--port`、`--daemon` 与 `--client-name` 只更新项目配置里对应的键，其他键保持不变；`--force` 才按模板整份重写。
+宿主参数接受 `--flag VALUE` 与 `--flag=VALUE` 两种写法，重复给出时最后一个值生效。对已有项目配置，`--port`、`--daemon` 与 `--client-name` 只更新对应的键，`github.owner` 与 `github.repo` 不被推导或改写；`--force` 才按模板整份重写并重新推导这两项。
 
 退出码：`0` 表示成功；`1` 表示启动或运行失败；`2` 表示参数、配置或 `setup` 的输入不合法；`130` 表示第二次收到停止信号后立即退出。命令行用法错误不带错误标识；其余宿主编排错误带错误与失败语义表中的标识。
 
@@ -121,8 +121,8 @@
 | `mcp.servers.train.path` | `/mcp/train` | MCP 服务器的路由路径。 |
 | `db.sqlite.dsn` | 必填，解析后等于 `<运行目录>/state.db` | SQLite 连接定位符。备份与恢复固定针对 `state.db`，其他路径视为配置错误。 |
 | `log.*` | 文件输出落在 `.merge-train/logs/` 内 | speed log 的级别、目的地、格式与轮转参数。 |
-| `github.owner` | 必填 | GitHub 仓库所有者；train 构造 github 客户端时读取。 |
-| `github.repo` | 必填 | GitHub 仓库名；train 构造 github 客户端时读取。 |
+| `github.owner` | 必填，模板占位值 `example` | GitHub 仓库所有者；`setup` 生成或 `--force` 重写配置时从 `origin` remote 推导；train 构造 github 客户端时读取。 |
+| `github.repo` | 必填，模板占位值 `project` | GitHub 仓库名；`setup` 生成或 `--force` 重写配置时从 `origin` remote 推导；train 构造 github 客户端时读取。 |
 | `github.base-url` | `https://api.github.com` | GitHub REST 根地址；train 读取并构造客户端。生产保持默认，sandbox 端到端测试指向 fake。 |
 | `observability.*` | 由 speed observability 判定 | OpenTelemetry 导出配置；缺省时模块不导出，指标端点仍由 observe 提供。 |
 | `observe.*` | 由 observe 模块判定 | `train-endpoint`、`page-size`、`report-window`、`metrics` 与 `metrics-timeout`；键与校验规则见 [observe 模块](design-observe.md) 的配置一节。 |
@@ -186,6 +186,16 @@ train:
   poll-interval: 20s
   failure-timeout: 30m
 ```
+
+项目配置模板中的 `github.owner: example` 与 `github.repo: project` 是占位值，`github.base-url` 保持 `https://api.github.com`。`setup` 生成缺失的项目配置或以 `--force` 重写项目配置时，从项目根的 `origin` remote URL 推导 `github.owner` 与 `github.repo`；推导只读取本地 git 配置，不访问网络，不调用 `gh`，也不依赖当前工作目录。只使用名为 `origin` 的 remote；该 remote 缺失、读取失败或没有 URL 时，视为没有可用的 remote。识别成功时，把 URL 路径中的仓库所有者与仓库名写入这两个键，URL 中的用户名、凭据或 token 不写入配置或日志。主机名 `github.com` 按大小写不敏感比较，支持以下 URL 形式，方括号部分可选：
+
+- `https://[userinfo@]github.com/<owner>/<repo>[.git]` 与 `http://[userinfo@]github.com/<owner>/<repo>[.git]`，路径首尾斜杠规范化；
+- `ssh://[user@]github.com[:port]/<owner>/<repo>[.git]` 与 `git://github.com/<owner>/<repo>[.git]`；
+- SCP 风格的 `[user@]github.com:<owner>/<repo>[.git]`，典型形式为 `git@github.com:<owner>/<repo>.git`。
+
+去掉可选的 `.git` 后缀并规范化路径后，路径必须恰好包含两段非空部分：第一段为 `github.owner`，第二段为 `github.repo`。空段、`.`、`..`、多余路径段、含空白的值、不能安全写成配置标量的值、带查询串或片段的 URL、非 `github.com` 主机与无法解析的 URL 都视为无法推导。无法推导时，`github.owner` 与 `github.repo` 使用模板占位值 `example` 与 `project`，`setup` 仍以退出码 `0` 成功，不产生错误标识，也不新增标准输出或标准错误。推导对 YAML 与 JSON 项目配置都生效，写入值按对应格式安全编码，不改变其他配置项。
+
+已有项目配置且未给 `--force` 时，`setup` 不从 `origin` 推导，也不改写 `github.owner` 与 `github.repo`，其值保持不变；没有键需要更新时配置文件保持原字节，给出 `--port`、`--daemon` 或 `--client-name` 时只更新对应键，其他键与注释保留。`--force` 按模板整份重写，端口、`host.daemon` 与 `host.mcp-client-name` 按现有优先级取值，`github.owner` 与 `github.repo` 使用本次推导结果或模板占位值。
 
 项目配置里的相对路径都以项目根为基准。数据库定位符解析后的文件必须在运行目录内；日志的文件输出必须在 `.merge-train/logs/` 内。两个约束把运行文件留在项目内。
 
@@ -423,9 +433,9 @@ type runtimePaths struct {
 
 ### 走查
 
-初始状态：`/work/demo` 是 git 工作树，没有 `.merge-train/`；`~/.config/merge-train/config.yaml` 不存在；端口 41731 空闲。
+初始状态：`/work/demo` 是 git 工作树，`origin` remote 指向 `https://github.com/acme/demo.git`，没有 `.merge-train/`；`~/.config/merge-train/config.yaml` 不存在；端口 41731 空闲。
 
-1. 执行 `merge-train --project /work/demo setup`。宿主解析项目根，切换工作目录，创建 `.merge-train/` 与 `logs/`、`backups/`、`tmp/`、`worktrees/`，取得 `daemon.lock`。项目配置缺失，宿主从模板生成配置，用端口区间分配 41731，写入 `127.0.0.1:41731` 与 `drain-timeout: 40s`，并写 `.gitignore`。
+1. 执行 `merge-train --project /work/demo setup`。宿主解析项目根，切换工作目录，创建 `.merge-train/` 与 `logs/`、`backups/`、`tmp/`、`worktrees/`，取得 `daemon.lock`。项目配置缺失，宿主从模板生成配置，从 `origin` 推导并写入 `github.owner: acme` 与 `github.repo: demo`，用端口区间分配 41731，写入 `127.0.0.1:41731` 与 `drain-timeout: 40s`，并写 `.gitignore`。
 2. 数据库不存在，跳过备份。驱动到 `Migrate`，db 模块建立 `db_migrations` 记录表与 `train` 的七张表，宿主的 `Migrate` 回调在迁移成功后写入 `schema.fingerprint`。驱动返回后，宿主合并 `.mcp.json`，按 `--daemon none` 不写托管配置，释放锁。持久结果是 `config.yaml`、`state.db`、`schema.fingerprint` 与 `.mcp.json`。
 3. 执行 `merge-train --project /work/demo serve`。宿主取得锁并写入记录，读取配置，计算迁移集指纹，与 `schema.fingerprint` 相同，跳过备份。驱动到 `Serve`，HTTP 绑定 `127.0.0.1:41731`，`train` 启动，`/ready` 返回 200。宿主写入 `runtime.json`。
 4. 收到 `SIGTERM`。上下文取消，`serve` 的动作返回；HTTP 入口的 `Stop` 关闭监听并等待在途请求排空；`train` 随后收到 `Stop`；db 模块的 `Close` 关闭连接；log 模块的 `Close` 刷新缓冲。驱动返回后，宿主删除 `runtime.json` 并释放锁。
@@ -436,7 +446,7 @@ type runtimePaths struct {
 1. 解析命令行：命令树选定动词并解码 `--project`、`--config`。`version` 直接打印并退出，不解析项目根。其他动词由宿主在 ClientAction 中把项目根解析为绝对路径，用 git 工作树顶校正；不在工作树内时报 `not-a-project`。
 2. 切换工作目录到项目根，把配置路径解析为绝对路径。只确保运行目录存在并打开 `daemon.lock`；不创建其他子目录，也不写 `.gitignore` 或其他文件。
 3. 取得 `daemon.lock` 的排他锁。锁已占用时报 `lock-held`，读出占用者的 `pid`、`started_at` 与已有时的 `address`，不改写任何文件；取得锁后先写入初始持有者记录（`pid`、`project`、`started_at`、`version`），再创建日志、备份、临时与 worktree 子目录，删除上一次崩溃残留的 `runtime.json`，写入 `.gitignore`。读到配置后再在原文件描述符上原地更新持有者记录的 `address` 与 `config`。
-4. `setup` 的配置生成在宿主调用 `config.Load` 之前完成：配置缺失时读取全局配置、按模板生成项目配置并分配端口，生成的配置随即作为本次驱动的项目配置；配置存在时校验并保留，`--port`、`--daemon` 与 `--client-name` 只更新对应键，`--force` 才整份重写。`serve` 与 `migrate` 读取项目配置，配置缺失时报 `config-error` 并提示运行 `setup`。
+4. `setup` 的配置生成在宿主调用 `config.Load` 之前完成：配置缺失时读取全局配置，按模板生成项目配置，从项目根的 `origin` remote 推导 `github.owner` 与 `github.repo`，并分配端口，生成的配置随即作为本次驱动的项目配置；配置存在时校验并保留，不从 remote 推导，`--port`、`--daemon` 与 `--client-name` 只更新对应键，`--force` 才整份重写并重新推导这两项。推导与占位值规则见配置一节。`serve` 与 `migrate` 读取项目配置，配置缺失时报 `config-error` 并提示运行 `setup`。
 5. 校验宿主约束。失败时报 `config-error`，指出键路径与原值。
 6. 计算迁移集指纹。`state.db` 存在且指纹与文件不同，或指纹文件缺失时，备份数据库；备份失败中止启动。
 7. 发起驱动。`serve` 推进到 `Serve`，`migrate` 与 `setup` 推进到 `Migrate`。

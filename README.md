@@ -39,7 +39,7 @@ export MERGE_TRAIN_GITHUB_TOKEN=...
 /path/to/merge-train --project /path/to/project setup --daemon none
 ```
 
-`setup` creates the `<project root>/.merge-train/` runtime directory and a project configuration template, allocates a loopback port, writes the MCP entry in `.mcp.json`, and generates managed configuration when requested. Set `github.owner`, `github.repo`, `train.default-target` and `train.allowed-targets` in `.merge-train/config.yaml` (and other project settings as needed), then start the service:
+`setup` creates the `<project root>/.merge-train/` runtime directory and a project configuration, allocates a loopback port, writes the MCP entry in `.mcp.json`, and generates managed configuration when requested. When it creates the project configuration or rewrites it with `--force`, `setup` derives `github.owner` and `github.repo` from the project's GitHub `origin` remote; if no usable GitHub `origin` remote exists, the generated file keeps the template placeholders `example` and `project`, which require manual editing. Without `--force`, an existing project configuration is preserved byte-for-byte when no key needs updating; `--port`, `--daemon` and `--client-name` update only their corresponding keys, and `github.owner` and `github.repo` are neither derived nor changed. `--force` rewrites the file from the template. Set `train.default-target` and `train.allowed-targets` in `.merge-train/config.yaml`, edit `github.owner`, `github.repo` and other project settings as needed, then start the service:
 
 ```sh
 /path/to/merge-train --project /path/to/project serve
@@ -63,6 +63,8 @@ export MERGE_TRAIN_GITHUB_TOKEN=...
 ## Configuration
 
 The project configuration is read from `.merge-train/config.yaml` by default, or from the path given by `--config` or `MERGE_TRAIN_CONFIG`. `setup` also reads the global configuration from `MERGE_TRAIN_GLOBAL_CONFIG`, `$XDG_CONFIG_HOME/merge-train/config.yaml`, or `~/.config/merge-train/config.yaml`, in that order, to obtain default port ranges, backup counts and daemon settings.
+
+`setup` reads the project's `origin` remote from the local git configuration without network access when it generates a missing project configuration or rewrites one with `--force`. For a supported GitHub `origin` URL, including HTTPS, HTTP, SSH, `git://` and SCP-like remotes, `setup` fills `github.owner` and `github.repo` from the repository path and keeps `github.base-url` at `https://api.github.com`; URL credentials are not written to the configuration. If no usable GitHub `origin` remote exists, the generated configuration keeps the template placeholders `example` and `project`, which require manual editing. Without `--force`, an existing project configuration is preserved byte-for-byte when no key needs updating; `--port`, `--daemon` and `--client-name` update only their corresponding keys, and `github.owner` and `github.repo` are neither derived nor changed. `--force` rewrites the file from the template.
 
 Configuration keys use kebab-case. Runtime files live under `<project root>/.merge-train/`, including `state.db`, `daemon.lock`, `runtime.json`, `logs/` and `backups/`; database and log paths must stay inside that runtime directory. See the [host module design](docs/design/modules/design-host.md) for the full configuration reference and validation rules.
 
