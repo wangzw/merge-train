@@ -83,7 +83,9 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 
 ### `train.status`
 
-`GET /api/v1/trains/{target}/status`。返回一个 target 在最近一次 tick 时的快照。请求只有路径参数 `target`，没有 body。服务启动时为 `default-target` 建立记录；远端 head 在首次 tick 或请求读取，分支不存在时记录存在但查询返回 `not-found`，不阻塞启动。其他 target 在第一次 `train.status`、`train.submit` 或 `train.watch` 时，如果匹配 `allowed-targets` 且远端分支存在，建立记录并读取 target head；不匹配返回 `invalid-request`，远端不存在返回 `not-found`。已注册 target 数达到 `train.max-targets` 时，新 target 返回 `conflict` 并带 `max_targets`，已有 target 继续使用。
+`GET /api/v1/trains/{target}/status`。返回一个 target 的当前快照。请求只有路径参数 `target`，没有 body。服务启动时为 `default-target` 建立记录；远端 head 在首次 tick 或请求读取，分支不存在时记录存在但查询返回 `not-found`，不阻塞启动。其他 target 在第一次 `train.status`、`train.submit` 或 `train.watch` 时，如果匹配 `allowed-targets` 且远端分支存在，建立记录并读取 target head；不匹配返回 `invalid-request`，远端不存在返回 `not-found`。已注册 target 数达到 `train.max-targets` 时，新 target 返回 `conflict` 并带 `max_targets`，已有 target 继续使用。
+
+对已登记且有效的 target，`train.status` 不经过 target actor，在一个只读 SQLite 事务里读取 target 行、未落地合并段以及失败证据、保护详情、待完成检查与断枝等运行期数据。事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。target 的登记、恢复与有效性校验仍由 `actorFor` 完成；未登记、失效或没有基线的 target 可能因此访问 GitHub。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。
 
 远端 target 分支在运行中消失时，tick 写入 `targets.invalid_at`、关闭该 target 的全部 watcher、作废所有未落地合并段（`reason=target_missing`）、停止调度并经 pending actions 取消关联运行与关闭 check request，追加 `target_missing` 事件（payload 含 `target`、`last_head`、`voided_segments`），释放全部资源预约。失效期间 `status`、`submit`、`watch` 返回 `not-found`；之后若远端分支重新出现，这些入口先查 `BranchHead`，存在时清除 `invalid_at` 并重新读取 head，恢复参与调度。
 
@@ -198,6 +200,10 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 `next_base` 是会话构建下一个合并段时使用的 `base`。`segments` 只列未落地的合并段，已落地与已作废的记录用 `train.report` 查询。合并段是 `base..head` 的线性区间，可以包含多个提交和多个工作分支；具体提交不展开，需要时用 `git log base..head` 查看。`resources` 是调度参考，不是提交许可；提交时服务按当时的资源与容量重新判定。`failure` 给出失败证据，调用方据此选择 `train.retry`、`train.accept` 或 `train.cancel`。
 
 快照来自 SQLite，不是实时的 GitHub 查询。GitHub 不可达时仍返回上次轮询的结果。`observed_at` 是快照里的 target head 最近一次从 GitHub 记录下来的时间，由周期 tick、sync 与落地更新，提交校验也会读 GitHub，但不更新它；它不是本次查询的时间，可能早于本次调用，也可能早于同一应答里合并段的 `accepted_at`。查询不锁下一基点，提交时服务会再次校验；下一基点在查询后前进是正常情况，提交返回 409 并给出新的 `next_base`。
+
+同一个应答中的未落地合并段、`next_base`、`broken`、`paused` 与 `cursor` 来自同一个事务快照，`next_base` 与列出的最后一个未落地合并段的 `head` 一致；队列为空时 `next_base` 是 `last_landed_head`，通常等于 `target_head`。一次 `train.status` 可能读到 tick 尚未全部提交时的持久化状态，例如 `observed_at` 已更新时，某个合并段的状态仍反映上一轮 tick；单个应答内部一致。
+
+`train.submit`、`train.cancel`、`train.retry`、`train.accept`、`train.pause` 与 `train.resume` 都在事务提交后才返回；在任一操作返回之后发起的 `train.status` 一定能看到它写入的结果。
 
 ### `train.submit`
 
@@ -787,12 +793,15 @@ stateDiagram-v2
 ```mermaid
 sequenceDiagram
     participant S as 会话
+    participant O as train operation
     participant A as target actor
     participant G as 项目 git
     participant GH as GitHub
     participant DB as SQLite
-    S->>A: train.status(target)
-    A-->>S: target_head, next_base, segments
+    S->>O: train.status(target)
+    O->>DB: 只读事务读快照
+    DB-->>O: target_head, next_base, segments
+    O-->>S: target_head, next_base, segments
     S->>G: 从 next_base 构建合并段，rebase 工作分支
     S->>GH: push 合并段分支
     S->>A: train.submit(base, head, branch)
@@ -809,7 +818,7 @@ sequenceDiagram
     A->>DB: segments(landed)，事件
 ```
 
-会话构建合并段与服务检查是两段独立的路径。服务在构建与检查阶段只读取合并段分支做校验，不修改它；合并段落地后删除分支。更新 target 只发生在检查通过且前序合并段全部落地之后。
+会话构建合并段与服务检查是两段独立的路径；会话经服务端的 `train.status` operation 读取 SQLite 快照，不经过 target actor。服务在构建与检查阶段只读取合并段分支做校验，不修改它；合并段落地后删除分支。更新 target 只发生在检查通过且前序合并段全部落地之后。
 
 ## 核心数据结构
 
@@ -1026,11 +1035,13 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 
 ## 并发与事务边界
 
-每个 target 一个 actor，actor 持有该 target 的邮箱与内存快照。轮询结果、operation 请求与内部定时器都作为消息进入邮箱，actor 串行处理。会话在 actor 之外构建合并段，提交时由 actor 串行校验与接收；下一基点的读取、比较与更新在同一个消息里完成。
+每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。轮询结果、写 operation 请求与内部定时器都作为消息进入邮箱，actor 串行处理。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。只有 `train.status` 使用只读 SQLite 事务：已登记且有效的 target 调用时，在一个以 `BEGIN DEFERRED` 开启的只读事务里读取 target 行、未落地合并段与运行期数据，不获取写锁。`train.report` 直接读 SQLite，其事务目前用默认事务方式开启，会获取写锁，写锁被占用时需要等待；`train.events` 直接读 SQLite，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。target 的登记、恢复与有效性校验仍走 actor，可能访问 GitHub。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段，提交时由 actor 串行校验与接收；下一基点的读取、比较与更新在同一个消息里完成。
+
+同一个 `train.status` 应答的未落地合并段、`next_base`、`broken`、`paused` 与 `cursor` 来自同一事务快照，`next_base` 与列出的最后一个未落地合并段的 `head` 一致；队列为空时是 `last_landed_head`，通常等于 `target_head`。应答可能反映 tick 尚未全部提交时的状态，例如 `observed_at` 已更新时，某个合并段仍处于上一轮 tick 的状态，但单个应答内部一致。`train.submit`、`train.cancel`、`train.retry`、`train.accept`、`train.pause` 与 `train.resume` 都在事务提交后才返回，之后发起的 `train.status` 一定能看到结果。
 
 状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
 
-服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化，读操作不阻塞。保留期清理由项目级维护循环在同一数据库上分批执行。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
+服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中只有 `train.status` 的只读事务不获取写锁，`train.report` 的事务目前会获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
 
 ## 实现状态
 

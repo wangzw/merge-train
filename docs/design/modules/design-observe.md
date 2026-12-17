@@ -6,7 +6,7 @@ observe 是 merge-train 服务内的只读观察面，代码目录为 `internal/
 
 ## 核心概念
 
-本模块围绕只读投影组织。合并火车、合并段、下一基点、作废、失败动作与断枝按[术语表](../../glossary.md)的定义使用。train 的 SQLite 与 target actor 持有合并火车状态，observe 不复制这份状态；每次请求只经 train 的 GET operation 读取当前快照、事件或报告，再按消费者需要重新组织。投影不增加状态读取路径，也不产生新的写路径。
+本模块围绕只读投影组织。合并火车、合并段、下一基点、作废、失败动作与断枝按[术语表](../../glossary.md)的定义使用。train 的 SQLite 持有合并火车状态，target actor 串行执行状态变更，observe 不复制这份状态；每次请求只经 train 的 GET operation 读取当前快照、事件或报告，再按消费者需要重新组织。投影不增加状态读取路径，也不产生新的写路径。
 
 投影面向 dashboard、CLI 与观测者。dashboard 需要稳定的 JSON 形状、可缓存的视图与增量游标；CLI 需要可脚本化的报告与指标；观测者需要固定字段的日志。这些消费者不应依赖 train 的内部表结构，也不应直接查询 GitHub。observe 因此把 train 的读取 operation 当作唯一输入，把输出固定为本文列出的端点、JSON 字段、事件 payload、指标名与日志字段。
 
@@ -71,7 +71,7 @@ observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读�
 | `Content-Type` | `application/json; charset=utf-8`；指标端点为 `text/plain; version=0.0.4; charset=utf-8` |
 | `X-Observe-Schema` | `merge-train.observe/v1` |
 | `X-Observe-Cursor` | `observe.train` 返回的 cursor；变更页用应答体的 `next_cursor` |
-| `ETag` | `observe.train` 为 `"<target>-<cursor>-<observed_at_unix>"`；`If-None-Match` 命中返回 304，无应答体 |
+| `ETag` | `observe.train` 为弱 ETag，写成 `W/"<64 位小写十六进制 SHA-256>"`；摘要对 `TrainView` 各合并段的 `age_seconds` 置零后的 JSON 编码计算；`If-None-Match` 命中返回 304，无应答体 |
 | `Cache-Control` | `no-store` |
 
 ### operation
@@ -118,6 +118,8 @@ observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读�
 ### `observe.train`
 
 返回一个 target 的当前视图。observe 直接分派 `train.status(target)`；target 不匹配 `allowed-targets` 时返回 `invalid-request` 400，远端分支不存在时返回 `not-found` 404。
+
+`observe.train` 的 `ETag` 是弱 ETag，写成 `W/"<64 位小写十六进制 SHA-256>"`，由应答内容算出：复制 `TrainView`，在副本中把每个 `SegmentView` 的 `age_seconds` 置零，对副本做 JSON 编码，再对编码结果取 SHA-256。`target`、`cursor`、`observed_at`、各合并段的状态与明细等字段都参与计算；只有 `age_seconds` 的值不参与，它随调用时间变化，不代表视图内容变化。排除 `age_seconds` 后内容相同则两次应答的 ETag 相同，`If-None-Match` 按弱比较匹配，带不带 `W/` 的同一摘要都命中并返回 304；304 没有应答体，客户端按本地保存的 `accepted_at` 与当前时间重算 `age_seconds`。任一其他字段变化时 ETag 不同，携带旧值的 `If-None-Match` 不命中，返回 200 与新应答体。
 
 `TrainView`：
 
@@ -398,7 +400,7 @@ observe 写出的记录：
 
 ### dashboard 拉取
 
-dashboard 先取视图，再按 cursor 长轮询变更。视图与变更页都经 observe 的端点进入，observe 再经 `Dispatcher` 在进程内调用 train 的读取 operation；observe 不接触 GitHub。
+dashboard 先取视图，再按 cursor 长轮询变更。视图与变更页都经 observe 的端点进入，observe 再经 `Dispatcher` 在进程内调用 train 的读取 operation；`train.status` 直接读数据库快照，不经过 target actor；observe 不接触 GitHub。
 
 ```mermaid
 sequenceDiagram
@@ -406,13 +408,13 @@ sequenceDiagram
     participant O as observe
     participant H as speed http Dispatcher
     participant T as train operation
-    participant A as target actor
+    participant DB as SQLite
 
     D->>O: GET /api/v1/observe/trains/main
     O->>H: Dispatch GET /api/v1/trains/main/status
     H->>T: train.status
-    T->>A: 读取当前快照
-    A-->>T: target head、next_base、segments、cursor
+    T->>DB: 只读事务读快照
+    DB-->>T: target head、next_base、segments、cursor
     T-->>H: JSON 应答
     H-->>O: JSON 应答
     O-->>D: TrainView、ETag、X-Observe-Cursor
@@ -529,7 +531,7 @@ type Reader interface {
 初始状态：target `main` 的最新事件 cursor 为 1842，dashboard 没有本地 cursor。
 
 1. dashboard 调用 `observe.trains`，得到 `main` 的 `cursor=1842`、`open_segments=2`、`phase=running`。
-2. dashboard 调用 `observe.train`，得到 `TrainView`，`cursor=1842`，应答头 `ETag: "main-1842-<observed_at_unix>"`。dashboard 保存 `cursor`。
+2. dashboard 调用 `observe.train`，得到 `TrainView`，`cursor=1842`，应答头 `ETag: W/"<64 位小写十六进制 SHA-256>"`。dashboard 保存 `cursor` 与各合并段的 `accepted_at`。
 3. dashboard 调用 `observe.changes?cursor=1842&wait=30`。observe 分派 `train.events?since=1842&wait=30`。此时事件 1843 为 `segment_failed`，1844 为 `segment_voided`，train 立即返回两条事件。observe 输出 `next_cursor=1844`、`has_more=false`，dashboard 更新本地 cursor。
 4. dashboard 再次调用 `observe.changes?cursor=1844&wait=30`。30 秒内没有新事件，train 返回空数组；observe 输出 `cursor=1844`、`next_cursor=1844`、`events=[]`。
 5. dashboard 根据 1843 的失败证据调用 train 的 `train.retry`。这条写路径不经过 observe。下一次 `observe.train` 读到合并段回到 `checking`，`phase=checking`。
@@ -548,7 +550,7 @@ type Reader interface {
    - `state=passed` 且其余阻塞原因为 `blocked`。
 5. 把 `resources` 的对象按键展开为 `ResourceView` 数组。键等于 `hosted` 时 `kind=hosted`，否则 `kind=self-hosted`、`pool` 取键名。数组按 `kind`、`pool` 排序。
 6. 按 target `phase` 的优先级计算 `TrainView.phase`。
-7. 生成 `ETag` 为 `"<target>-<cursor>-<observed_at_unix>"`。`If-None-Match` 命中时返回 304。
+7. 生成弱 `ETag`：复制 `TrainView`，在副本中把每个 `SegmentView` 的 `age_seconds` 置零后做 JSON 编码，取编码结果的 SHA-256，写成 `W/"<64 位小写十六进制串>"`。`If-None-Match` 按弱比较命中时返回 304；客户端用 `accepted_at` 重算 `age_seconds`。
 
 `observe.trains` 对每个 target 执行一次 `train.status`，只取摘要字段；单个 target 失败时写 `observe.train_read_failed` 并继续。target 列表来自 `train.config`，`name` 复制为 `target`，`source` 原样复制。
 
