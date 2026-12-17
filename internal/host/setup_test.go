@@ -824,10 +824,13 @@ func TestSetupDaemonWritesManagedConfigAndPrintsCommands(t *testing.T) {
 			"--project " + root,
 			"--config " + paths.Config,
 			"serve",
+			"Environment=GOTRACEBACK=crash",
 			"EnvironmentFile=-" + filepath.Join(info.HomeDir, ".config", "merge-train", "github.env"),
 			"StandardOutput=append:" + filepath.Join(paths.Logs, "daemon.out.log"),
 			"StandardError=append:" + filepath.Join(paths.Logs, "daemon.err.log"),
 			"Restart=on-failure",
+			"RestartPreventExitStatus=2",
+			"LimitCORE=0",
 			"WantedBy=default.target",
 		} {
 			if !strings.Contains(content, fragment) {

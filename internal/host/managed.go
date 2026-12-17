@@ -113,9 +113,12 @@ Description=merge-train
 Type=simple
 WorkingDirectory={{ .WorkingDirectory }}
 ExecStart={{ .ExecStart }}
+Environment=GOTRACEBACK=crash
 EnvironmentFile={{ .EnvironmentFile }}
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus=2
+LimitCORE=0
 StandardOutput=append:{{ .StandardOutput }}
 StandardError=append:{{ .StandardError }}
 

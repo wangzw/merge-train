@@ -82,9 +82,12 @@ Description=merge-train
 Type=simple
 WorkingDirectory=%s
 ExecStart=%s
+Environment=GOTRACEBACK=crash
 EnvironmentFile=%s
 Restart=on-failure
 RestartSec=5
+RestartPreventExitStatus=2
+LimitCORE=0
 StandardOutput=append:%s
 StandardError=append:%s
 

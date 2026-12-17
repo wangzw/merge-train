@@ -2,15 +2,20 @@ package host
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const (
@@ -584,6 +589,105 @@ func TestManagedErrorsOnUnwritableTarget(t *testing.T) {
 			t.Errorf("error text %q does not include blocked path", err.Error())
 		}
 	})
+}
+
+const managedTestPanicHelperEnv = "MERGE_TRAIN_MANAGED_PANIC_HELPER"
+
+// TestManagedSystemdPanicHelperProcess panics in a background goroutine when started as the systemd panic probe child.
+func TestManagedSystemdPanicHelperProcess(t *testing.T) {
+	if os.Getenv(managedTestPanicHelperEnv) != "1" {
+		t.Skip("helper process only")
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{}); err != nil {
+		t.Fatalf("set core limit: %v", err)
+	}
+	go func() { panic("managed systemd panic probe") }()
+	select {}
+}
+
+func managedTestSystemdUnitEnvironment(t *testing.T, unit string) map[string]string {
+	t.Helper()
+	values := map[string]string{}
+	for _, line := range strings.Split(unit, "\n") {
+		if !strings.HasPrefix(line, "Environment=") {
+			continue
+		}
+		assignment := strings.TrimPrefix(line, "Environment=")
+		key, value, ok := strings.Cut(assignment, "=")
+		if !ok || key == "" {
+			t.Fatalf("systemd Environment= assignment %q is not KEY=VALUE", assignment)
+		}
+		values[key] = value
+	}
+	return values
+}
+
+func managedTestSystemdChildEnv(t *testing.T, unitEnv map[string]string) []string {
+	t.Helper()
+	overrides := map[string]string{managedTestPanicHelperEnv: "1"}
+	for key, value := range unitEnv {
+		overrides[key] = value
+	}
+	var env []string
+	for _, entry := range hostTestIsolatedEnv(t, nil) {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "GOTRACEBACK" {
+			continue
+		}
+		if _, replaced := overrides[key]; replaced {
+			continue
+		}
+		env = append(env, entry)
+	}
+	keys := make([]string, 0, len(overrides))
+	for key := range overrides {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		env = append(env, key+"="+overrides[key])
+	}
+	return env
+}
+
+// TestManagedSystemdPanicTerminatesBySIGABRT checks the generated unit's Environment= assignments make an unrecovered panic terminate by SIGABRT instead of exit code 2 so systemd restarts it.
+func TestManagedSystemdPanicTerminatesBySIGABRT(t *testing.T) {
+	home := t.TempDir()
+	res, err := writeManagedConfig(managedTestOptions(home, filepath.Join(home, "demo")))
+	if err != nil {
+		t.Fatalf("writeManagedConfig: %v", err)
+	}
+	content, err := os.ReadFile(res.File)
+	if err != nil {
+		t.Fatalf("read %s: %v", res.File, err)
+	}
+	unitEnv := managedTestSystemdUnitEnvironment(t, string(content))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestManagedSystemdPanicHelperProcess$")
+	command.Dir = t.TempDir()
+	command.Env = managedTestSystemdChildEnv(t, unitEnv)
+	var output bytes.Buffer
+	command.Stdout = &output
+	command.Stderr = &output
+	runErr := command.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("panic helper process timed out: %v\n%s", ctx.Err(), output.String())
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(runErr, &exitErr) {
+		t.Fatalf("panic helper process error = %v, want termination by SIGABRT\n%s", runErr, output.String())
+	}
+	status, ok := exitErr.Sys().(syscall.WaitStatus)
+	if !ok {
+		t.Fatalf("panic helper process exit status = %T, want syscall.WaitStatus\n%s", exitErr.Sys(), output.String())
+	}
+	if !status.Signaled() {
+		t.Fatalf("panic helper process exited with code %d instead of terminating by SIGABRT\n%s", status.ExitStatus(), output.String())
+	}
+	if status.Signal() != syscall.SIGABRT {
+		t.Fatalf("panic helper process terminated by signal %v, want SIGABRT\n%s", status.Signal(), output.String())
+	}
 }
 
 // TestManagedUnsupportedDaemon checks that an unsupported daemon kind fails with managed-config-failed.
