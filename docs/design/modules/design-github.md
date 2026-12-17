@@ -379,7 +379,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 5. 一次读取调用最多尝试 3 次；3 次后返回 `github-error`。train 的下一 tick 会再次尝试。
 6. 门等待受 ctx 约束；ctx 在等待中取消时返回上下文取消错误，不返回 `rate-limited`；服务自己的时限在等待限流窗口时到达 ctx 截止时间返回 `rate-limited`，`RetryAfter` 为到窗口打开的剩余时间（不足 1 秒取 1 秒），`ResetAt` 在主限流时为重置时间、只有二级限流时为零值；调用方自己的截止时间、等待退避和请求进行中到达 ctx 截止时间归 `github-error`。
 
-每次 REST 请求在门放行后开始计时，到响应体读完结束，记录到进程内直方图 `merge_train_github_request_duration_seconds`：`method` 为发起请求的 Client 方法名，`outcome` 为 `ok` 或 `error`。分页的每一页各记一次；限流门与退避等待不计入。
+每次 REST 请求在门放行后开始计时，到响应体读完结束，记录到进程内直方图 `merge_train_github_request_duration_seconds`：`method` 为发起请求的 Client 方法名，`outcome` 为 `ok`、`error` 或 `not_declared`：2xx 与 304 记 `ok`，其他结果记 `error`，仅 `RequiredChecks` 读取分支保护或 ruleset 时被视为该来源未声明的 404 与套餐不可用 403 记 `not_declared`。分页的每一页各记一次；限流门与退避等待不计入。
 
 ### 错误映射
 

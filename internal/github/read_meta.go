@@ -27,8 +27,8 @@ func (v *clientView) RequiredChecks(ctx context.Context, branch string) (Require
 func (v *clientView) requiredChecksFromProtection(ctx context.Context, branch string) ([]RequiredCheck, bool, error) {
 	path := "/repos/" + v.factory.owner + "/" + v.factory.repo + "/branches/" + branch + "/protection"
 	var raw json.RawMessage
-	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw); err != nil {
-		if metaStatusIs(err, http.StatusNotFound) || isPlanLimitedForbidden(err) {
+	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw, withExpectedOutcome(requiredChecksSourceOutcome)); err != nil {
+		if metaSourceNotDeclared(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -43,8 +43,8 @@ func (v *clientView) requiredChecksFromProtection(ctx context.Context, branch st
 func (v *clientView) requiredChecksFromRuleset(ctx context.Context, branch string) ([]RequiredCheck, bool, error) {
 	path := "/repos/" + v.factory.owner + "/" + v.factory.repo + "/rules/branches/" + branch
 	var raw json.RawMessage
-	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw); err != nil {
-		if metaStatusIs(err, http.StatusNotFound) || isPlanLimitedForbidden(err) {
+	if err := v.getJSON(ctx, "RequiredChecks", path, nil, true, &raw, withExpectedOutcome(requiredChecksSourceOutcome)); err != nil {
+		if metaSourceNotDeclared(err) {
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -85,4 +85,15 @@ func escapeMetaBranch(branch string) string {
 func metaStatusIs(err error, status int) bool {
 	var apiErr *Error
 	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Status == status
+}
+
+func metaSourceNotDeclared(err error) bool {
+	return metaStatusIs(err, http.StatusNotFound) || isPlanLimitedForbidden(err)
+}
+
+func requiredChecksSourceOutcome(err *Error) string {
+	if metaSourceNotDeclared(err) {
+		return metricOutcomeNotDeclared
+	}
+	return ""
 }

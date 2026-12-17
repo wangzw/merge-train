@@ -25,7 +25,8 @@ type pageResponse struct {
 	token string
 }
 
-func (v *clientView) getPage(ctx context.Context, method string, pageURL *url.URL, conditional bool) (pageResponse, error) {
+func (v *clientView) getPage(ctx context.Context, method string, pageURL *url.URL, conditional bool, opts ...requestOption) (pageResponse, error) {
+	options := resolveRequestOptions(opts)
 	rawURL := pageURL.String()
 	keyPath := pageURL.Path
 	keyQuery := pageURL.Query()
@@ -55,12 +56,13 @@ func (v *clientView) getPage(ctx context.Context, method string, pageURL *url.UR
 		resp, sendErr, retryable := v.sendHTTP(ctx, v.factory.httpClient, http.MethodGet, rawURL, nil, token, ifNone)
 		end := v.factory.now()
 		if sendErr != nil {
-			timer.finish(false, end)
 			if errors.Is(sendErr, context.Canceled) {
+				timer.finish(false, end)
 				v.factory.gate.recordAborted(probe)
 				return pageResponse{}, sendErr
 			}
 			if resp.Status >= 200 && resp.Status < 300 {
+				timer.finish(false, end)
 				v.factory.gate.recordTransportError()
 				if retryable && attempt+1 < maxRequestAttempts {
 					continue
@@ -68,19 +70,22 @@ func (v *clientView) getPage(ctx context.Context, method string, pageURL *url.UR
 				return pageResponse{}, sendErr
 			}
 			if resp.Status != 0 {
+				classified := scrubError(classifyHTTP(resp.Status, resp.Header, resp.Body, end), token)
+				timer.finishOutcome(errorOutcome(classified, options), end)
 				v.factory.gate.observeResponse(resp.Status, resp.Header, resp.Body, end)
 				if resp.Status >= 500 && retryable && attempt+1 < maxRequestAttempts {
 					continue
 				}
-				return pageResponse{}, scrubError(classifyHTTP(resp.Status, resp.Header, resp.Body, end), token)
+				return pageResponse{}, classified
 			}
+			timer.finish(false, end)
 			v.factory.gate.recordTransportError()
 			if retryable && attempt+1 < maxRequestAttempts {
 				continue
 			}
 			return pageResponse{}, sendErr
 		}
-		timer.finish(requestOutcomeOK(resp.Status), end)
+		timer.finishOutcome(responseOutcome(resp.Status, resp.Header, resp.Body, end, options), end)
 		v.factory.gate.observeResponse(resp.Status, resp.Header, resp.Body, end)
 
 		if conditional && resp.Status == http.StatusNotModified {
@@ -138,17 +143,17 @@ func (v *clientView) getPage(ctx context.Context, method string, pageURL *url.UR
 	return pageResponse{}, &Error{Kind: GitHub, Message: "GitHub request failed"}
 }
 
-func (v *clientView) getJSON(ctx context.Context, method, path string, query url.Values, conditional bool, out any) error {
-	_, err := v.getJSONToken(ctx, method, path, query, conditional, out)
+func (v *clientView) getJSON(ctx context.Context, method, path string, query url.Values, conditional bool, out any, opts ...requestOption) error {
+	_, err := v.getJSONToken(ctx, method, path, query, conditional, out, opts...)
 	return err
 }
 
-func (v *clientView) getJSONToken(ctx context.Context, method, path string, query url.Values, conditional bool, out any) (string, error) {
+func (v *clientView) getJSONToken(ctx context.Context, method, path string, query url.Values, conditional bool, out any, opts ...requestOption) (string, error) {
 	pageURL, err := v.factory.buildURL(path, query)
 	if err != nil {
 		return "", err
 	}
-	page, err := v.getPage(ctx, method, pageURL, conditional)
+	page, err := v.getPage(ctx, method, pageURL, conditional, opts...)
 	if err != nil {
 		return "", err
 	}

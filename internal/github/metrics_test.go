@@ -187,6 +187,146 @@ func TestMetricsRequestDurationAndOutcomes(t *testing.T) {
 	})
 }
 
+// TestMetricsRequiredChecksNotDeclared checks RequiredChecks source-not-declared
+// fallbacks record not_declared while permission and other requests keep error.
+func TestMetricsRequiredChecksNotDeclared(t *testing.T) {
+	const (
+		protectionPath = "/repos/owner/repo/branches/main/protection"
+		rulesetPath    = "/repos/owner/repo/rules/branches/main"
+		planLimited    = `{"message":"Upgrade to GitHub Pro or make this repository public to enable this feature."}`
+	)
+
+	t.Run("branch protection 404 records not_declared and ruleset ok", func(t *testing.T) {
+		clock := newPipeTestClock()
+		after := newPipeTestAfter(clock)
+		rec := &pipeTestRecorder{}
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				clock.Advance(100 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Branch not protected"}`)
+			case rulesetPath:
+				clock.Advance(50 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusOK, `{"rules":[{"type":"creation","parameters":{}}]}`)
+			default:
+				pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, func(cfg *Config) {
+			cfg.Now = clock.Now
+			cfg.After = after.After
+			cfg.Recorder = rec
+		})
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err != nil {
+			t.Fatalf("RequiredChecks() error = %v, want nil", err)
+		}
+		if !got.All || len(got.Checks) != 0 {
+			t.Fatalf("RequiredChecks() = %#v, want All=true with no checks", got)
+		}
+		samples := rec.snapshot()
+		if len(samples) != 2 {
+			t.Fatalf("samples = %d, want 2", len(samples))
+		}
+		metricsTestAssertSample(t, samples[0], "RequiredChecks", "not_declared", 0.1)
+		metricsTestAssertSample(t, samples[1], "RequiredChecks", "ok", 0.05)
+		for i, sample := range samples {
+			if sample.labels["outcome"] == "error" {
+				t.Fatalf("sample %d outcome = error, want no error sample", i)
+			}
+		}
+	})
+
+	t.Run("ruleset plan-unavailable 403 records not_declared", func(t *testing.T) {
+		clock := newPipeTestClock()
+		after := newPipeTestAfter(clock)
+		rec := &pipeTestRecorder{}
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				clock.Advance(100 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusOK, `{"required_status_checks":{}}`)
+			case rulesetPath:
+				clock.Advance(50 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusForbidden, planLimited)
+			default:
+				pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, func(cfg *Config) {
+			cfg.Now = clock.Now
+			cfg.After = after.After
+			cfg.Recorder = rec
+		})
+		got, err := h.view.RequiredChecks(context.Background(), "main")
+		if err != nil {
+			t.Fatalf("RequiredChecks() error = %v, want nil", err)
+		}
+		if !got.All || len(got.Checks) != 0 {
+			t.Fatalf("RequiredChecks() = %#v, want All=true with no checks", got)
+		}
+		samples := rec.snapshot()
+		if len(samples) != 2 {
+			t.Fatalf("samples = %d, want 2", len(samples))
+		}
+		metricsTestAssertSample(t, samples[0], "RequiredChecks", "ok", 0.1)
+		metricsTestAssertSample(t, samples[1], "RequiredChecks", "not_declared", 0.05)
+	})
+
+	t.Run("permission 403 records error", func(t *testing.T) {
+		clock := newPipeTestClock()
+		after := newPipeTestAfter(clock)
+		rec := &pipeTestRecorder{}
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case protectionPath:
+				clock.Advance(100 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusOK, `{"required_status_checks":{}}`)
+			case rulesetPath:
+				clock.Advance(50 * time.Millisecond)
+				pipeTestWriteJSON(w, http.StatusForbidden, `{"message":"Resource not accessible by integration"}`)
+			default:
+				pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+			}
+		}, func(cfg *Config) {
+			cfg.Now = clock.Now
+			cfg.After = after.After
+			cfg.Recorder = rec
+		})
+		_, err := h.view.RequiredChecks(context.Background(), "main")
+		if kind, ok := KindOf(err); !ok || kind != Auth {
+			t.Fatalf("RequiredChecks() error = %v, want auth", err)
+		}
+		samples := rec.snapshot()
+		if len(samples) != 2 {
+			t.Fatalf("samples = %d, want 2", len(samples))
+		}
+		metricsTestAssertSample(t, samples[0], "RequiredChecks", "ok", 0.1)
+		metricsTestAssertSample(t, samples[1], "RequiredChecks", "error", 0.05)
+	})
+
+	t.Run("branch head 404 records error", func(t *testing.T) {
+		clock := newPipeTestClock()
+		after := newPipeTestAfter(clock)
+		rec := &pipeTestRecorder{}
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			clock.Advance(75 * time.Millisecond)
+			pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+		}, func(cfg *Config) {
+			cfg.Now = clock.Now
+			cfg.After = after.After
+			cfg.Recorder = rec
+		})
+		_, err := h.view.BranchHead(context.Background(), "main")
+		if kind, ok := KindOf(err); !ok || kind != NotFound {
+			t.Fatalf("BranchHead() error = %v, want not-found", err)
+		}
+		samples := rec.snapshot()
+		if len(samples) != 1 {
+			t.Fatalf("samples = %d, want 1", len(samples))
+		}
+		metricsTestAssertSample(t, samples[0], "BranchHead", "error", 0.075)
+	})
+}
+
 // TestMetricsRetriesPagesAndWrite checks every retry, page, and write request is
 // recorded with the public method name and its own duration.
 func TestMetricsRetriesPagesAndWrite(t *testing.T) {

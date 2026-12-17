@@ -314,7 +314,7 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | `merge_train_breakage_duration_seconds` | histogram | s | `target` | 断枝从打开到关闭的持续时间 |
 | `merge_train_operation_duration_seconds` | histogram | s | `operation`、`status` | operation 处理耗时，不含长轮询等待与 HTTP `train.watch` 流式调用；MCP events 订阅请求不计入；Guard 重放的 `train.status` 按普通 `train.status` 请求计一个样本；`operation` 取 operationId，`status` 为 HTTP 状态码 |
 | `merge_train_events_wait_seconds` | histogram | s | `operation` | 长轮询实际等待时长，`operation` 取 `train.events` 或 `observe.changes` |
-| `merge_train_github_request_duration_seconds` | histogram | s | `method`、`outcome` | 每次 GitHub REST 请求耗时，`method` 为 Client 方法名，`outcome` 取 `ok`、`error`；不含限流门等待 |
+| `merge_train_github_request_duration_seconds` | histogram | s | `method`、`outcome` | 每次 GitHub REST 请求耗时，`method` 为 Client 方法名，`outcome` 取 `ok`、`error`、`not_declared`；`not_declared` 仅用于 `RequiredChecks` 读取分支保护或 ruleset 时被视为该来源未声明的 404 与套餐不可用 403；不含限流门等待 |
 | `merge_train_tick_duration_seconds` | histogram | s | `target` | 每个 target 的 tick 从取得工作锁到结束的耗时 |
 | `observe_requests_total` | counter | 1 | `operation`、`status` | 本进程处理的 observe 请求数，按操作名与 HTTP 状态码 |
 | `observe_events_delivered_total` | counter | 1 | `type` | 本进程通过变更页交付的事件数 |
