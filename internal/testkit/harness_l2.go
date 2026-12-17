@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"gorm.io/gorm"
+
 	speedconfig "github.com/vislake/speed/pkg/config"
 	jsonformat "github.com/vislake/speed/pkg/config/format/json"
 	yamlformat "github.com/vislake/speed/pkg/config/format/yaml"
@@ -55,6 +57,7 @@ type l2Runtime struct {
 	done                  chan error
 	capture               *listenerLogCapture
 	service               *train.Service
+	db                    *gorm.DB
 	lastRendered          []byte
 	preserveProjectConfig bool
 }
@@ -62,6 +65,12 @@ type l2Runtime struct {
 func (r *l2Runtime) setService(service *train.Service) {
 	r.mu.Lock()
 	r.service = service
+	r.mu.Unlock()
+}
+
+func (r *l2Runtime) setDB(db *gorm.DB) {
+	r.mu.Lock()
+	r.db = db
 	r.mu.Unlock()
 }
 
@@ -209,10 +218,11 @@ func l2TrainModule(h *Harness, doc map[string]any, rt *l2Runtime) core.Module {
 		if err != nil {
 			return nil, err
 		}
+		db := database.DB()
 		service, err := train.New(train.Options{
 			Config:   cfg,
 			RepoRoot: h.projectDir,
-			DB:       database.DB(),
+			DB:       db,
 			Logger:   logger,
 			Clock:    clk,
 			Recorder: recorder,
@@ -221,6 +231,7 @@ func l2TrainModule(h *Harness, doc map[string]any, rt *l2Runtime) core.Module {
 			return nil, err
 		}
 		rt.setService(service)
+		rt.setDB(db)
 		return service, nil
 	}
 	return module
@@ -350,6 +361,7 @@ func (l2Driver) start(h *Harness) error {
 	clearService := func() {
 		rt.mu.Lock()
 		rt.service = nil
+		rt.db = nil
 		rt.mu.Unlock()
 	}
 	fail := func(primary error) error {
@@ -455,6 +467,7 @@ func l2StopRuntime(h *Harness, keepState bool) error {
 		rt.done = nil
 		rt.capture = nil
 		rt.service = nil
+		rt.db = nil
 		rt.mu.Unlock()
 		if running {
 			if cancel != nil {

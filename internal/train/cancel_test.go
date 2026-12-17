@@ -857,7 +857,7 @@ func TestCancelPostCommitHooks(t *testing.T) {
 	})
 }
 
-// TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit checks hooks run once after a committed cancel even if the request context was canceled while the transaction was in flight.
+// TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit checks Cancel waits for a started transaction to finish, returns its true result, and runs hooks once with an uncancelable context.
 func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T) {
 	env := newActorTestEnv(t, nil)
 	env.start(t)
@@ -930,9 +930,11 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 	env.svc.voidSegmentHook = hooks
 	env.svc.pendingActionHook = hooks
 
+	var resp CancelResponse
 	cancelDone := make(chan error, 1)
 	go func() {
-		_, err := env.svc.Cancel(ctx, CancelRequest{
+		var err error
+		resp, err = env.svc.Cancel(ctx, CancelRequest{
 			ID:          segID,
 			Reason:      "withdraw",
 			RequestedBy: "engineer/session-a",
@@ -944,15 +946,28 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel transaction did not reach update callback")
 	}
-	err := <-cancelDone
-	if err == nil {
-		t.Fatal("Cancel with a canceled request context succeeded")
-	}
-	var perr *problem.Error
-	if !errors.As(err, &perr) || perr == nil || perr.Status != http.StatusInternalServerError {
-		t.Errorf("Cancel error = %v, want base 500 problem", err)
+	select {
+	case err := <-cancelDone:
+		unblock()
+		t.Fatalf("Cancel returned before the transaction finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
 	unblock()
+	var err error
+	select {
+	case err = <-cancelDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Cancel did not return after the transaction finished")
+	}
+	if err != nil {
+		t.Fatalf("Cancel with a canceled request context: %v", err)
+	}
+	if len(resp.VoidedSegments) != 1 || resp.VoidedSegments[0] != segID {
+		t.Errorf("Cancel voided_segments = %v, want [%d]", resp.VoidedSegments, segID)
+	}
+	if resp.NextBase != "target-head" {
+		t.Errorf("Cancel next_base = %q, want target-head", resp.NextBase)
+	}
 
 	var got []hookObservation
 	for len(got) < 2 {
@@ -967,6 +982,10 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 	defer cancelIdle()
 	if err := env.svc.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("WaitIdle after committed cancel: %v", err)
+	}
+	events, err := env.svc.store.eventsAfter(env.db, env.repo, "main", 0, 0, 0)
+	if err != nil || len(events) != 1 || resp.Cursor != events[0].ID {
+		t.Errorf("Cancel cursor = %d, events = %+v, err = %v, want the single segment_voided event cursor", resp.Cursor, events, err)
 	}
 	if calls := hooks.snapshotCalls(); len(calls) != 2 || calls[0].Kind != "segments" || calls[1].Kind != "actions" {
 		t.Errorf("hook calls = %+v, want exactly segments then actions", calls)
