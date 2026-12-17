@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -126,6 +127,71 @@ func TestProjectResolveRootRejectsNonWorktree(t *testing.T) {
 			}
 		})
 	}
+}
+
+func projectTestFakeGit(t *testing.T, script string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatalf("writing fake git: %v", err)
+	}
+	return dir
+}
+
+// TestProjectGitWorktreeTopClassifiesGitFailures checks normal git failures and a missing git executable stay not-a-project while signal termination keeps git stderr and start failures become startup failures.
+func TestProjectGitWorktreeTopClassifiesGitFailures(t *testing.T) {
+	t.Run("nonzero exit", func(t *testing.T) {
+		t.Setenv("PATH", projectTestFakeGit(t, "#!/bin/sh\necho 'fatal: not a git repository' >&2\nexit 128\n"))
+		_, err := gitWorktreeTop(t.TempDir())
+		if err == nil {
+			t.Fatal("gitWorktreeTop() error = nil, want not-a-project")
+		}
+		if id, code := classifyError(err); id != "not-a-project" || code != 2 {
+			t.Errorf("classifyError(%v) = (%q, %d), want (%q, 2)", err, id, code, "not-a-project")
+		}
+		if !strings.Contains(err.Error(), "fatal: not a git repository") {
+			t.Errorf("error = %q, want git stderr detail", err)
+		}
+	})
+	t.Run("git missing", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		_, err := gitWorktreeTop(t.TempDir())
+		if err == nil {
+			t.Fatal("gitWorktreeTop() error = nil, want not-a-project")
+		}
+		if id, code := classifyError(err); id != "not-a-project" || code != 2 {
+			t.Errorf("classifyError(%v) = (%q, %d), want (%q, 2)", err, id, code, "not-a-project")
+		}
+	})
+	t.Run("signal termination", func(t *testing.T) {
+		t.Setenv("PATH", projectTestFakeGit(t, "#!/bin/sh\necho 'fatal: simulated git failure' >&2\nkill -KILL $$\n"))
+		_, err := gitWorktreeTop(t.TempDir())
+		if err == nil {
+			t.Fatal("gitWorktreeTop() error = nil, want startup failure")
+		}
+		if id, code := classifyError(err); id != "startup-failed" || code != 1 {
+			t.Errorf("classifyError(%v) = (%q, %d), want (%q, 1)", err, id, code, "startup-failed")
+		}
+		if !strings.Contains(err.Error(), "fatal: simulated git failure") {
+			t.Errorf("error = %q, want git stderr detail", err)
+		}
+		var identified interface{ identifier() string }
+		if errors.As(err, &identified) && identified.identifier() == "not-a-project" {
+			t.Errorf("error %v carries not-a-project identifier, want startup failure", err)
+		}
+	})
+	t.Run("start failure", func(t *testing.T) {
+		err := mapGitWorktreeError(t.TempDir(), &os.PathError{Op: "fork/exec", Path: "git", Err: syscall.EAGAIN})
+		if err == nil {
+			t.Fatal("mapGitWorktreeError() error = nil, want startup failure")
+		}
+		if id, code := classifyError(err); id != "startup-failed" || code != 1 {
+			t.Errorf("classifyError(%v) = (%q, %d), want (%q, 1)", err, id, code, "startup-failed")
+		}
+		if !errors.Is(err, syscall.EAGAIN) {
+			t.Errorf("error = %v, want wrapped EAGAIN", err)
+		}
+	})
 }
 
 // TestProjectResolveConfigPathSelectsFlagEnvAndDefault checks --config priority over MERGE_TRAIN_CONFIG and relative resolution against the project root.

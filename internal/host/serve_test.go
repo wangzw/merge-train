@@ -84,13 +84,7 @@ func serveTestHelperMain() int {
 	ctx := signalContext(context.Background(), signals, os.Exit)
 	err := runServe(ctx, paths)
 	if err != nil {
-		identifier, code := classifyError(err)
-		if strings.HasPrefix(err.Error(), identifier+": ") {
-			fmt.Fprintln(os.Stderr, err)
-		} else {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", identifier, err)
-		}
-		return code
+		return reportError(os.Stderr, err)
 	}
 	return 0
 }
@@ -188,8 +182,6 @@ type serveTestChild struct {
 
 func serveTestStartChild(t *testing.T, project serveTestProject, extraEnv ...map[string]string) *serveTestChild {
 	t.Helper()
-	cmd := exec.Command(os.Args[0])
-	cmd.Dir = project.root
 	overrides := map[string]string{
 		serveTestHelperEnv:         "1",
 		"HOST_SERVE_TEST_ROOT":     project.root,
@@ -201,7 +193,14 @@ func serveTestStartChild(t *testing.T, project serveTestProject, extraEnv ...map
 			overrides[key] = value
 		}
 	}
-	cmd.Env = hostTestIsolatedEnv(t, overrides)
+	return serveTestStartChildEnv(t, project, hostTestIsolatedEnv(t, overrides))
+}
+
+func serveTestStartChildEnv(t *testing.T, project serveTestProject, env []string) *serveTestChild {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Dir = project.root
+	cmd.Env = env
 	child := &serveTestChild{cmd: cmd, done: make(chan struct{}), stderr: &processTestSyncBuffer{}}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = child.stderr
@@ -218,6 +217,24 @@ func serveTestStartChild(t *testing.T, project serveTestProject, extraEnv ...map
 	}()
 	t.Cleanup(func() { child.terminate() })
 	return child
+}
+
+func serveTestHelperEnvWithoutGitHubToken(t *testing.T, project serveTestProject) []string {
+	t.Helper()
+	values := map[string]string{
+		serveTestHelperEnv:       "1",
+		"HOST_SERVE_TEST_ROOT":   project.root,
+		"HOST_SERVE_TEST_CONFIG": project.paths.Config,
+	}
+	env := hostTestIsolatedEnv(t, values)
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "MERGE_TRAIN_GITHUB_TOKEN=") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func (c *serveTestChild) terminate() {
@@ -905,4 +922,86 @@ func serveTestStartStderrGateChild(t *testing.T) (*serveTestChild, io.WriteClose
 		child.terminate()
 	})
 	return child, stdin
+}
+
+// TestServeMissingGitHubToken checks serve fails with config-error and exit code 2 before opening the configured port when no GitHub token is available.
+func TestServeMissingGitHubToken(t *testing.T) {
+	wantLine := "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): "
+	cases := []struct {
+		name  string
+		env   bool
+		token string
+	}{
+		{name: "unset"},
+		{name: "empty", env: true},
+		{name: "whitespace", env: true, token: " \t  "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reserved := serveTestReservePort(t)
+			project := serveTestNewProjectForPort(t, reserved.port, nil)
+			env := serveTestHelperEnvWithoutGitHubToken(t, project)
+			if tc.env {
+				env = append(env, "MERGE_TRAIN_GITHUB_TOKEN="+tc.token)
+			}
+			child := serveTestStartChildEnv(t, project, env)
+			waitErr := child.wait(t, 15*time.Second)
+			if waitErr == nil {
+				t.Fatal("serve process succeeded without a GitHub token")
+			}
+			output := child.output()
+			if code := child.exitCode(); code != 2 {
+				t.Fatalf("missing token exit code = %d, want 2: %v (%s)", code, waitErr, strings.TrimSpace(output))
+			}
+			if strings.Contains(output, "startup-failed") {
+				t.Errorf("missing token output = %q, want no startup-failed", output)
+			}
+			if strings.Contains(output, "port-in-use") {
+				t.Errorf("missing token output = %q, want no port-in-use", output)
+			}
+			lines := strings.Split(strings.TrimSpace(output), "\n")
+			errorLine := lines[len(lines)-1]
+			if !strings.HasPrefix(errorLine, wantLine) {
+				t.Errorf("missing token error line = %q, want prefix %q", errorLine, wantLine)
+			}
+			if strings.Contains(errorLine, `core: module "train" New:`) {
+				t.Errorf("missing token error line = %q, want no module wrapper", errorLine)
+			}
+			if tc.token != "" && strings.Contains(output, tc.token) {
+				t.Errorf("missing token output = %q, want no echo of token %q", output, tc.token)
+			}
+			if _, statErr := os.Stat(project.paths.Runtime); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("runtime record exists after missing token failure: %v", statErr)
+			}
+			serveTestAcquireLockAfterServe(t, project)
+		})
+	}
+}
+
+// TestSetupAndMigrateSucceedWithoutGitHubToken checks setup and migrate do not require MERGE_TRAIN_GITHUB_TOKEN.
+func TestSetupAndMigrateSucceedWithoutGitHubToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		token string
+	}{
+		{name: "empty", token: ""},
+		{name: "whitespace", token: " \t "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MERGE_TRAIN_GITHUB_TOKEN", tc.token)
+			root := t.TempDir()
+			paths := setupTestPaths(root)
+			setupResult := setupTestRunSetup(t, root, setupOptions{MCP: false}, setupTestMissingGlobal(t), setupTestInfo(t))
+			if setupResult.Error != "" {
+				t.Fatalf("setup without GitHub token error = %s (identifier %q, exit %d)", setupResult.Error, setupResult.Identifier, setupResult.ExitCode)
+			}
+			migrateResult := migrateTestRun(t, root, paths)
+			if migrateResult.Error != "" {
+				t.Fatalf("migrate without GitHub token error = %s (identifier %q, exit %d)", migrateResult.Error, migrateResult.Identifier, migrateResult.ExitCode)
+			}
+			setupTestRequireFile(t, paths.Config)
+			setupTestRequireTrainTables(t, paths.Database)
+			migrateTestRequireFingerprint(t, paths.Fingerprint)
+		})
+	}
 }

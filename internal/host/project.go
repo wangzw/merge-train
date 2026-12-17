@@ -40,14 +40,7 @@ func gitWorktreeTop(dir string) (string, error) {
 	cmd := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel")
 	out, err := cmd.Output()
 	if err != nil {
-		detail := err.Error()
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			if message := strings.TrimSpace(string(exitErr.Stderr)); message != "" {
-				detail = message
-			}
-		}
-		return "", &notAProjectError{path: dir, detail: detail}
+		return "", mapGitWorktreeError(dir, err)
 	}
 	top := strings.TrimRight(string(out), "\r\n")
 	if top == "" {
@@ -65,6 +58,28 @@ func gitWorktreeTop(dir string) (string, error) {
 		return "", &notAProjectError{path: dir, detail: fmt.Sprintf("worktree top %s is not a directory", top)}
 	}
 	return top, nil
+}
+
+func mapGitWorktreeError(dir string, err error) error {
+	detail := err.Error()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		message := strings.TrimSpace(string(exitErr.Stderr))
+		if exitErr.ExitCode() >= 0 {
+			if message != "" {
+				detail = message
+			}
+			return &notAProjectError{path: dir, detail: detail}
+		}
+		if message != "" {
+			return fmt.Errorf("resolve git worktree top for %s: %w: %s", dir, err, message)
+		}
+	}
+	var execErr *exec.Error
+	if errors.As(err, &execErr) {
+		return &notAProjectError{path: dir, detail: detail}
+	}
+	return fmt.Errorf("resolve git worktree top for %s: %w", dir, err)
 }
 
 func resolveConfigPath(root, flag, envValue string) string {

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+
+	"github.com/wangzw/merge-train/internal/problem"
 )
 
 const usageExitCode = 2
@@ -108,10 +111,81 @@ func reportError(stderr io.Writer, err error) int {
 		identifier = "startup-failed"
 		exitCode = 1
 	}
+	if identifier == "config-error" {
+		var configErr *problem.ConfigError
+		if errors.As(err, &configErr) {
+			reportConfigError(stderr, err, configErr)
+			return exitCode
+		}
+	}
 	if strings.HasPrefix(err.Error(), identifier+": ") {
 		_, _ = fmt.Fprintln(stderr, err)
 	} else {
 		_, _ = fmt.Fprintf(stderr, "%s: %v\n", identifier, err)
 	}
 	return exitCode
+}
+
+func reportConfigError(stderr io.Writer, err error, configErr *problem.ConfigError) {
+	branches, found := configErrorBranches(err)
+	if !found {
+		branches = []error{configErr}
+	}
+	for _, branch := range branches {
+		_, _ = fmt.Fprintln(stderr, branch)
+	}
+}
+
+func configErrorBranches(err error) ([]error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if configErr, ok := err.(*problem.ConfigError); ok {
+		return []error{configErr}, true
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var children []error
+		for _, child := range joined.Unwrap() {
+			if child != nil {
+				children = append(children, child)
+			}
+		}
+		if !isErrorJoin(err, children) {
+			var configErr *problem.ConfigError
+			if errors.As(err, &configErr) {
+				return []error{err}, true
+			}
+			return nil, false
+		}
+		var branches []error
+		found := false
+		for _, child := range children {
+			childBranches, childFound := configErrorBranches(child)
+			if childFound {
+				branches = append(branches, childBranches...)
+				found = true
+			} else {
+				branches = append(branches, child)
+			}
+		}
+		return branches, found
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		if child := wrapped.Unwrap(); child != nil {
+			return configErrorBranches(child)
+		}
+	}
+	return nil, false
+}
+
+// fmt.Errorf with multiple %w also implements Unwrap() []error, so only an error whose text is errors.Join's newline join of its children is split.
+func isErrorJoin(err error, children []error) bool {
+	if len(children) == 0 {
+		return false
+	}
+	texts := make([]string, len(children))
+	for i, child := range children {
+		texts[i] = child.Error()
+	}
+	return err.Error() == strings.Join(texts, "\n")
 }

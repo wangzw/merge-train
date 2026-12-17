@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wangzw/merge-train/internal/problem"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -646,6 +647,108 @@ func TestMainUnclassifiedErrorReportsStartupFailed(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "permission denied") || !strings.Contains(stderr.String(), root) {
 		t.Errorf("stderr = %q, want root %q and original detail", stderr.String(), root)
+	}
+}
+
+// TestReportErrorRendering checks reportError prints a wrapped ConfigError without its module wrapper, keeps joined and nested joined sibling errors on separate lines, preserves the text of multi-wrapped non-join errors, and keeps other error rendering.
+func TestReportErrorRendering(t *testing.T) {
+	configErr := &problem.ConfigError{
+		Key:    "MERGE_TRAIN_GITHUB_TOKEN",
+		Value:  "empty",
+		Detail: "serve requires a GitHub token",
+	}
+	cases := []struct {
+		name     string
+		err      error
+		want     string
+		wantCode int
+	}{
+		{
+			name:     "wrapped config error",
+			err:      fmt.Errorf("core: module %q New: %w", "train", configErr),
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\n",
+			wantCode: 2,
+		},
+		{
+			name:     "unwrapped config error",
+			err:      configErr,
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\n",
+			wantCode: 2,
+		},
+		{
+			name:     "config error joined with cleanup failure",
+			err:      errors.Join(configErr, errors.New("unlock daemon lock: boom")),
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\nunlock daemon lock: boom\n",
+			wantCode: 2,
+		},
+		{
+			name: "wrapped config error joined with cleanup failure",
+			err: errors.Join(
+				fmt.Errorf("core: module %q New: %w", "train", configErr),
+				errors.New(`core: module "db.sqlite" Close: boom`),
+			),
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\ncore: module \"db.sqlite\" Close: boom\n",
+			wantCode: 2,
+		},
+		{
+			name: "config error joined with wrapped cleanup failures",
+			err: errors.Join(
+				fmt.Errorf("core: module %q New: %w", "train", configErr),
+				fmt.Errorf("remove runtime record: %w", errors.New("boom")),
+				fmt.Errorf("release daemon lock: %w", errors.New("boom")),
+			),
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\nremove runtime record: boom\nrelease daemon lock: boom\n",
+			wantCode: 2,
+		},
+		{
+			name: "nested joins from serve failure and cleanup",
+			err: errors.Join(
+				errors.Join(
+					fmt.Errorf("core: module %q New: %w", "train", configErr),
+					fmt.Errorf("core: module %q Close: %w", "db.sqlite", errors.New("boom")),
+				),
+				fmt.Errorf("remove runtime record: %w", errors.New("boom")),
+				fmt.Errorf("release daemon lock: %w", errors.New("boom")),
+			),
+			want:     "config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token\ncore: module \"db.sqlite\" Close: boom\nremove runtime record: boom\nrelease daemon lock: boom\n",
+			wantCode: 2,
+		},
+		{
+			name:     "multi-wrapped config error keeps outer message",
+			err:      fmt.Errorf("load failed: %w; closing the file also failed: %w", configErr, errors.New("boom")),
+			want:     "load failed: config-error: MERGE_TRAIN_GITHUB_TOKEN (empty): serve requires a GitHub token; closing the file also failed: boom\n",
+			wantCode: 2,
+		},
+		{
+			name:     "identified config error without ConfigError value",
+			err:      fmt.Errorf("core: module %q New: %w", "http", errorTestIdentified{id: "config-error"}),
+			want:     "config-error: core: module \"http\" New: config-error: test failure\n",
+			wantCode: 2,
+		},
+		{
+			name:     "startup failed error",
+			err:      errors.New(`core: module "train" New: boom`),
+			want:     "startup-failed: core: module \"train\" New: boom\n",
+			wantCode: 1,
+		},
+		{
+			name:     "not a project error",
+			err:      &notAProjectError{path: "/tmp/project"},
+			want:     "not-a-project: /tmp/project\n",
+			wantCode: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			code := reportError(&stderr, tc.err)
+			if code != tc.wantCode {
+				t.Errorf("exit code = %d, want %d", code, tc.wantCode)
+			}
+			if got := stderr.String(); got != tc.want {
+				t.Errorf("stderr = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -277,6 +277,7 @@ func TestModulePrepareAndNewConfigErrors(t *testing.T) {
 		t.Errorf("New() without database error = %v, want ErrMissingProvider", err)
 	}
 
+	t.Setenv(githubTokenEnv, "test-token")
 	moduleTestProvide(t, validReg, "test-db", (*db.Database)(nil), moduleTestDatabase{})
 	if _, err := mod.New(ctx, validReg); err == nil {
 		t.Fatal("New() without GitHub coordinates error = nil, want github.New error")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,7 +75,7 @@ type Service struct {
 }
 
 // New builds a Service from opts, applying defaults for nil dependencies.
-// It returns *problem.ConfigError for invalid configuration and the github.New error when GitHub client construction fails.
+// It returns *problem.ConfigError for invalid configuration or a missing GitHub token, and the github.New error when GitHub client construction fails.
 func New(opts Options) (*Service, error) {
 	cfg := normalizeConfig(opts.Config)
 	if err := cfg.validate(); err != nil {
@@ -115,9 +116,13 @@ func New(opts Options) (*Service, error) {
 		return svc, nil
 	}
 
-	token := opts.GitHubToken
+	token := strings.TrimSpace(opts.GitHubToken)
 	if token == "" {
-		token = os.Getenv(githubTokenEnv)
+		token = strings.TrimSpace(os.Getenv(githubTokenEnv))
+	}
+	if token == "" {
+		return nil, newConfigError(githubTokenEnv, "empty",
+			"serve requires a GitHub token; set MERGE_TRAIN_GITHUB_TOKEN in the serve process environment; under systemd, set it in ~/.config/merge-train/github.env (loaded by the systemd unit through EnvironmentFile) or in the systemd user manager environment")
 	}
 	factory, err := github.New(github.Config{
 		Owner:      cfg.GitHub.Owner,
