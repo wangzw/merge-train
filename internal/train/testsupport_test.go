@@ -411,12 +411,6 @@ func (f *fakeGitHub) setRequiredChecks(branch string, checks github.RequiredChec
 	f.required[branch] = checks
 }
 
-func (f *fakeGitHub) setRunners(runners ...github.Runner) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.runners = append([]github.Runner(nil), runners...)
-}
-
 func (f *fakeGitHub) setRunnerStatus(status github.RunnerStatus) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

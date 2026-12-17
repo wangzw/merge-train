@@ -68,13 +68,6 @@ func trainConfigJSON(t *testing.T, train map[string]any) string {
 	return string(data)
 }
 
-func validTrainConfigMap() map[string]any {
-	return map[string]any{
-		"default-target":  "main",
-		"allowed-targets": []any{"main", "integ/*"},
-	}
-}
-
 func intPtrForTest(v int) *int { return &v }
 
 // TestConfigSchemaDeclaresKeysDefaultsAndRequiredTarget checks both schemas expose the documented keys, defaults and required item.

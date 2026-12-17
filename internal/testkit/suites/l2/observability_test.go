@@ -223,13 +223,6 @@ type obsReportHasMore struct {
 	Breakages bool `json:"breakages"`
 }
 
-type obsHTTPResult struct {
-	status int
-	header http.Header
-	body   []byte
-	err    error
-}
-
 func obsRequireNoToken(t *testing.T, body []byte, label string) {
 	t.Helper()
 	tokens := []string{obsTokenValue}
@@ -302,18 +295,6 @@ func obsDo(t *testing.T, h *testkit.Harness, method, path, body string) (int, ht
 	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	return obsDoCtx(t, h, ctx, method, path, body)
-}
-
-func obsAsyncDo(h *testkit.Harness, method, path, body string, timeout time.Duration) <-chan obsHTTPResult {
-	baseURL := h.BaseURL()
-	result := make(chan obsHTTPResult, 1)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		status, header, data, err := obsDoBaseCtx(baseURL, ctx, method, path, body)
-		result <- obsHTTPResult{status: status, header: header, body: data, err: err}
-	}()
-	return result
 }
 
 func obsMarshalBody(t *testing.T, payload any) string {

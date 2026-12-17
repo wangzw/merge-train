@@ -1386,28 +1386,6 @@ func classifyCreateCheckRequestFailure(err error) (actionResult, actionOutcome, 
 	return actionResult{Error: err.Error(), ErrorKind: "github-error"}, "", false
 }
 
-func backfillCheckPR(ctx context.Context, s *Service, target string, segmentID int64, number int) error {
-	if segmentID <= 0 || number <= 0 {
-		return nil
-	}
-	return modifyCheckSegmentTx(ctx, s, target, func(tx *gorm.DB) error {
-		seg, found, err := s.store.segmentByID(tx, segmentID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
-		}
-		if seg.Ended != nil || seg.State != "checking" {
-			return nil
-		}
-		if seg.CheckPR != nil && *seg.CheckPR == number {
-			return nil
-		}
-		return s.store.updateSegmentCheckPR(tx, segmentID, number)
-	}, nil)
-}
-
 func checkSegmentReleaseNeeded(found bool, seg segmentRow, revertedToAccepted bool) bool {
 	if !found || seg.Ended != nil {
 		return true
