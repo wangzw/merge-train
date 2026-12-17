@@ -878,14 +878,22 @@ func isContextError(err error) bool {
 
 func contextProblem(s *Service, err error) *problem.Error {
 	if s != nil && s.logger != nil && err != nil {
-		s.logger.Error("train request context ended", "error", err)
+		if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.logger.Info("train request canceled by caller", "error", err)
+		} else {
+			s.logger.Error("train request context ended", "error", err)
+		}
 	}
 	return baseServerProblem()
 }
 
 func githubContextProblem(s *Service, err error) *problem.Error {
 	if s != nil && s.logger != nil && err != nil {
-		s.logger.Error("train GitHub request failed", "error", err)
+		if errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			s.logger.Info("train request canceled by caller", "error", err)
+		} else {
+			s.logger.Error("train GitHub request failed", "error", err)
+		}
 	}
 	detail := "GitHub request was canceled"
 	if errors.Is(err, context.DeadlineExceeded) {

@@ -997,6 +997,8 @@ GitHub 的 5xx 与网络错误按指数退避重试，退避上限取 `min(train
 
 GitHub 不可达期间，GET operation 与 watch 仍从 SQLite 返回已持久化的快照与事件；本地状态写 operation（`pause`、`resume`、`accept`、`cancel`、`retry`）在本地事务推进并留下 pending actions，等 GitHub 恢复后由动作执行器对账补做；需要同步远端校验的 `submit` 与 `sync` 返回 `github-error` 502，不改状态。
 
+请求因调用方取消而结束、错误为 `context.Canceled` 时记 INFO；因超过时限而结束、错误为 `context.DeadlineExceeded` 时记 ERROR；同一错误链同时包含两者时按超时记 ERROR。
+
 ### 入口错误与失败文本
 
 HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不同；直接 HTTP 的请求体媒体类型拒绝与 MCP 重放的缺失 body 必须区分。
