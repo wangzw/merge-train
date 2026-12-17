@@ -132,9 +132,14 @@ func (st *trainEventStream) Latest(ctx context.Context) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	var latest int64
 	svc := st.source.svc
-	err := svc.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	// Finish the read before honoring caller cancellation; an interrupted SELECT is logged as an ERROR.
+	queryCtx := context.WithoutCancel(ctx)
+	err := svc.db.WithContext(queryCtx).Transaction(func(tx *gorm.DB) error {
 		row, found, err := svc.store.targetByKey(tx, svc.repoKey(), st.target)
 		if err != nil {
 			return err
@@ -147,6 +152,9 @@ func (st *trainEventStream) Latest(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("train: reading subscription cursor: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return strconv.FormatInt(latest, 10), nil
 }
 
@@ -154,12 +162,16 @@ func (st *trainEventStream) Read(ctx context.Context, after string, notBefore ti
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return events.Page{}, err
+	}
 	svc := st.source.svc
 	repo := svc.repoKey()
 	var page events.Page
 	observedEnding := false
 	observedLimit := int64(0)
-	err := svc.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	queryCtx := context.WithoutCancel(ctx)
+	err := svc.db.WithContext(queryCtx).Transaction(func(tx *gorm.DB) error {
 		row, found, err := svc.store.targetByKey(tx, repo, st.target)
 		if err != nil {
 			return err
@@ -292,6 +304,9 @@ func (st *trainEventStream) Read(ctx context.Context, after string, notBefore ti
 	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return events.Page{}, fmt.Errorf("train: reading subscription events: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return events.Page{}, err
 	}
 	if observedEnding && !st.ending {
 		st.ending = true

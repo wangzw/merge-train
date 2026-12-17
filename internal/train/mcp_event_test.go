@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
@@ -18,10 +20,12 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/vislake/speed/pkg/core"
+	"github.com/vislake/speed/pkg/db/sqlite"
 	speedhttp "github.com/vislake/speed/pkg/http"
 	"github.com/vislake/speed/pkg/mcp/events"
 	"github.com/vislake/speed/pkg/mcp/manifest"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 )
 
 func resolveTrainEventSchema(t *testing.T, raw json.RawMessage) *jsonschema.Resolved {
@@ -2228,4 +2232,161 @@ func TestTrainEventModuleRegistryWiring(t *testing.T) {
 			t.Errorf("Init after close attempts = %d, want 2", got)
 		}
 	})
+}
+
+type trainEventStatementLogger struct {
+	handler *captureLogHandler
+}
+
+func (l *trainEventStatementLogger) LogMode(gormlogger.LogLevel) gormlogger.Interface { return l }
+func (l *trainEventStatementLogger) Info(context.Context, string, ...any)             {}
+func (l *trainEventStatementLogger) Warn(context.Context, string, ...any)             {}
+func (l *trainEventStatementLogger) Error(context.Context, string, ...any)            {}
+
+func (l *trainEventStatementLogger) Trace(ctx context.Context, _ time.Time, fc func() (string, int64), err error) {
+	if err == nil || errors.Is(err, gorm.ErrRecordNotFound) {
+		return
+	}
+	statement, _ := fc()
+	record := slog.NewRecord(time.Now(), slog.LevelError, "statement failed", 0)
+	record.AddAttrs(slog.String("classes", err.Error()), slog.String("statement", statement))
+	_ = l.handler.Handle(ctx, record)
+}
+
+func newTrainEventCaptureEnv(t *testing.T) (*readOnlyTestEnv, *captureLogHandler) {
+	t.Helper()
+	capture := &captureLogHandler{}
+	cfg := supportTestConfig()
+	gh := newFakeGitHub()
+	gh.setBranch("main", "head-main")
+	clk := newTestClock(supportTestTime)
+	dsn := filepath.Join(t.TempDir(), "train-event-cancel.db") + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	runSpeedMigrations(t, dsn)
+	db, err := gorm.Open(sqlite.Dialector(dsn), &gorm.Config{Logger: &trainEventStatementLogger{handler: capture}})
+	if err != nil {
+		t.Fatalf("opening capture database: %v", err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatalf("reaching capture database pool: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("closing capture database pool: %v", err)
+		}
+	})
+	svc, db := newSupportTestServiceWithDB(t, cfg, gh, clk, db)
+	svc.logger = slog.New(capture)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancel()
+		_ = svc.Stop(ctx)
+	})
+	actor, perr := svc.actorFor(context.Background(), "main", targetAutoRegister)
+	if perr != nil {
+		t.Fatalf("registering main target: %v", perr)
+	}
+	env := &readOnlyTestEnv{
+		actorTestEnv: &actorTestEnv{svc: svc, db: db, gh: gh, clk: clk, cfg: cfg, repo: svc.repoKey(), now: supportTestTime},
+		actor:        actor,
+	}
+	return env, capture
+}
+
+func installTrainEventQueryCancel(t *testing.T, db *gorm.DB, name string, cancel context.CancelFunc) <-chan struct{} {
+	t.Helper()
+	entered := make(chan struct{})
+	var once sync.Once
+	db.Callback().Query().Before("gorm:query").Register(name, func(queryDB *gorm.DB) {
+		if _, ok := queryDB.Statement.ConnPool.(*sql.Tx); !ok {
+			return
+		}
+		once.Do(func() {
+			cancel()
+			close(entered)
+		})
+	})
+	t.Cleanup(func() { db.Callback().Query().Remove(name) })
+	return entered
+}
+
+func requireNoTrainEventStatementFailedLog(t *testing.T, capture *captureLogHandler) {
+	t.Helper()
+	for _, record := range capture.snapshot() {
+		if record.msg == "statement failed" && record.level >= slog.LevelError {
+			t.Errorf("captured statement failed ERROR: %+v", record)
+		}
+	}
+}
+
+// TestTrainEventSourceReadsSurviveCallerCancelWithoutStatementErrors checks Read and Latest finish their read-only queries when the caller cancels and then return the context error without statement failed ERROR logs.
+func TestTrainEventSourceReadsSurviveCallerCancelWithoutStatementErrors(t *testing.T) {
+	env, capture := newTrainEventCaptureEnv(t)
+	seedTrainEvents(t, env, "main", pausedDraft(supportTestTime, "paused"))
+	stream := openTrainEventStream(t, env, `{"target":"main"}`)
+
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	readEntered := installTrainEventQueryCancel(t, env.db, "test:118-read-cancel", cancelRead)
+	page, err := stream.Read(readCtx, "0", supportTestTime)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Read with caller cancel = (%+v, %v), want context.Canceled", page, err)
+	}
+	if len(page.Events) != 0 {
+		t.Errorf("Read returned %d events after caller cancel, want no page", len(page.Events))
+	}
+	select {
+	case <-readEntered:
+	default:
+		t.Fatal("Read returned before the first query ran")
+	}
+	requireNoTrainEventStatementFailedLog(t, capture)
+
+	latestCtx, cancelLatest := context.WithCancel(context.Background())
+	latestEntered := installTrainEventQueryCancel(t, env.db, "test:118-latest-cancel", cancelLatest)
+	latest, err := stream.Latest(latestCtx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Latest with caller cancel = (%q, %v), want context.Canceled", latest, err)
+	}
+	if latest != "" {
+		t.Errorf("Latest returned %q after caller cancel, want empty", latest)
+	}
+	select {
+	case <-latestEntered:
+	default:
+		t.Fatal("Latest returned before its query ran")
+	}
+	requireNoTrainEventStatementFailedLog(t, capture)
+}
+
+// TestTrainEventReadsSkipDatabaseWhenContextAlreadyCanceled checks pre-canceled Read and Latest return the context error without issuing any database query or statement failed ERROR.
+func TestTrainEventReadsSkipDatabaseWhenContextAlreadyCanceled(t *testing.T) {
+	env, capture := newTrainEventCaptureEnv(t)
+	seedTrainEvents(t, env, "main", pausedDraft(supportTestTime, "paused"))
+	stream := openTrainEventStream(t, env, `{"target":"main"}`)
+
+	var mu sync.Mutex
+	queries := 0
+	const callbackName = "test:118-count-pre-canceled-queries"
+	env.db.Callback().Query().Before("gorm:query").Register(callbackName, func(*gorm.DB) {
+		mu.Lock()
+		queries++
+		mu.Unlock()
+	})
+	t.Cleanup(func() { env.db.Callback().Query().Remove(callbackName) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if page, err := stream.Read(ctx, "0", time.Time{}); !errors.Is(err, context.Canceled) || len(page.Events) != 0 {
+		t.Fatalf("pre-canceled Read = (%+v, %v), want context.Canceled without events", page, err)
+	}
+	if latest, err := stream.Latest(ctx); !errors.Is(err, context.Canceled) || latest != "" {
+		t.Fatalf("pre-canceled Latest = (%q, %v), want context.Canceled with empty cursor", latest, err)
+	}
+	mu.Lock()
+	gotQueries := queries
+	mu.Unlock()
+	if gotQueries != 0 {
+		t.Errorf("pre-canceled Read and Latest ran %d queries, want none", gotQueries)
+	}
+	requireNoTrainEventStatementFailedLog(t, capture)
 }
