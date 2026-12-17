@@ -2,7 +2,7 @@
 
 merge-train is a local long-running service that runs a merge train for the target branches of a git project. An engineer session builds a merge segment locally and submits it; the service triggers project CI in acceptance order, processes check results and lands segments in order using fast-forward updates. When a check fails, the service collects failure evidence and lets the caller choose retry, accept failure or cancel.
 
-The service persists state in SQLite inside the project directory, processes state transitions serially per target, and exposes the same operations over HTTP and MCP.
+The service persists state in SQLite inside the project directory, processes state transitions serially per target, exposes ordinary operations over both HTTP and MCP tools, keeps the HTTP SSE `train.watch` endpoint outside MCP tools, and offers MCP events subscriptions for train events.
 
 ## Capabilities
 
@@ -76,12 +76,12 @@ The service listens only on loopback addresses (`127.0.0.1` or `::1`) and does n
 
 | Prefix or path | Purpose |
 |---|---|
-| `/api/v1/trains/` | Train operations: `train.status`, `train.submit`, `train.cancel`, `train.retry`, `train.accept`, `train.events`, `train.watch`, `train.report`, `train.sync`, `train.pause`, `train.resume`, `train.config` |
+| `/api/v1/trains/` | Train operations: `train.status`, `train.submit`, `train.cancel`, `train.retry`, `train.accept`, `train.events`, `train.watch` (HTTP SSE endpoint, not an MCP tool), `train.report`, `train.sync`, `train.pause`, `train.resume`, `train.config` |
 | `/api/v1/observe/` | Read-only observation operations: `observe.trains`, `observe.train`, `observe.changes`, `observe.report`, `observe.metrics` |
-| `/mcp/train` | MCP endpoint; tool names match operation IDs and include the `train.watch` streaming tool |
+| `/mcp/train` | MCP endpoint; tool names match operation IDs, and MCP clients that support the MCP events extension can subscribe to the `train.event` event type |
 | `/health`, `/ready`, `/openapi.json` | Health, readiness and the merged OpenAPI 3.1 document |
 
-`train.submit` only validates and accepts a merge segment; building, rebasing and pushing the segment are done by the session. The service deletes a segment branch only when the segment lands; the caller deletes the branch of a rejected submission (except a refusal carrying `branch_in_flight`, meaning an open segment uses it) and of a canceled or voided segment. `train.watch` delivers events as MCP progress notifications, requires MCP protocol version `2026-07-28` or later with a progress token, and `train.events` remains the authoritative event record. Error responses use `application/problem+json` problem documents with error codes prefixed by `urn:merge-train:`.
+`train.submit` only validates and accepts a merge segment; building, rebasing and pushing the segment are done by the session. The service deletes a segment branch only when the segment lands; the caller deletes the branch of a rejected submission (except a refusal carrying `branch_in_flight`, meaning an open segment uses it) and of a canceled or voided segment. MCP clients that support the MCP events extension and negotiate protocol version MCP `2026-07-28` subscribe to `train.event` through `events/stream`: `target` is required, optional `segment_id` and `types` narrow the events, and event id and cursor are decimal `events.id` values. A cursor reconnect resumes after the last position; unknown, expired or ahead cursors return `truncated` with a continuation position. Payloads over 16 KiB are trimmed to bounded fields with `details_omitted: true`, and `train.events` remains the authoritative event record for full events and readback by position. `train.watch` is the retained HTTP SSE endpoint for non-MCP clients and is not an MCP tool. Error responses use `application/problem+json` problem documents with error codes prefixed by `urn:merge-train:`.
 
 ## Testing
 

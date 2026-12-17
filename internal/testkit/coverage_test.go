@@ -225,7 +225,7 @@ var coverageCatalog = []coverageCatalogEntry{
 		Tests:   coverageTestRefs(coveragePkgL3, "TestReportPerformance"),
 	},
 	{
-		UseCase: "MCP 推送与重连",
+		UseCase: "MCP 事件订阅与重连",
 		Tests: coverageTestRefs(coveragePkgL3,
 			"TestMCPWatchWriteFailureUnregistersWatcher",
 			"TestMCPWatchMetricsExcludeWatch",

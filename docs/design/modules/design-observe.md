@@ -12,7 +12,7 @@ observe 是 merge-train 服务内的只读观察面，代码目录为 `internal/
 
 事件契约单独版本化。train 产生事件，observe 读取事件并加上观察面的外封装；事件 payload 的 `schema_version` 标识主版本，同一主版本只允许追加字段与新增事件类型，删除、改名、改类型或改语义必须进入新的主版本。消费方按主版本选择请求的版本，按 cursor 读取增量。
 
-observe 端点不推送。会话事件由 train 的 `train.watch` MCP 推送工具交付，推送只作提示；observe 继续为 dashboard、CLI 与不支持推送的调用方提供按 cursor 拉取与长轮询，保留期内的事件都能通过这些读取接口取得（REQ-observability-008）。
+observe 端点不推送。会话事件由 train 的 `train.event` MCP events 订阅交付，订阅只作提示；observe 继续为 dashboard、CLI 与不支持订阅的调用方提供按 cursor 拉取与长轮询，保留期内的事件都能通过这些读取接口取得（REQ-observability-008）。
 
 ## 职责
 
@@ -32,7 +32,7 @@ observe 端点不推送。会话事件由 train 的 `train.watch` MCP 推送工�
 - 合并段状态机、接收、检查调度、失败动作、落地与断枝，由 train 负责。
 - 任何写 operation，由 train 负责；observe 没有 POST、PUT、PATCH 或 DELETE 路由。
 - GitHub REST 与 Actions 调用，由 train 负责。
-- `train.watch` 的 MCP 推送工具由 train 导出；observe 不参与推送、不持有 watcher，也不把 observe 端点导出为 MCP 工具。
+- 事件类型 `train.event` 与来源由 train 声明和登记，speed mcp 提供 MCP events 扩展；HTTP `train.watch` 由 train 提供。observe 不参与订阅、不持有事件来源与 watcher，也不把 observe 端点导出为 MCP 工具。
 - 事件的产生与持久化，由 train 的 `events` 表负责；observe 只读取。
 - 判断失败原因与选择失败动作，由调用方与 train 负责（[ADR-failure-attribution-in-session](../../adr/adr-failure-attribution-in-session.md)）；observe 只投影失败证据。
 - `train.sync` 对账，由 train 负责（REQ-observability-007）；observe 不触发对账。
@@ -60,7 +60,7 @@ observe 端点不推送。会话事件由 train 的 `train.watch` MCP 推送工�
 
 observe 的每个请求在处理时经 `http.Dispatcher` 分派一个进程内 GET 到 train 的 operation。分派目标是 `observe.train-endpoint` 指定的端，默认 `api`。分派请求继承调用方请求的上下文，调用方断开时 train 的长轮询随之取消。observe 自身不读取 SQLite、不查询 GitHub、不写任何表；分派的 `train.status` 首次注册 target 时由 train 读取远端 head 并写 `targets`，这是 train 的行为，不构成 observe 的写路径。
 
-observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读取 operation；dashboard 与 CLI 走本文的 HTTP 端点。底层状态与报告仍经 train 的 MCP 工具可用，系统能力继续满足 MCP 与 HTTP 双入口的要求（REQ-operations-004）；observe 只增加 dashboard 需要的投影，不增加第二套 MCP 工具。
+observe 端点不导出为 MCP 工具。MCP 调用方继续使用 train 的读取 operation 与 `train.event` MCP events 事件订阅；dashboard 与 CLI 走本文的 HTTP 端点。底层状态与报告仍经 train 的 MCP 工具可用，系统能力继续满足 MCP 与 HTTP 双入口的要求（REQ-operations-004）；observe 只增加 dashboard 需要的投影，不增加第二套 MCP 工具。
 
 端点版本用 `Accept: application/vnd.merge-train.observe+json; version=1` 协商；省略 `Accept` 或省略版本参数时取 1。请求的主版本不是 1 时返回 406，附 `supported_schemas`。事件主版本由事件 payload 的 `schema_version` 单独表达，与端点版本无关。
 
@@ -180,6 +180,8 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 ### `observe.changes`
 
 按 cursor 读取事件增量。`cursor` 是上一次应答的 `next_cursor`；省略时从当前最新 cursor 开始，不重放历史。`wait` 是最长等待秒数，取值 0 到 30，默认 0。
+
+`observe.changes` 是 `train.events` 的回读路径；MCP events 的 `train.event` 订阅由 train 的 `train.event` 事件来源在只读事务中读取 `events` 表，经 speed mcp 的 `events/stream` 交付，不经过 observe。`observe.changes` 继续透传 `cursor-expired`，不支持订阅的调用方仍可从这里拉取保留期内事件。
 
 `ChangePage`：
 
@@ -310,7 +312,7 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | `merge_train_failure_wait_seconds` | histogram | s | `target`、`action` | 失败合并段从进入 `failed` 到调用方动作、超时或间接作废的等待，`action` 取 `retry`、`accept`、`cancel`、`timeout`、`superseded`、`urgent_insert`、`target_changed`、`branch_changed`、`target_missing` |
 | `merge_train_segment_duration_seconds` | histogram | s | `target`、`kind`、`outcome` | 合并段从接收到结束的总耗时，`outcome` 取 `landed`、`voided` |
 | `merge_train_breakage_duration_seconds` | histogram | s | `target` | 断枝从打开到关闭的持续时间 |
-| `merge_train_operation_duration_seconds` | histogram | s | `operation`、`status` | operation 处理耗时，不含长轮询等待与 `train.watch` 流式调用；`operation` 取 operationId，`status` 为 HTTP 状态码 |
+| `merge_train_operation_duration_seconds` | histogram | s | `operation`、`status` | operation 处理耗时，不含长轮询等待与 HTTP `train.watch` 流式调用；MCP events 订阅请求不计入；Guard 重放的 `train.status` 按普通 `train.status` 请求计一个样本；`operation` 取 operationId，`status` 为 HTTP 状态码 |
 | `merge_train_events_wait_seconds` | histogram | s | `operation` | 长轮询实际等待时长，`operation` 取 `train.events` 或 `observe.changes` |
 | `merge_train_github_request_duration_seconds` | histogram | s | `method`、`outcome` | 每次 GitHub REST 请求耗时，`method` 为 Client 方法名，`outcome` 取 `ok`、`error`；不含限流门等待 |
 | `merge_train_tick_duration_seconds` | histogram | s | `target` | 每个 target 的 tick 从取得工作锁到结束的耗时 |
@@ -330,7 +332,7 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | `merge_train_check_wait_seconds`、`merge_train_land_wait_seconds`、`merge_train_failure_wait_seconds` | 1、5、15、30、60、120、300、600、1800 |
 | `merge_train_breakage_duration_seconds` | 60、300、600、1800、3600、14400、86400 |
 
-`operation` 标签取 operationId。MCP 工具调用重放的 HTTP 请求按对应 operation 计一次，MCP 传输层请求不另计；observe 经 `Dispatcher` 转发的内部请求带标记，不重复计量。长轮询 operation 的处理耗时不包含实际等待，等待时长单独记入 `merge_train_events_wait_seconds`。`train.watch` 是长连接推送工具，不记入 `merge_train_operation_duration_seconds`；观察中间件在路由匹配时跳过它。
+`operation` 标签取 operationId。MCP 工具调用重放的 HTTP 请求按对应 operation 计一次，MCP 传输层请求与 `/mcp/train` 的 `events/*` 订阅请求不在 operation 路由，不另计；observe 经 `Dispatcher` 转发的内部请求带标记，不重复计量。长轮询 operation 的处理耗时不包含实际等待，等待时长单独记入 `merge_train_events_wait_seconds`。HTTP `train.watch` 是长连接 SSE，不记入 `merge_train_operation_duration_seconds`，观察中间件在路由匹配时跳过它。Guard 重放的 `train.status` 不带 observe 私有内部标记，按普通 `train.status` 请求计一个样本，一次重放计一个样本，没有任何路径跳过它；订阅打开与事件投递都不增加 operation 样本。
 
 指标集合使用 gauge、counter 与 histogram。比率限制在 0 到 1；时长、计数与年龄小于 0 时取 0。`merge_train_*_30d` 与报告直方图是 30 天窗口快照，不保证单调；`observe_*` 计数器与进程内直方图（operation、events wait、github request、tick）由本进程维护，重启后归零。报告直方图按窗口内完成事件计算，分桶与上表一致。
 
@@ -521,7 +523,7 @@ type Reader interface {
 - `RecordHistogram` 按指标定义表校验指标名、标签键与标签值；未知名称、未知标签或非法值丢弃样本，不 panic，不阻塞调用方。合法样本同时写入进程内累计桶与可用的同步 OTel Histogram 仪器，OTel 不通过收集回调重放桶。
 - 记录器按指标名与标签组合保存累计桶计数与和，并发安全；标签组合数由固定枚举与 `allowed-targets` 限定，`train.max-targets` 限制动态 target 记录总数；检查或 job 名称不进入记录器。
 - `Histograms` 返回按指标名与标签排序的副本；进程内直方图随进程生命周期，重启后归零。
-- observe 在 serve 装配时向 `api` 端点注册 `StageObserve` 观察中间件。中间件只记录已注册 operation 路由：MCP 传输层、静态路由与 `train.watch` 跳过，MCP 工具调用重放的 operation 路由计一次；observe 通过 speed http 的内部调度选项发起分派，该选项在请求上下文打标记，公开请求头不能伪造，带标记的内部请求跳过。中间件在上下文中放入一个可变的 wait 计量器，`train.events` 与 `observe.changes` 的 handler 向它累加实际等待秒数；中间件从总耗时扣除后记入 operation 耗时，等待时长单独记入 events wait。
+- observe 在 serve 装配时向 `api` 端点注册 `StageObserve` 观察中间件。中间件只记录已注册 operation 路由：MCP 传输层、静态路由与 HTTP `train.watch` 跳过，MCP 工具调用重放的 operation 路由计一次；`/mcp/train` 的 events 订阅请求不在 operation 路由，不计入；observe 通过 speed http 的内部调度选项发起分派，该选项在请求上下文打标记，公开请求头不能伪造，带标记的内部请求跳过。Guard 重放的 `train.status` 不带该私有内部标记，按普通 `train.status` 请求计一个样本，一次重放计一个样本，没有任何路径跳过它。中间件在上下文中放入一个可变的 wait 计量器，`train.events` 与 `observe.changes` 的 handler 向它累加实际等待秒数；中间件从总耗时扣除后记入 operation 耗时，等待时长单独记入 events wait。
 - `observe.metrics` 为 false 时宿主注入空实现；train 与 github 收到 nil 或空实现时跳过记录，行为不变。
 
 ## 核心算法与流程

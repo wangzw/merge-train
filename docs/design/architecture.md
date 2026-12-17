@@ -1,10 +1,10 @@
 # 架构
 
-merge-train 为每个纳入管理的 git 项目运行一个常驻进程，替该项目的一个或多个 target 分支执行合并火车。会话查询当前落点，自己构建合并段并提交；服务只校验合并段与提交位置的线性关系，按接收顺序调度检查、失败动作与落地。MCP 工具由同一批 HTTP operation 导出（[REF-mcp](../references.md)），人、dashboard 与 Claude 使用同一份状态。
+merge-train 为每个纳入管理的 git 项目运行一个常驻进程，替该项目的一个或多个 target 分支执行合并火车。会话查询当前落点，自己构建合并段并提交；服务只校验合并段与提交位置的线性关系，按接收顺序调度检查、失败动作与落地。普通 MCP 工具由同一批 HTTP operation 导出（[REF-mcp](../references.md)），会话事件由 MCP events 扩展（[REF-mcp-events](../references.md)）的 `train.event` 订阅交付；人、dashboard 与 MCP 客户端使用同一份状态。
 
 ## 概览
 
-系统的边界是项目。一个项目对应一个 git 仓库、一个 `.merge-train/` 状态目录和一个服务进程。项目之间不共享内存、数据库或运行文件。服务内部按 target 分 actor，每个 actor 串行处理该 target 的合并段接收、检查、落地与失败处理。会话在服务之外构建合并段，二者只通过查询与提交接口交互。服务只提供 HTTP operation 与 MCP 工具；与外部 skill、ledger 或 dashboard 的集成和界面实现不在系统范围内，由消费方自行接入。
+系统的边界是项目。一个项目对应一个 git 仓库、一个 `.merge-train/` 状态目录和一个服务进程。项目之间不共享内存、数据库或运行文件。服务内部按 target 分 actor，每个 actor 串行处理该 target 的合并段接收、检查、落地与失败处理。会话在服务之外构建合并段，二者只通过查询与提交接口交互。服务提供 HTTP operation、MCP 工具与 MCP events 事件订阅；与外部 skill、ledger 或 dashboard 的集成和界面实现不在系统范围内，由使用方自行接入。
 
 ### 核心概念
 
@@ -41,9 +41,9 @@ flowchart TB
 | rebase 需要推理能力 | 会话构建合并段，服务不做 rebase、不做 cherry-pick（[ADR-rebase-in-session](../adr/adr-rebase-in-session.md)） | 模块间调用关系、安全边界 |
 | 失败定位成本高 | 不做二分；调用方选择 cancel 或超时时，整段作废，后续合并段一并作废（[ADR-no-bisection](../adr/adr-no-bisection.md)） | 失败与降级、架构不变量 |
 | 失败处理需要语义判断 | 服务收集证据，调用方选择 retry、accept 或 cancel（[ADR-failure-attribution-in-session](../adr/adr-failure-attribution-in-session.md)） | 失败与降级 |
-| agent 与人需要同一份状态 | HTTP operation 同时导出 MCP 工具 | 模块间调用关系 |
+| agent 与人需要同一份状态 | 普通 HTTP operation 同时导出 MCP 工具；HTTP `train.watch` 保留为非 MCP 的 SSE 入口；事件经 MCP events 订阅交付 | 模块间调用关系 |
 | 项目之间需要隔离 | 状态、锁、日志都在项目内；会话的构建 worktree 也在项目内 | 逻辑部署架构、安全边界 |
-| 临时集成分支不需要改配置 | 默认 target 加模式白名单，匹配的 target 首次提交时自动注册（[ADR-dynamic-targets](../adr/adr-dynamic-targets.md)） | 安全边界 |
+| 临时集成分支不需要改配置 | 默认 target 加模式白名单，匹配的 target 首次查询、提交或订阅（Guard 重放 `train.status`）时自动注册（[ADR-dynamic-targets](../adr/adr-dynamic-targets.md)） | 安全边界 |
 
 ## 模块依赖图
 
@@ -76,7 +76,7 @@ graph TD
     Testing -.-> HTTP
 ```
 
-箭头表示调用或依赖方向。`host` 是进程入口，装配 speed 的配置、日志、存储、HTTP 与 MCP 模块，以及 `train` 与 `observe`。`train` 依赖 `github` 客户端访问 GitHub；`github` 不感知火车状态，读接口按 required check 身份与查询范围过滤，不把仓库内无关 workflow 的检查数据返回给 `train`。宿主还创建进程内指标记录器，交给 train 与 observe，train 把记录接口传给 github；记录器不持久化，重启归零。`observe` 只读 `train` 的快照与事件，经 HTTP 输出。`testing` 是测试支撑，虚线表示只在测试装配中使用，不进入生产进程；它通过 HTTP/分派边界驱动 `train` 与 fake GitHub，不直接 import `github` 生产实现。`internal/metrics` 是共享的进程内指标记录器，由宿主创建并注入 train、github 与 observe。项目 git 仓库与 GitHub 是进程外的边界，服务对项目仓库只做读取与 ref 更新，不构建合并段。
+箭头表示调用或依赖方向。`host` 是进程入口，装配 speed 的配置、日志、存储、HTTP 与 MCP 模块，以及 `train` 与 `observe`。`speed mcp` 提供 MCP events 扩展；host 装配时 `train` 通过可选的 `events.Registry` 登记 `train.event` 事件来源，Registry 缺席时跳过登记。`train` 依赖 `github` 客户端访问 GitHub；`github` 不感知火车状态，读接口按 required check 身份与查询范围过滤，不把仓库内无关 workflow 的检查数据返回给 `train`。宿主还创建进程内指标记录器，交给 train 与 observe，train 把记录接口传给 github；记录器不持久化，重启归零。`observe` 只读 `train` 的快照与事件，经 HTTP 输出。`testing` 是测试支撑，虚线表示只在测试装配中使用，不进入生产进程；它通过 HTTP/分派边界驱动 `train` 与 fake GitHub，不直接 import `github` 生产实现。`internal/metrics` 是共享的进程内指标记录器，由宿主创建并注入 train、github 与 observe。项目 git 仓库与 GitHub 是进程外的边界，服务对项目仓库只做读取与 ref 更新，不构建合并段。
 
 ## 逻辑部署架构
 
@@ -129,7 +129,7 @@ sequenceDiagram
 
 speed 的 mcp 模块把一次 MCP 调用重放为进程内 HTTP 调用，经过与直接 HTTP 调用相同的路由与中间件。`train` 的读 operation，即 `train.status`、`train.report`、`train.events` 与 `train.config`，直接读取持久化数据，不把读取投递给 target actor，也不访问 GitHub；写 operation 才向 target actor 投递消息，由 actor 串行推进状态。读操作中 `train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行，未登记、失效或没有基线的 target 仍在登记与恢复路径上访问 GitHub；`train.report` 直接读 SQLite，在一个只读事务里读取报告所需记录；`train.events` 直接读 SQLite，每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。提交操作在 actor 接受后立即返回合并段 id 与事件游标；检查由 actor 异步启动。
 
-`train.watch` 是推送例外：客户端以 `tools/call` 调用它并保持请求打开，speed mcp 重放 `text/event-stream` operation，把每条事件作为 `notifications/progress` 送回，调用关闭即取消。推送不持久化、不补发、不保证顺序；`events` 表与 `train.events` 仍是权威事件记录，会话据此补齐与去重。
+会话事件经 MCP events 扩展交付（[ADR-mcp-push-events](../adr/adr-mcp-push-events.md)）：`train` 声明 `train.event` 事件类型，以 `train.status` 为 Guard，并把来源登记到可选的 `events.Registry`；speed mcp 在 `/mcp/train` 提供 `events/list` 与 `events/stream`，按 `target`、`segment_id` 与 `types` 过滤。订阅读取 SQLite 的 `events` 表，经 target actor 的广播唤醒通道在提交后唤醒；`train.events` 按位置回读，仍是完整事件的权威记录。订阅载荷超过 16 KiB 时只保留有界字段并标 `details_omitted: true`，完整内容用事件 id 从 `train.events` 读取。Guard 每 5 分钟重放 `train.status`，首次订阅经 Guard 自动注册新 target；target 失效时先送 `target_missing` 再以 `terminated` 结束。HTTP `GET /api/v1/trains/{target}/watch` 保留为非 MCP 的原始 SSE 入口，不再导出为 MCP 工具。
 
 ## 数据流
 
@@ -142,8 +142,11 @@ flowchart LR
     Store --> API["HTTP operation"]
     Events --> API
     API -->|写请求| Actor
-    Events --> Watcher["train.watch watcher"]
-    Watcher --> Client["MCP / dashboard"]
+    Events --> Source["train.event 事件来源"]
+    Source --> EventStream["speed mcp events/stream"]
+    EventStream --> Client["MCP 客户端 / dashboard"]
+    Events --> Watcher["HTTP train.watch watcher"]
+    Watcher --> Client
     API --> Client
     Client --> Builder["会话：查询下一基点并构建合并段"]
     Builder --> Repo["项目 git 仓库"]
@@ -151,13 +154,13 @@ flowchart LR
     Actor --> GitHub["check request 与 target 更新"]
 ```
 
-SQLite 是状态的唯一真相。轮询在 actor 之外访问 GitHub，按 required checks 与检查请求过滤 GitHub 的检查数据；actor 在写事务里重新检查合并段的状态，再写检查运行记录、状态与事件。事件提交后投给该 target 的 watcher，经 `train.watch` 的 SSE 流送到 MCP 客户端；丢失的提示由 `train.events` 回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；提交的远端 head 读取与 git 线性校验在 target actor 之外执行，actor 接收提交、创建 check request，落地是对 target 的唯一写操作。
+SQLite 是状态的唯一真相。轮询在 actor 之外访问 GitHub，按 required checks 与检查请求过滤 GitHub 的检查数据；actor 在写事务里重新检查合并段的状态，再写检查运行记录、状态与事件。事件提交后经 `train.event` 事件来源读取，由 speed mcp 的 `events/stream` 送到 MCP 客户端；HTTP `train.watch` watcher 把事件作为原始 SSE 帧送到非 MCP 客户端。订阅载荷按 16 KiB 裁剪，缺失或裁剪的事件由 `train.events` 按位置回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；提交的远端 head 读取与 git 线性校验在 target actor 之外执行，actor 接收提交、创建 check request，落地是对 target 的唯一写操作。
 
 ## 跨切面设计
 
 ### 错误模型
 
-对外的 operation 失败返回 speed 的 problem document，`type` 固定为 `urn:merge-train:` 加错误码，错误码集合为 `invalid-request`、`not-found`、`invalid-state`、`conflict`、`github-error`、`auth-error`、`rate-limited`、`branch-protected`、`config-error`、`dependency-unavailable`、`cursor-expired`、`timeout`。普通 MCP 工具调用方收到 `isError` 工具结果，文本按来源区分：重放目标返回非 2xx 时是目标应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时是 speed mcp 生成的 503 `about:blank` problem document；重放前拒绝与结果超过 `mcp.max-result-bytes` 时是纯文本错误。未知工具由 MCP SDK 返回 JSON-RPC/HTTP 协议错误，不是工具结果。`train.watch` 是推送工具例外：成功结束是空结果，事件经 `notifications/progress` 送达；缺少进度令牌、协议过旧、非 SSE 成功应答、事件超限与坏帧的错误文本由 speed mcp 生成，不是 problem document；重放目标返回非 2xx 时文本是目标应答体原文，重放分派被拒时是 speed mcp 的 503 `about:blank` problem document。内部错误标识不跨出 `train` 模块。
+对外的 operation 失败返回 speed 的 problem document，`type` 固定为 `urn:merge-train:` 加错误码，错误码集合为 `invalid-request`、`not-found`、`invalid-state`、`conflict`、`github-error`、`auth-error`、`rate-limited`、`branch-protected`、`config-error`、`dependency-unavailable`、`cursor-expired`、`timeout`。普通 MCP 工具调用方收到 `isError` 工具结果，文本按来源区分：重放目标返回非 2xx 时是目标应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时是 speed mcp 生成的 503 `about:blank` problem document；重放前拒绝与结果超过 `mcp.max-result-bytes` 时是纯文本错误。未知工具（包括旧的 `train.watch`）由 MCP SDK 返回 JSON-RPC/HTTP 协议错误，不是工具结果。MCP events 订阅的错误走 `/mcp/train` 的 JSON-RPC 与事件流：参数或 Guard 400 为 `-32602`，target 不存在或失效为 `-32024`，来源结束为 `terminated`（`-32023`），暂时读取失败为 `error` 帧并按 1 秒到 30 秒退避重读，排空写最终结果不写 `terminated`；单条事件超过 `mcp.max-event-bytes` 时跳过该事件并标记 `truncated`。HTTP `train.watch` 在流建立前失败返回 problem document，建立后的流不产生工具错误。内部错误标识不跨出 `train` 模块。
 
 ### 认证与授权边界
 
@@ -177,11 +180,11 @@ GitHub 不可达或返回 5xx 时，当前 tick 不推进状态，按指数退�
 
 ### 可观测性
 
-`events` 表是主要的观测流，记录接收、重试请求、检查运行开始与结束、失败、接受、作废、落地、暂停、恢复与断枝开关；事件经 `train.watch` 推送给会话，`train.events` 提供按位置回读。GET operation 提供 target 快照、队列、事件增量与报告；`train.report` 返回 CI 优化明细，随 MCP 工具导出。服务日志写入项目的 `.merge-train/logs/`。指标包含 gauge、counter 与 histogram：快照与 30 天报告指标由 observe 投影，接口耗时、长轮询等待、GitHub 请求与 tick 耗时写入进程内记录器；启用 speed 的 observability 模块时，指标与追踪经 OpenTelemetry 输出，该模块缺席不影响火车运行。
+`events` 表是主要的观测流，记录接收、重试请求、检查运行开始与结束、失败、接受、作废、落地、暂停、恢复与断枝开关；事件经 `train.event` MCP events 订阅交付，载荷按 16 KiB 裁剪并标 `details_omitted`，`train.events` 提供按位置回读与完整内容，HTTP `train.watch` 保留为非 MCP SSE 入口。observe 继续为 dashboard、CLI 与不支持订阅的调用方提供拉取与长轮询。GET operation 提供 target 快照、队列、事件增量与报告；`train.report` 返回 CI 优化明细，随 MCP 工具导出。服务日志写入项目的 `.merge-train/logs/`。指标包含 gauge、counter 与 histogram：快照与 30 天报告指标由 observe 投影，接口耗时、长轮询等待、GitHub 请求与 tick 耗时写入进程内记录器；MCP events 订阅请求不在 operation 路由，不计入接口耗时直方图，Guard 重放的 `train.status` 按普通 `train.status` 请求计一个样本。启用 speed 的 observability 模块时，指标与追踪经 OpenTelemetry 输出，该模块缺席不影响火车运行。
 
 ### 性能与容量目标
 
-轮询间隔默认 20 秒，可配置；接收合并段后，有容量就立即启动检查，不等轮询，这次调度只使用已记录的 target 状态与容量快照，不执行 tick 的读步骤，外部改动、分支变化或断枝在 tick 观察到之前可能让合并段先启动一次检查，断枝打开后已在检查的普通合并段仍继续检查与落地；检查运行完成到状态推进的延迟不超过一个轮询间隔加一次 GitHub 请求的往返。事件提交后即时投给本进程的 watcher；推送不保证送达，`train.events` 长轮询的等待上限为 30 秒。一个项目一个进程，进程的内存与文件句柄随 target 数和未落地合并段数线性增长。同一 target 的接收与落地串行，不同 target 之间并行。
+轮询间隔默认 20 秒，可配置；接收合并段后，有容量就立即启动检查，不等轮询，这次调度只使用已记录的 target 状态与容量快照，不执行 tick 的读步骤，外部改动、分支变化或断枝在 tick 观察到之前可能让合并段先启动一次检查，断枝打开后已在检查的普通合并段仍继续检查与落地；检查运行完成到状态推进的延迟不超过一个轮询间隔加一次 GitHub 请求的往返。事件提交后经 actor 唤醒通道唤醒订阅来源，由 speed mcp 的 `events/stream` 送到本进程的订阅者；来源不设缓冲，慢订阅者由 speed 在 30 秒写出超时后结束，订阅载荷按 16 KiB 裁剪；HTTP `train.watch` 的每个 watcher 缓冲 64 帧；`train.events` 长轮询的等待上限为 30 秒。一个项目一个进程，进程的内存与文件句柄随 target 数和未落地合并段数线性增长。同一 target 的接收与落地串行，不同 target 之间并行。
 
 ### 安全边界
 
@@ -195,7 +198,7 @@ GitHub token 的最小权限是仓库内容写、pull request 写、checks 读�
 4. 同一项目同时只有一个服务实例，实例由 `.merge-train/daemon.lock` 的文件锁判定。
 5. 服务不构建合并段、不做 rebase、不做 cherry-pick；合并段由会话构建，服务只校验线性关系。
 6. 普通提交的线性校验只有三项：合并段分支的远端 head 等于提交的 head；base 等于下一基点；head 是 base 的线性后代且路径上没有 merge commit。接收还要求 target 匹配 `allowed-targets`、分支存在且以 `train/<target>/` 开头、同一分支跨 target 没有未落地合并段、未达到容量（urgent 按作废后剩余段数计算）、target 未暂停（普通段另要求未断枝）。urgent 提交的 base 是 target head 或某个未落地合并段的 head。
-7. MCP 工具与 HTTP operation 同源，不存在只提供给 MCP 的旁路，也没有第二套状态读取路径。
+7. 普通 MCP 工具与 HTTP operation 同源；事件订阅以 `train.status` 为 Guard 读取同一 `events` 表，HTTP `train.watch` 与 `train.events` 访问同一事件记录；没有第二套状态读取路径或写入路径。
 8. 失败合并段不做二分；调用方选择 cancel 时，整段作废，后续合并段一并作废，下一基点回退。
 9. 服务只监听回环地址（`127.0.0.1` 或 `::1`）。远程访问必须同时引入认证模块并取消 operation 的公开声明。
 

@@ -13,6 +13,7 @@
 ## 职责
 
 - 提供 `train.status`、`train.events` 等查询，返回 target head、下一基点、已接收未落地的合并段与资源状态。
+- 声明并登记 `train.event` 事件类型与来源，按 target、segment 与事件类型过滤持久事件，供 MCP events 订阅交付。
 - 接收 `train.submit`，校验 target 模式（[ADR-dynamic-targets](../../adr/adr-dynamic-targets.md)）、合并段分支、base 与下一基点的关系、线性历史，记录合并段并更新下一基点。
 - 按接收顺序与资源容量启动检查运行，创建 check request，轮询 GitHub 的检查结果。
 - 判定检查结果；失败时暂停该合并段并收集证据，等待调用方选择 retry、accept 或 cancel（[ADR-failure-attribution-in-session](../../adr/adr-failure-attribution-in-session.md)）。
@@ -25,7 +26,7 @@
 ### 非职责
 
 - 监听端口、解析 HTTP、挂载路由与中间件，这些由 speed 的 http 模块负责。
-- 应答 MCP 协议与生成工具清单，这些由 speed 的 mcp 模块从 `http.Spec` 生成。
+- 应答 MCP 协议、生成工具清单与实现 MCP events 扩展的订阅流，这些由 speed 的 mcp 模块负责；`train` 只声明 `train.event` 事件类型并登记事件来源。
 - 建立数据库连接、执行迁移、管理连接池与字段加密，这些由 speed 的 db 模块负责；`train` 只声明自己拥有的迁移。
 - 判断一个分支是否已验收，或管理 issue 与 workflow 状态。提交请求只记录 `requested_by` 与不透明的 `tag`。
 - 判断失败原因。调用方根据证据选择 retry、accept 或 cancel，模块只收集证据并执行动作。
@@ -38,7 +39,7 @@
 
 ### HTTP operation
 
-普通 operation 以 `http.NewOperation` 声明，带 `http.ExportTool(http.Tool{Servers: []string{"train"}})`，因此同时是 HTTP 端点与 MCP 工具。`train.watch` 以 `http.NewReplyOperation` 声明，handler 返回 `http.SSEReply(200, ...)`，成功应答媒体类型为 `text/event-stream`，其余成功应答都是 JSON。路径前缀为 `/api/v1/trains`。错误使用 speed 的 problem document。operation 声明为公开，服务只监听回环地址。
+普通 operation 以 `http.NewOperation` 声明，带 `http.ExportTool(http.Tool{Servers: []string{"train"}})`，因此同时是 HTTP 端点与 MCP 工具。`train.watch` 以 `http.NewReplyOperation` 声明，只用于 OpenAPI 与 operation 元数据；实际 HTTP handler 是 `routes.go` 注册的原始 gin handler `newWatchHandler`，它写响应头与状态码并用 `speedhttp.NewSSEWriter` 写出事件流。成功应答媒体类型为 `text/event-stream`，只保留 HTTP SSE，不带 MCP 导出注解，不是 MCP 工具。`train.event` 作为 `events.Type` 声明并登记事件来源，由 speed mcp 的 MCP events 扩展（[REF-mcp-events](../../references.md)）提供 `events/list` 与 `events/stream`。其余成功应答都是 JSON。路径前缀为 `/api/v1/trains`。错误使用 speed 的 problem document。operation 声明为公开，服务只监听回环地址。
 
 | operationId | 方法与路径 | 请求 | 成功应答 |
 |---|---|---|---|
@@ -48,14 +49,14 @@
 | `train.retry` | `POST /api/v1/trains/segments/{id}/retry` | 路径参数 `id`；`requested_by` | `state`、`cursor` |
 | `train.accept` | `POST /api/v1/trains/segments/{id}/accept` | 路径参数 `id`；`reason`、`requested_by` | `state`、`cursor` |
 | `train.events` | `GET /api/v1/trains/{target}/events` | 查询参数 `since`、`wait`、`limit`、`until` | `events`、`next_cursor`、`has_more` |
-| `train.watch` | `GET /api/v1/trains/{target}/watch` | 路径参数 `target` | `text/event-stream` 事件帧 |
+| `train.watch` | `GET /api/v1/trains/{target}/watch` | 路径参数 `target` | `text/event-stream` 事件帧；仅 HTTP SSE，不是 MCP 工具 |
 | `train.report` | `GET /api/v1/trains/{target}/report` | 可选 `since` | 结构化报告，JSON |
 | `train.sync` | `POST /api/v1/trains/{target}/sync` | 路径参数 `target` | `cursor`、`observed_at` |
 | `train.pause` | `POST /api/v1/trains/{target}/pause` | `reason`、`requested_by` | `state`、`since`、`reason` |
 | `train.resume` | `POST /api/v1/trains/{target}/resume` | 可选 `reason`、`requested_by` | `state` |
 | `train.config` | `GET /api/v1/trains/config` | 无 | 生效配置与来源 |
 
-写 operation 只把请求投递给 actor 并返回事件游标，不等待检查或落地完成。事件由 `train.watch` 推送给保持工具调用打开的会话，`train.events` 用于回读与补齐。
+写 operation 只把请求投递给 actor 并返回事件游标，不等待检查或落地完成。事件由 `train.event` MCP events 订阅交付给会话，`train.events` 用于按位置回读、补齐与读取完整事件；HTTP `train.watch` 是保留给非 MCP 客户端的原始 SSE 入口。
 
 路径参数中的 `target` 用 `~` 代替 `/`，例如 `integ/release-1` 写作 `integ~release-1`；服务解析路径时还原为分支名。请求体与查询参数中的 `target` 使用原名。
 
@@ -63,31 +64,31 @@
 
 operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 operation 的 Summary、Description、请求类型、应答类型与 Response 集合生成两份对外契约，生成结果入库并由测试逐字节比对：
 
-- `internal/train/openapi/train.json`：OpenAPI 3.1 fragment，由 `speed/http/openapigen` 从 operation 声明生成，包含路径、参数、请求与应答的 components schema、每个 operation 可能返回的错误状态与共享 `Problem` schema。`train.watch` 的 200 应答媒体类型为 `text/event-stream`，成功体由 `ReplyOperation` 的 Response 声明。
-- `internal/train/mcp/tools.json`：MCP 工具清单，由 `http.Spec` 的 `ExportTool` 注解生成，列出每个工具的名称、description、annotations、输入 schema 与成功应答媒体类型。成功应答为 `text/event-stream` 的工具是推送工具。测试通过 speed mcp 列出工具并与清单比较。
+- `internal/train/openapi/train.json`：OpenAPI 3.1 fragment，由 `speed/http/openapigen` 从 operation 声明生成，包含路径、参数、请求与应答的 components schema、每个 operation 可能返回的错误状态与共享 `Problem` schema。`train.watch` 仍在 OpenAPI 中保留路径、参数与 200 应答媒体类型 `text/event-stream`，但 operation 声明已去掉 `http.ExportTool` 注解，生成文件中没有 `x-speed-mcp` 导出扩展。
+- `internal/train/mcp/tools.json`：MCP 工具清单，由 `http.Spec` 的 `ExportTool` 注解生成，列出每个工具的名称、description、annotations、输入 schema 与成功应答媒体类型。`train.watch` 不带导出注解，不在清单中，清单中也没有任何成功应答为 `text/event-stream` 的工具。测试通过 speed mcp 列出工具并与清单比较。
 
 `Problem` 使用 speed 的 problem document：`Content-Type: application/problem+json`，固定字段 `type`（`urn:merge-train:<错误码>`）、`title`、`status`、`detail`；错误表列出的附加字段（如 `next_base`、`insert_points`、`allowed_targets`）是该 operation 的扩展属性，在 fragment 中按状态声明。每个 operation 的 Response 集合封闭，只列实际可能出现的成功与错误状态。
 
-所有 train operation 都导出为 MCP 工具，工具名等于 operationId，输入 schema 取自 operation 请求。普通工具的成功结果为 JSON 文本；失败结果为 `isError=true`，文本来源不同：重放到达目标 operation 且应答非 2xx 时，文本是目标 HTTP 应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时，文本是 speed mcp 生成的 503 `about:blank` problem document；speed mcp 在重放前拒绝或应答体超过 `mcp.max-result-bytes` 时，文本是纯文本错误，不是 problem document。`train.watch` 是推送工具例外，没有输出模式：成功结束是空结果，事件经 `notifications/progress` 送达；缺进度令牌或协议过旧、成功应答不是 SSE、事件超过 `mcp.max-event-bytes`、坏帧等错误文本由 speed mcp 生成，不是 problem document；重放目标返回非 2xx 时错误文本是目标应答体原文，重放分派被拒时是 speed mcp 的 503 `about:blank` problem document。调用不在清单中的未知工具由 MCP SDK 作为 JSON-RPC/HTTP 协议错误拒绝，不产生工具结果。各类失败文本的完整区分见下文“错误与失败语义”的入口错误表。工具注解在 `ExportTool` 中显式声明：
+除 `train.watch` 外，所有 train operation 都导出为 MCP 工具，工具名等于 operationId，输入 schema 取自 operation 请求。普通工具的成功结果为 JSON 文本；失败结果为 `isError=true`，文本来源不同：重放到达目标 operation 且应答非 2xx 时，文本是目标 HTTP 应答体原文，train 的错误为 problem document；重放分派被拒或 tenant 名册读取失败时，文本是 speed mcp 生成的 503 `about:blank` problem document；speed mcp 在重放前拒绝或应答体超过 `mcp.max-result-bytes` 时，文本是纯文本错误，不是 problem document。调用不在清单中的未知工具（包括旧的 `tools/call train.watch`）由 MCP SDK 作为 JSON-RPC/HTTP 协议错误拒绝，不产生工具结果。各类失败文本的完整区分见下文“错误与失败语义”的入口错误表。工具注解在 `ExportTool` 中显式声明：
 
 | operation | ReadOnly | Destructive | Idempotent |
 |---|---|---|---|
-| `train.status`、`train.events`、`train.report`、`train.config`、`train.watch` | true | false | true |
+| `train.status`、`train.events`、`train.report`、`train.config` | true | false | true |
 | `train.submit` | false | true | true |
 | `train.cancel` | false | true | false |
 | `train.retry`、`train.accept` | false | false | false |
 | `train.sync`、`train.pause` | false | false | true |
 | `train.resume` | false | false | false |
 
-工具 description 至少说明 operation 改变的状态、是否触发 GitHub 动作与可能返回的主要错误码。observe 端点只提供 HTTP，不导出 MCP 工具；其 OpenAPI fragment 位于 `internal/observe/openapi/observe.json`，由 host 的 `/openapi.json` 合并。
+工具 description 至少说明 operation 改变的状态、是否触发 GitHub 动作与可能返回的主要错误码。`train.event` 是事件类型声明，不是 MCP 工具，也不进入 `tools.json` 或 OpenAPI fragment：`train` 模块的 `Resources` 包含该 `events.Type`，`Init` 在 speed mcp 的 `events.Registry` 存在时以 `Register("train.event", source)` 登记来源；`events/list` 返回类型声明与 `delivery: ["push"]`，`events/stream` 请求由 speed mcp 在 `/mcp/train` 处理，不经过 operation 路由。observe 端点只提供 HTTP，不导出 MCP 工具；其 OpenAPI fragment 位于 `internal/observe/openapi/observe.json`，由 host 的 `/openapi.json` 合并。
 
 ### `train.status`
 
-`GET /api/v1/trains/{target}/status`。返回一个 target 的当前快照。请求只有路径参数 `target`，没有 body。服务启动时为 `default-target` 建立记录；远端 head 在首次 tick 或请求读取，分支不存在时记录存在但查询返回 `not-found`，不阻塞启动。其他 target 在第一次 `train.status`、`train.submit` 或 `train.watch` 时，如果匹配 `allowed-targets` 且远端分支存在，建立记录并读取 target head；不匹配返回 `invalid-request`，远端不存在返回 `not-found`。已注册 target 数达到 `train.max-targets` 时，新 target 返回 `conflict` 并带 `max_targets`，已有 target 继续使用。
+`GET /api/v1/trains/{target}/status`。返回一个 target 的当前快照。请求只有路径参数 `target`，没有 body。服务启动时为 `default-target` 建立记录；远端 head 在首次 tick 或请求读取，分支不存在时记录存在但查询返回 `not-found`，不阻塞启动。其他 target 在第一次 `train.status`、`train.submit`、HTTP `train.watch` 或 `train.event` 订阅（Guard 重放 `train.status`）时，如果匹配 `allowed-targets` 且远端分支存在，建立记录并读取 target head；不匹配返回 `invalid-request`，远端不存在返回 `not-found`。已注册 target 数达到 `train.max-targets` 时，新 target 返回 `conflict` 并带 `max_targets`，已有 target 继续使用。
 
 对已登记且有效的 target，`train.status` 不经过 target actor，在一个只读 SQLite 事务里读取 target 行、未落地合并段以及失败证据、保护详情、待完成检查与断枝等运行期数据。事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。target 的登记、恢复与有效性校验仍由 `actorFor` 完成；未登记、失效或没有基线的 target 可能因此访问 GitHub。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。
 
-远端 target 分支在运行中消失时，tick 写入 `targets.invalid_at`、关闭该 target 的全部 watcher、作废所有未落地合并段（`reason=target_missing`）、停止调度并经 pending actions 取消关联运行与关闭 check request，追加 `target_missing` 事件（payload 含 `target`、`last_head`、`voided_segments`），释放全部资源预约。失效期间 `status`、`submit`、`watch` 返回 `not-found`；之后若远端分支重新出现，这些入口先查 `BranchHead`，存在时清除 `invalid_at` 并重新读取 head，恢复参与调度。
+远端 target 分支在运行中消失时，tick 写入 `targets.invalid_at`、关闭该 target 的全部 HTTP watcher、唤醒该 target 的 `train.event` 订阅、作废所有未落地合并段（`reason=target_missing`）、停止调度并经 pending actions 取消关联运行与关闭 check request，追加 `target_missing` 事件（payload 含 `target`、`last_head`、`voided_segments`），释放全部资源预约。`train.event` 订阅先按当前位置读完剩余事件（含 `target_missing`），再以 `terminated`（`-32023`）结束；HTTP `train.watch` 流结束。失效期间 `status`、`submit`、`watch` 返回 `not-found`；事件订阅经 Guard 重放得到 404 时以 `-32024` 拒绝；之后若远端分支重新出现，这些入口先查 `BranchHead`，存在时清除 `invalid_at` 并重新读取 head，恢复参与调度，新订阅重新进入。
 
 应答字段：
 
@@ -101,7 +102,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 | `broken` | null 或 object | `null` 表示正常；对象含 `since`、`failing`、`last_passed` |
 | `paused` | false 或 object | `false` 表示未暂停；对象含 `since`、`reason` |
 | `observed_at` | time | 快照里的 target head 最近一次从 GitHub 记录下来的时间，由周期 tick、sync 与落地更新；提交校验也会读 GitHub，但不更新它。不是本次查询的时间；可能早于本次调用，也可能早于同一应答里合并段的 `accepted_at` |
-| `cursor` | integer | 该 target 的事件游标，取 `targets.last_cursor`，供 `train.events` 与 `train.watch` 使用 |
+| `cursor` | integer | 该 target 的最新事件位置，取 `targets.last_cursor`；`train.events` 的 `latest_cursor`、`train.event` 订阅 `Latest` 的起始位置与 HTTP `train.watch` ready 的 `cursor` 都以它为来源 |
 
 `blocked_by` 的取值为 `failure_pending`、`branch_protected`、`breakage`、`paused`、`resources`、`predecessor_not_landed`、`waiting_for_check`、`none`。它按这个顺序取第一个成立的阻塞原因；`blocked_detail` 给出具体数值、规则名或关联 id。每个未落地合并段的阻塞原因直接在该段上，服务不提供单独的单段查询。
 
@@ -489,9 +490,9 @@ Content-Type: application/json
 
 ### `train.events`
 
-会话通过 `train.watch` 接收推送；`train.events` 保留为按位置回读，用于重连补齐、审计与不支持推送的调用方，不再作为会话的常规轮询方式（[ADR-mcp-push-events](../../adr/adr-mcp-push-events.md)）。
+会话通过 `train.event` 的 MCP events 订阅接收事件提示；`train.events` 保留为按位置回读，用于重连补齐、审计、读取裁剪事件的完整内容与不支持订阅或协议较旧的调用方，不再作为会话的常规轮询方式（[ADR-mcp-push-events](../../adr/adr-mcp-push-events.md)）。
 
-`GET /api/v1/trains/{target}/events?since=<cursor>&wait=<秒>&limit=<条数>&until=<cursor>`。`since` 为可选排他起点，省略时取当前 `latest_cursor`（不重放历史）；`wait` 默认 0，范围 0 到 30 秒；`limit` 默认 200、最大 1000；`until` 为可选闭区间上界，已读到 `until` 或当前 `latest_cursor` 不小于 `until` 时立即返回而不等待。返回 `events`、`next_cursor` 与 `has_more`；`has_more` 只统计 `since` 之后且不超过 `until` 的未返回事件，`has_more=true` 时用 `next_cursor` 继续。每页还受 512 KiB 字节预算限制，先到条数或预算即停，保证低于下限 1 MiB 的 `mcp.max-result-bytes`；单条事件已在 256 KiB 内，至少返回一条。没有新事件时返回空数组，`next_cursor` 等于请求的 `since`。
+`GET /api/v1/trains/{target}/events?since=<cursor>&wait=<秒>&limit=<条数>&until=<cursor>`。`since` 为可选排他起点，省略时取当前 `latest_cursor`（不重放历史）；`wait` 默认 0，范围 0 到 30 秒；`limit` 默认 200、最大 1000；`until` 为可选闭区间上界，已读到 `until` 或当前 `latest_cursor` 不小于 `until` 时立即返回而不等待。返回 `events`、`next_cursor` 与 `has_more`；`has_more` 只统计 `since` 之后且不超过 `until` 的未返回事件，`has_more=true` 时用 `next_cursor` 继续。每页还受 512 KiB 字节预算限制，先到条数或预算即停，保证低于下限 1 MiB 的 `mcp.max-result-bytes`；单条事件已在 256 KiB 内，至少返回一条。没有新事件时返回空数组，`next_cursor` 等于请求的 `since`。路径、参数、分页、410 `cursor-expired` 与 200 长轮询保持不变；`observe.changes` 继续转发该读取，没有 events 扩展或协议不是 MCP 2026-07-28 的调用方仍按位置轮询 `train.events`。
 
 事件对象中，段级事件含 `id`、`type`、`at`、`segment_id`、`branch`、`head`、`run_url`、`reason` 等字段；target 级事件用 `target` 与相关 commit 定位。
 
@@ -513,35 +514,140 @@ Content-Type: application/json
 }
 ```
 
-会话把 `next_cursor` 存下来；重连 `train.watch` 后，用它补齐 ready 游标之前的遗漏。没有本地位置时先调用 `train.status` 取当前 cursor。`train.events` 的 `wait` 只服务回读与不支持推送的客户端，不再建议会话用 `/loop` 轮询。
+会话把 `next_cursor` 存下来；重连 `train.event` 时以最后游标作为 `cursor` 续读，裁剪事件用事件 `id` 调用 `train.events?since=<id-1>&until=<id>` 读取完整内容，HTTP `train.watch` 使用方用 ready 的 cursor 与 `train.events` 补齐。没有本地位置时先调用 `train.status` 取当前 cursor，或订阅时不带 `cursor` 从 `Latest` 开始。`train.events` 的 `wait` 只服务回读与不支持订阅的客户端，不再建议会话用 `/loop` 轮询。
 
-事件按 `train.event-retention` 清理后，该位置之后有事件已被清理的 `since` 返回 `cursor-expired` 410，附 `oldest_supported_cursor` 与 `latest_cursor`；调用方先取 `train.status`，把本地位置重置为它的 `cursor`，再用 `train.report` 补充历史与指标。
+事件按 `train.event-retention` 清理后，该位置之后有事件已被清理的 `since` 返回 `cursor-expired` 410，附 `oldest_supported_cursor` 与 `latest_cursor`；调用方先取 `train.status`，把本地位置重置为它的 `cursor`，再用 `train.report` 补充历史与指标。`train.event` 订阅对 `after < cleaned_event_id` 不返回 410，而是返回 `Truncated` 与续读位置，规则见下节。
 
-### `train.watch`
+### `train.event`
 
-`GET /api/v1/trains/{target}/watch`。target 不匹配 `allowed-targets` 或远端不存在时，在建立事件流之前返回 `invalid-request` 或 `not-found`；匹配且远端存在但尚无本地记录时，第一次 `train.watch` 与 `train.status`、`train.submit` 一样建立 target 记录并读取 head；GitHub 不可达时返回 `github-error`。建立后应答为 `200 text/event-stream`，连接保持打开，直到调用方断开、watcher 溢出、target 消失、事件流结束或服务停机排空。它是只读的 MCP 推送工具：调用该工具要求 MCP 2026-07-28 或更晚的协议，并在 `tools/call` 的 `_meta` 中带进度令牌；缺任一项时 speed mcp 在重放前返回纯文本 `isError` 结果，不生成 problem document；target 拒绝或不存在时，重放在流建立前返回的 problem document 作为工具错误文本原文；重放分派被拒时返回 speed mcp 的 503 `about:blank` problem document。会话保持一次工具调用打开即可接收事件，不再轮询。
+`train.event` 是 MCP events 扩展的事件类型，由 `train` 模块声明并登记来源；它承载一个 target 的全部持久事件。类型声明字段如下：
 
-handler 用 `http.NewReplyOperation` 声明，返回 `http.SSEReply(200, ...)`；事件用 `http.SSEWriter.Send` 逐条写出，由它补结尾空行并刷新。事件帧不带 SSE `id` 字段，也不写注释保活；事件位置在 data 的 `id` 中：
+- `Name`：`train.event`。
+- `Title`：`Train event`。
+- `Servers`：`["train"]`，挂在现有 `/mcp/train` 服务器。
+- `Guard`：`train.status`。
+- `Arguments` 与 `Payload`：JSON Schema，见下。
+- `Delivery`：`push`；`events.Type` 在 Go 侧没有 `Delivery` 字段，由 speed mcp 在 `events/list` 固定报告 `["push"]`。`resultType` 为 `complete`，不分页。
+- Description 说明它承载一个 target 的全部持久事件，按 target、segment 与事件类型过滤，事件位置与 `train.events` 的游标相同，载荷过大时会裁剪并从 `train.events` 读取完整事件。
+
+参数 JSON Schema：
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target branch name; a slash is written as ~ in the path."
+    },
+    "segment_id": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Only events whose own segment_id equals this value; target-level events are excluded."
+    },
+    "types": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "segment_accepted", "segment_retry_requested", "run_started",
+          "run_finished", "segment_failed", "segment_passed",
+          "segment_voided", "segment_landed", "target_breakage_opened",
+          "target_breakage_closed", "target_paused", "target_resumed",
+          "target_changed_externally", "target_missing"
+        ]
+      },
+      "description": "Only these event types; absent means every type."
+    }
+  },
+  "required": ["target"],
+  "additionalProperties": false
+}
+```
+
+参数语义：
+
+| 参数 | 必填 | 过滤规则 |
+|---|---|---|
+| `target` | 是 | 单个 target 分支；路径编码与现有 HTTP operation 相同，`/` 写作 `~`。`Open` 把 `~` 还原为 `/`，拒绝含 `/`、空串、`.` 与 `..` 的值。Guard 用该参数重放 `train.status` 的路径。 |
+| `segment_id` | 否 | 只匹配事件自身的 `segment_id`；`target_breakage_opened`、`target_breakage_closed`、`target_paused`、`target_resumed`、`target_changed_externally`、`target_missing` 没有该字段，因此被排除。级联作废时被作废段各有自己的 `segment_voided` 事件，不靠 `voided_segments` 数组匹配。 |
+| `types` | 否 | 只匹配给定类型；省略表示全部 14 种。常见的“只收结果”可传 `["segment_landed", "segment_failed", "segment_voided", "target_breakage_opened", "target_breakage_closed"]`。 |
+
+每个订阅只能看一个 target，不提供跨 target 订阅。`tag` 过滤本期不提供：`tag` 只出现在 `segment_accepted`，`segment_failed`、`segment_voided`、`segment_landed` 都不带 `tag`，且 `tag` 无长度上限、没有索引。
+
+载荷是 `internal/train/types.go` 的 `Event` 对象，属性与 `train.events` 返回的事件一致，根为对象；`id`、`type`、`at`、`target`、`schema_version` 必填，其余按事件类型出现。`type` 取上面 14 个枚举值，`schema_version` 当前恒为 1。另加可选布尔字段 `details_omitted`，只在事件载荷被裁剪时出现；它不属于 `events` 表，也不在 `train.events` 返回的事件中。
+
+大小规则：完整事件对象通常远小于 1 KiB；`segment_failed` 的 `failure` 证据与 `tag` 理论上可接近 256 KiB。opencode 会把事件载荷与用户提示拼成一段文本，超过 32 KiB 会直接丢弃事件且不会重取，因此来源在发送前执行 16 KiB 软上限：
+
+1. 先序列化完整事件对象；不超过 16 KiB 时原样作为载荷。
+2. 超过时改用精简载荷，只保留公共五字段，以及 `segment_id`、`kind`、`branch`、`head`、`reason`、`next_base`、`landed_at`、`duration_seconds`、`accepted_failure`、`fixed_by` 这些有界字段，并加 `details_omitted: true`。`tag`、`failure`、`failed_tests`、`failed_jobs`、`failing`、`voided_segments`、`run_ids`、`reason_detail` 等不进入精简载荷。
+3. 精简字段仍有界（`reason` 上限 1024 字节，其他是标识与时间），保证单条载荷远小于 16 KiB。完整内容由调用方以事件 `id` 调 `train.events` 读取。
+
+`mcp.max-event-bytes`（默认 1 MiB）继续作为 speed 侧最外层保护，不承担 32 KiB 的约束；合并火车不新增配置项。
+
+事件 `ID` 与 `Cursor` 都是 `events.id` 的十进制字符串（例如 `"1843"`），`Time` 取事件 `at` 的 UTC 时间。id 是项目级全局游标，不同 target 的 id 不连续，跳号不代表丢事件。游标跨重启有效，因为 id 持久化在 SQLite。
+
+`Latest` 读取该 target 的 `targets.last_cursor`，没有事件时返回 `"0"`。`Read(after, notBefore)` 在一个只读事务中运行：
+
+- 记 `C = targets.cleaned_event_id`，`L = targets.last_cursor`，`F` 为该 target 仍有保留的事件中 `at < notBefore` 的最大 id（`notBefore` 为零时 `F = 0`）。设计约定事件 `at` 随 id 不倒退，因此 `F` 之后的事件都不早于 `notBefore`。
+- 游标只接受规范十进制非负整数（`0` 或无前导零的数字，且 fit `int64`）。`after` 在 `[C, L]` 内才算已知位置；小于 `C` 为过期，大于 `L` 为超前（例如数据库从备份恢复），格式不合法为未知。
+- 位置未知、过期或超前：返回 `Truncated: true`、无事件，`Cursor` 为 `max(C, F)` 的十进制值。调用方立刻从这个位置续读；这等价于从仍保留且不早于 `notBefore` 的首条重读。
+- 位置已知但 `F > after`：`notBefore` 会越过本应返回的事件，返回 `Truncated: true`、无事件，`Cursor` 为 `F`。
+- 其他情况：读取 `id > after` 的该 target 事件，按 id 升序应用 `types` 与 `segment_id` 过滤；被过滤的事件也推进已检查位置。每页最多扫描 200 条原始事件（多取一条判断是否还有），并限制编码后约 512 KiB 的返回预算。返回 `More: true` 时调用方立刻再读。
+- `Page.Cursor` 是本次已检查到的最后一条原始事件 id；`More` 或 `Truncated` 时它与传入位置不同。`Truncated` 页不带事件。
+
+保留期与游标的关系：清理按 `at` 删除事件并在同事务推进 `cleaned_event_id`；`after < C` 时按过期处理并置 `Truncated`，不返回 `train.events` 的 410。`after == C` 仍然有效。数据库回退后 `after > L` 按未知处理，从保留区重读并置 `Truncated`，不会把备份里未来的位置当作已知。
+
+`ErrEnded` 表示这个订阅的来源已经结束，不等于服务停止：
+
+- target 被标记失效（例如分支删除写入 `target_missing`，`targets.invalid_at` 非空）后，来源先按当前位置读完剩余事件，包括 `target_missing`；只有当该位置之后确实没有可给事件时才返回 `ErrEnded`。speed 收到后写 `terminated`（`-32023`）并结束流。服务继续运行，其他 target 的订阅不受影响；分支以后重新出现时由新的订阅重新进入。
+- 服务收到 `Stop` 或排空时，actor 停止会关闭唤醒信号，订阅随后按没有剩余事件结束；speed 还负责排空时写最终结果、不写 `terminated`。
+- `Open` 对 schema 允许但来源不能接受的值返回 `ErrInvalidArguments`，例如 `target` 为空、含 `/`、为 `.`/`..`，或 target 不匹配 `allowed-targets`；speed 映射为 `-32602`。其他 SQLite 读取失败、上下文超时属于暂时失败，speed 发 `error` 帧并按 1 秒起、上限 30 秒退避重读。
+
+Guard 取 `train.status`。它是只读 GET，成功应答为 JSON，唯一必填参数是路径参数 `target`，与订阅参数的 `target` 同名，正好由 Guard 重放判断；`segment_id` 与 `types` 不是 Guard 参数，只缩小结果范围。`train.status` 对新 target 按 `allowed-targets` 自动注册并读取远端 head，满足 REQ-targets-003“首次查询、提交或订阅自动纳入”的要求。
+
+Guard 状态码换算：400（target 不在允许模式）为 `-32602`；404（target 不存在或无效）为 `-32024`；目标检查的 409、GitHub 502/503 与超时在打开阶段拒绝为 `-32603`，已开订阅继续到下次核对。Guard 每 5 分钟重放 `train.status`，target 已失效返回 404 时写 `terminated`（`-32024`）。首次打开新 target 可能由 Guard 触发一次 GitHub 读取，来源自身始终只读 SQLite。服务只监听回环地址且没有认证，`events.Caller` 的账户与租户不做限制，事件按 target 归属，不存在跨目标数据。极端情况下 Guard 的 404 可能早于来源送出 `target_missing`，调用方仍应以 `train.events` 从最后位置回读补齐。
+
+来源实现约束：`train.Module()` 增加可选依赖 `(*events.Registry)(nil)`，`Resources` 增加 `trainEventType`；`Init` 在现有路由注册之后取 `events.Registry`，缺席时跳过注册继续运行，存在时以 `events.Registry.Register("train.event", source)` 登记来源，注册错误使启动失败；host 的模块清单不变。来源不另起 goroutine，`Latest` 与 `Read` 都在只读事务里读取，复用 `store.eventBounds`、`store.eventsAfter` 或等价只读查询，`F` 用按 `repo`、`target`、`at` 的 `MAX(id)` 查询得到；读取不获取写锁、不调用 GitHub、不写任何表。`Changed()` 返回 target actor 的提交唤醒通道（`eventSignal`），每次提交后 actor 调用 `wakeEvents`；target 失效退场与 actor 停止处也调用 `wakeEvents`。多个订阅共享广播关闭通道，不需要逐订阅队列或 goroutine；即使唤醒丢失，speed 默认 30 秒心跳时会读取一次，来源不加轮询定时器。慢订阅者不设来源缓冲，speed 对每条消息写出限 30 秒，超时结束订阅并关闭来源；排空由 speed 在 5 秒内写最终结果，来源的 `Close` 不阻塞等待。不新增配置：默认 `drain-timeout` 40s 大于 speed 的 5s，`write-timeout` 保持 `0s`，`mcp.max-event-bytes` 保持默认 1 MiB；host 对 `mcp.max-event-bytes` 的 256 KiB 下限保留。
+
+有扩展的客户端流程：
+
+1. 先 `events/list` 找到 `train.event`；支持 MCP 2026-07-28 的客户端会在服务器能力中看到 `io.modelcontextprotocol/events`。
+2. 调用 `events/stream`，`name` 为 `train.event`，`arguments` 传 `{"target":"main"}` 或叠加 `segment_id`、`types`；不传 `cursor` 表示从当前 `Latest` 开始，不重放历史。
+3. 收到 `active` 后保存 `cursor`；每条 `event` 的 `eventId` 去重，`cursor` 作为重连位置；收到 `truncated: true` 时从返回位置续读，并可用 `train.events` 检查缺口。
+4. 断开后带最后 `cursor` 重连；需要限制补发时长时同时传 `maxAgeMs`，speed 换算成 `notBefore`，本来源据此置 `Truncated` 或跳过旧事件。
+5. 需要完整失败证据或裁剪事件时，用事件 `id` 调 `train.events?since=<id-1>&until=<id>` 或 `train.report` 读取；权威状态仍以 `train.status` 与 `train.report` 为准。
+
+### HTTP `train.watch`
+
+`GET /api/v1/trains/{target}/watch` 是保留的 HTTP SSE 入口，不是 MCP 工具。operation 声明使用 `http.NewReplyOperation`，只用于声明与 OpenAPI；实际 handler 为 `routes.go` 注册的原始 gin handler `newWatchHandler`，写响应头与状态码并用 `speedhttp.NewSSEWriter` 写出事件流，成功应答媒体类型为 `text/event-stream`；operation 不带 `http.ExportTool` 注解，因此不在 `tools/list` 与 `tools.json` 中，`tools/call` 名为 `train.watch` 得到未知工具协议错误。OpenAPI fragment 保留该 HTTP 路径、参数、响应与媒体类型，但没有导出扩展。
+
+target 不匹配 `allowed-targets` 或远端不存在时，在建立事件流之前返回 `invalid-request` 或 `not-found`；匹配且远端存在但尚无本地记录时，第一次打开与 `train.status`、`train.submit` 一样建立 target 记录并读取 head；GitHub 不可达时返回 `github-error`。建立后应答为 `200 text/event-stream`，连接保持打开，直到调用方断开、watcher 溢出、target 消失、事件流结束或服务停机排空。
+
+事件用 `speedhttp.SSEWriter.Send` 逐条写出，由它补结尾空行并刷新。事件帧不带 SSE `id` 字段，也不写注释保活；事件位置在 data 的 `id` 中：
 
 ```
 event: message
 data: {"id":1843,"type":"segment_failed","at":"...","segment_id":42,...}
 ```
 
-连接建立后先发一条 ready 帧，data 为 `{"type":"ready","target":"main","cursor":1842,"observed_at":"..."}`，cursor 取 `targets.last_cursor`；ready 不是 `events` 表的事件，只是推送起点。之后每提交一条事件，就把与 `train.events` 相同的事件对象作为 data 写出。服务不额外写 SSE 注释或空进度；连接空闲时没有字节，客户端必须允许长时间工具调用，写出时限必须为 `0s`。
+连接建立后先发一条 ready 帧，data 为 `{"type":"ready","target":"main","cursor":1842,"observed_at":"..."}`，cursor 取 `targets.last_cursor`；ready 不是 `events` 表的事件，只是 HTTP 流的起点。之后每提交一条事件，就把与 `train.events` 相同的事件对象作为 data 写出。服务不额外写 SSE 注释；连接空闲时没有字节，客户端必须允许长时间连接，写出时限必须为 `0s`。
 
-订阅注册与游标读取在同一次 target actor 消息里完成：handler 把请求上下文与一个容量 64 的 watcher 交给 actor；actor 先检查上下文是否已取消，未取消才登记，并在同一轮返回当前 cursor，此后提交的事件投给该 watcher。ready 之前的旧事件不推，避免与回读重复。每个 watcher 独立；缓冲满时结束该 watcher 的流，handler 退出并注销，不继续丢帧，也不阻塞 actor、其他 watcher 或状态写入。handler 用 `defer` 发送注销消息，同时监听请求上下文、`speedhttp.Draining` 与自己的结束信号；断开、取消、写出失败、缓冲满、target 消失与服务排空都走同一条收尾路径。SSE 写出放在可取消的写出协程中，handler 收到结束信号时关闭或重置底层连接以打断阻塞中的 `Send`，等待写出协程退出后再注销，保证 drain 在 `drain-timeout` 内结束。actor 停止时清空该 target 的全部 watcher。target 分支被删除或记录失效时，轮询器关闭该 target 的全部 watcher，流结束；调用方下一次查询得到 `not-found`。
+订阅注册与游标读取在同一次 target actor 消息里完成：handler 把请求上下文与一个容量 64 的 watcher 交给 actor；actor 先检查上下文是否已取消，未取消才登记，并在同一轮返回当前 cursor，此后提交的事件投给该 watcher。ready 之前的旧事件不推，避免与回读重复。每个 watcher 独立；缓冲满时结束该 watcher 的流，handler 退出并注销，不继续丢帧，也不阻塞 actor、其他 watcher 或状态写入。handler 用 `defer` 发送注销消息，同时监听请求上下文、`speedhttp.Draining` 与自己的结束信号；断开、取消、写出失败、缓冲满、target 消失与服务排空都走同一条收尾路径。SSE 写出放在可取消的写出协程中，handler 收到结束信号时关闭或重置底层连接以打断阻塞中的 `Send`，等待写出协程退出后再注销，保证排空在 `drain-timeout` 内结束。actor 停止时清空该 target 的全部 watcher。target 分支被删除或记录失效时，轮询器关闭该 target 的全部 watcher，流结束；调用方下一次查询得到 `not-found`。
 
-MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`message` 是 data 原文，`_meta` 的 `io.speed/sse` 带 `event:"message"`；当前 SSE 帧没有 `id`，事件位置取 data 的 `id`。推送不持久化、不重试、不补发、不保证送达或到达顺序；事件只是提示，权威状态用 `train.status`、`train.report` 与 `train.events` 回读。事件 id 是项目级全局 cursor，不是 target 内的连续序列；不要用 id 跳号判断丢帧，watcher 结束或连接中断才是需要重连与回读的信号。
+HTTP watch 是原始 SSE 通道，不持久化、不重试、不补发、不保证送达或到达顺序；事件只是提示，权威状态用 `train.status`、`train.report` 与 `train.events` 回读。事件 id 是项目级全局 cursor，不是 target 内的连续序列；不要用 id 跳号判断丢帧，watcher 结束或连接中断才需要重连与回读。
 
-重连顺序：
+HTTP watch 的重连顺序：
 
 1. 调用方保存最后收到的 data.id 为 `last_seen`。
-2. 重新调用 `train.watch`，收到 ready 的 `cursor` 为 `baseline`。
-3. 循环调用 `train.events?since=<position>&until=<baseline>&limit=<条数>`，用 `has_more` 与 `next_cursor` 直到读完 `last_seen` 之后、`baseline` 及之前的事件；若返回 `cursor-expired`，关闭当前 `train.watch` 流并注销 watcher，调用 `train.status` 把 `last_seen` 重置为它的 `cursor`，重新调用 `train.watch` 取得新的 `baseline`，必要时再用 `train.report` 补充历史与指标；旧流未消费的帧丢弃，不按旧 `baseline` 继续回读。
-4. 继续消费 watcher 上 `id > baseline` 的事件；与回读结果按 `id` 去重。
+2. 重新打开 `train.watch`，收到 ready 的 `cursor` 为 `baseline`。
+3. 循环调用 `train.events?since=<position>&until=<baseline>&limit=<条数>`，用 `has_more` 与 `next_cursor` 直到读完 `last_seen` 之后、`baseline` 及之前的事件；若返回 `cursor-expired`，关闭当前流并注销 watcher，调用 `train.status` 把 `last_seen` 重置为它的 `cursor`，重新打开取得新的 `baseline`，必要时再用 `train.report` 补充历史与指标；旧流未消费的帧丢弃，不按旧 `baseline` 继续回读。
+4. 继续消费 `id > baseline` 的事件；与回读结果按 `id` 去重。
 
-没有 `last_seen` 时直接以 ready 的 `cursor` 为起点，不补历史。推送丢失、watcher 溢出或连接中断都不改变火车状态；调用方重新订阅并回读即可。单条 SSE 事件受 speed mcp 的 `mcp.max-event-bytes` 限制，超限时工具调用以纯文本错误结果结束，不包装为 problem document。MCP 监听与目标监听是同一条 loopback listener，其写出时限必须为 `0s`，见 [host 模块](design-host.md)。
+没有 `last_seen` 时直接以 ready 的 `cursor` 为起点，不补历史。HTTP watch 丢失、溢出或连接中断都不改变火车状态；调用方重新打开并回读即可。MCP 客户端的对应流程是订阅 `train.event` 并保存订阅游标；HTTP watch 与 MCP 监听共用同一条 loopback listener，写出时限必须为 `0s`，见 [host 模块](design-host.md)。
 
 ### `train.report`
 
@@ -686,7 +792,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 | `train.event-retention` | 事件的保留期，默认 `90d`，最短 `30d` |
 | `train.cleanup-interval` | 保留期清理周期，默认 `1h`，最短 `1m` |
 
-`allowed-targets` 中，单独的 `*` 是 match-all，匹配任意分支名，包括带 `/` 的名称；其他模式按 `path.Match` 匹配，其中的 `*` 不跨 `/`。临时集成分支匹配模式后，第一次 `train.status`、`train.submit` 或 `train.watch` 时自动注册，不需要改配置文件。target 级 CI 由项目的分支保护与 workflow 决定，火车不保存 target 覆盖。
+`allowed-targets` 中，单独的 `*` 是 match-all，匹配任意分支名，包括带 `/` 的名称；其他模式按 `path.Match` 匹配，其中的 `*` 不跨 `/`。临时集成分支匹配模式后，第一次 `train.status`、`train.submit`、HTTP `train.watch` 或 `train.event` 订阅（Guard 重放 `train.status`）时自动注册，不需要改配置文件。target 级 CI 由项目的分支保护与 workflow 决定，火车不保存 target 覆盖。
 
 配置校验：`poll-interval` 与 `failure-timeout` 大于 0；`train-capacity` 至少为 1；`max-concurrent-jobs` 未设置或至少为 1；`max-targets` 取 1 到 1000；`self-hosted-labels` 非空、去重且不含 `hosted`；`allowed-targets` 非空且每个模式可被 `path.Match` 解析；`default-target` 必须匹配 `allowed-targets`；`history-retention` 与 `event-retention` 不小于 `30d`；`cleanup-interval` 至少为 `1m`。任一不满足或无法解析时按 `config-error` 终止启动。
 
@@ -699,7 +805,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 3. 删除 `at` 早于 `now - event-retention` 的 `events`；同一事务里按 `repo`、`target` 汇总本批删除的最大事件 id，把每个受影响 target 的 `cleaned_event_id` 更新为原值与此 id 中较大的一个。
 4. 未落地合并段、它们关联的 `runs` 与 `check_runs`、`targets` 记录永不删除。备份文件由 host 的 `host.backup-keep` 单独清理。
 
-`targets.cleaned_event_id` 记录该 target 已被清理事件的最大 id，新登记的 target 为 0；旧数据库升级时，有保留事件的 target 取最小事件 id 减一，没有保留事件的 target 取 `last_cursor`。`train.events` 在 `since` 小于该值时返回 `cursor-expired` 410：`oldest_supported_cursor` 等于该值，`latest_cursor` 取 `targets.last_cursor`；`since` 等于或大于该值不过期，没有事件时也一样；`since` 大于 `latest_cursor` 仍返回 `invalid-request`。target 失效后又恢复时该值保留。应答附 `oldest_supported_cursor` 与 `latest_cursor`，调用方用 `train.status` 的 cursor 从当前视图重新开始。observe.changes 透传该错误。
+`targets.cleaned_event_id` 记录该 target 已被清理事件的最大 id，新登记的 target 为 0；旧数据库升级时，有保留事件的 target 取最小事件 id 减一，没有保留事件的 target 取 `last_cursor`。`train.events` 在 `since` 小于该值时返回 `cursor-expired` 410：`oldest_supported_cursor` 等于该值，`latest_cursor` 取 `targets.last_cursor`；`since` 等于或大于该值不过期，没有事件时也一样；`since` 大于 `latest_cursor` 仍返回 `invalid-request`。`train.event` 订阅把位置不在 `[cleaned_event_id, last_cursor]` 内的 `after` 按未知、过期或超前处理，返回 `Truncated: true` 与 `Cursor: max(cleaned_event_id, F)`，不返回 410；`after == cleaned_event_id` 仍然有效。target 失效后又恢复时该值保留。应答附 `oldest_supported_cursor` 与 `latest_cursor`，调用方用 `train.status` 的 cursor 从当前视图重新开始。observe.changes 透传该错误。
 
 升级时的回填取保守值，原因是升级时无法知道旧版本是否清理过事件；这个值等于升级前的判断，升级后最多多报一次 `cursor-expired`，但不会掩盖真实的丢失。已知限制：升级前最后一次清理若删除了时间较早、id 较大的一条事件，同时保留了时间较晚、id 较小的一条事件，两条时间与 id 不同序的事件就跨过了这次清理，回填值会小于实际清理位置；`since` 落在回填值与实际清理位置之间时不会返回 `cursor-expired`，那一次丢失可能不被发现。回滚到旧版本后再升级时，旧版本清理事件不更新该列，重新升级前需对每个 target 再执行一次保守回填，取 `cleaned_event_id` 当前值与保守值中的较大者；保守值在有保留事件时取最小事件 id 减一，没有保留事件时取 `last_cursor`。
 
@@ -722,13 +828,13 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 | `target_paused` | `train.pause` 停止接收与调度 | `target`、`since`、`reason`、`requested_by` | 人工冻结；已在检查的合并段继续 |
 | `target_resumed` | `train.resume` 解除手动暂停 | `target`、`since`、`reason`、`requested_by` | 恢复接收与调度 |
 | `target_changed_externally` | tick 核实后判定 target head 发生外部直接改动，即不等于 `last_landed_head` 且不属于本服务自己的落地 | `target`、`previous_head`、`new_head`、`voided_segments` | 所有未落地合并段失效，按新的 target head 重新提交 |
-| `target_missing` | tick 读到 target 分支不存在 | `target`、`last_head`、`voided_segments` | target 失效，watcher 关闭、未落地段作废、记录保留 |
+| `target_missing` | tick 读到 target 分支不存在 | `target`、`last_head`、`voided_segments` | target 失效，HTTP watcher 关闭、事件订阅先送 `target_missing` 再结束、未落地段作废、记录保留 |
 
 段级事件的 payload 带 `segment_id`、`branch`、`head` 等定位字段，调用方据此更新自己的记录。每条事件的 payload 另带整数 `schema_version`，当前为 1；同一主版本只追加字段与事件类型，删除、改名或改变语义进入新的主版本。断枝事件与 `target_changed_externally` 是 target 级事件，用 `target` 与相关 commit 定位，不带 `segment_id`。
 
-检查中结束的 run 在同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`；`run_finished` 也可能晚于段的判定、落地或作废，由 run 跟踪循环追加；`run_started` 由 run 跟踪循环在作废段查找中追加时，可能晚于 `segment_voided`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.watch` 在事件提交后推送给订阅者，`train.events` 按 cursor 回读增量。每条事件的 `at` 取写入该事件的事务时间，按 `id` 顺序不倒退。tick 记录的 `observed_at` 是这一轮开始读 target head 的时间，可能早于同一轮写入的事件；落地写入的 `observed_at` 取该提交的事务时间。
+检查中结束的 run 在同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`；`run_finished` 也可能晚于段的判定、落地或作废，由 run 跟踪循环追加；`run_started` 由 run 跟踪循环在作废段查找中追加时，可能晚于 `segment_voided`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.event` 订阅在事件提交后经 actor 唤醒读取并投递给订阅者，HTTP `train.watch` 把事件排入各 watcher 的 64 帧缓冲，`train.events` 按 cursor 回读增量。订阅默认发送完整事件，超过 16 KiB 时按 `train.event` 一节裁剪并带 `details_omitted: true`，完整事件仍留在 `events` 表与 `train.events`。每条事件的 `at` 取写入该事件的事务时间，按 `id` 顺序不倒退。tick 记录的 `observed_at` 是这一轮开始读 target head 的时间，可能早于同一轮写入的事件；落地写入的 `observed_at` 取该提交的事务时间。
 
-事件负载预算：`reason` 与 `reason_detail` 最大 1024 字节，超过的请求返回 `invalid-request`；`failure.diff_files` 最多 100 条并附 `diff_file_count`，完整列表留在 `failures` 表；单条事件 JSON 控制在 256 KiB 以内，低于 `mcp.max-event-bytes`。
+事件负载预算：`reason` 与 `reason_detail` 最大 1024 字节，超过的请求返回 `invalid-request`；`failure.diff_files` 最多 100 条并附 `diff_file_count`，完整列表留在 `failures` 表；单条事件 JSON 控制在 256 KiB 以内。`mcp.max-event-bytes`（默认 1 MiB）继续作为 speed 侧最外层保护，订阅载荷在发送前另按 16 KiB 裁剪。
 
 `segment_voided` 的字段取值统一如下：`by` 取触发方的 `requested_by`（`cancel`、urgent 插入），自动路径为 `system`；`reason_detail` 对调用方请求取请求里的 `reason`，自动路径为空字符串；同一次级联作废的所有事件携带相同的最终 `next_base`（`cancel`、`timeout`、`branch_changed` 为前一个未落地段 head 或 target head；`urgent_insert` 为 urgent 段 head；`target_changed` 为新 target head）。
 
@@ -738,7 +844,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 ### 稳定性
 
-operation 的路径、请求字段、应答字段与事件类型是对外契约，改变它们要同时更新调用方。配置键同样是对外契约。`internal/train` 的 Go 类型与包内函数不承诺稳定，只有 speed 能看到的 `core.Module`、`http.Spec` 与迁移声明是模块边界。
+operation 的路径、请求字段、应答字段与事件类型是对外契约，改变它们要同时更新调用方。`train.event` 的类型名、Title、参数 schema、载荷裁剪字段、Guard 与游标语义，以及 HTTP `train.watch` 的保留路径与媒体类型，同属对外契约。删除 MCP 工具 `train.watch` 是不兼容变化，调用方改用 `train.event` 订阅或 HTTP SSE 入口。配置键同样是对外契约。`internal/train` 的 Go 类型与包内函数不承诺稳定，只有 speed 能看到的 `core.Module`、`http.Spec`、`events.Type`、`events.Registry` 登记与迁移声明是模块边界。
 
 ## 依赖
 
@@ -748,6 +854,7 @@ operation 的路径、请求字段、应答字段与事件类型是对外契约�
 | speed `log` | 运行日志 | 写入项目的 `.merge-train/logs/` |
 | speed `db` 与 `db.sqlite` | 连接、迁移、事务 | 模块只使用交付的 `*gorm.DB` |
 | speed `http` | 注册 operation 与路由 | 不直接监听 |
+| speed `mcp/events` | 声明 `train.event` 事件类型，可选依赖 `events.Registry` 登记事件来源 | Registry 缺席时跳过来源登记，服务照常运行；`events/list` 与 `events/stream` 的协议、订阅流与错误帧由 speed mcp 提供 |
 | git 命令行 | `ls-remote`、`fetch`、`merge-base`、`rev-list`、`diff` | 只读与图关系判断；校验与对账时已 fetch `base` 与 `head`，`diff --name-only` 用于失败证据；diff 失败记日志并返回空列表，不改变失败判定；不构建合并段，不 push |
 | github 模块 | 按 required checks 过滤的 check-runs、commit statuses、workflow runs 与 job，refs、pull request、actions、runners、job 日志与 run 取消 | 由 github 封装；凭据只在服务进程内 |
 | 时钟接口 | 记录时间与退避 | 测试注入 |
@@ -872,7 +979,7 @@ sequenceDiagram
 
 `segments.ended` 非空当且仅当 `state` 为 `landed` 或 `voided`。未落地合并段按 `id` 升序排列，`targets.next_base` 等于最后一个未落地合并段的 `head`；全部落地时等于 `last_landed_head`。`actions` 的 `status` 为 `pending`、`done` 或 `failed`，恢复时只重新对账 `pending`。
 
-`events.id` 使用 `INTEGER PRIMARY KEY AUTOINCREMENT`，删除旧事件后序列不回退。追加事件时在同一事务里更新 `targets.last_cursor`；它也是 `train.status.cursor`、`train.watch` ready cursor 与 `train.events.latest_cursor` 的唯一来源。事件清理不修改 `last_cursor`，但在同一事务里推进该 target 的 `cleaned_event_id`；它是 `train.events` 的 `oldest_supported_cursor`，只有 `since` 小于它时返回 `cursor-expired`。
+`events.id` 使用 `INTEGER PRIMARY KEY AUTOINCREMENT`，删除旧事件后序列不回退。追加事件时在同一事务里更新 `targets.last_cursor`；它也是 `train.status.cursor`、`train.event` 订阅 `Latest` 起始位置、HTTP `train.watch` ready cursor 与 `train.events.latest_cursor` 的唯一来源。`events.id` 的十进制字符串即订阅的 `eventId` 与游标，跨重启有效。事件清理不修改 `last_cursor`，但在同一事务里推进该 target 的 `cleaned_event_id`；它是 `train.events` 的 `oldest_supported_cursor`，也是 `train.event` 订阅判断已知位置的左边界，`after < cleaned_event_id` 时返回 `Truncated`；`train.events` 在 `since` 小于它时返回 `cursor-expired`。订阅只读取现有 `events` 与 `targets` 列，无新增迁移。
 
 约束与索引：
 
@@ -918,7 +1025,7 @@ sequenceDiagram
 
 tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 的一个事务：
 
-1. 记下读取开始时间后读远端 target head。target 分支不存在时写入 `targets.invalid_at`，关闭该 target 的全部 watcher，按统一作废清理作废所有未落地合并段（`reason=target_missing`），释放全部资源预约，追加 `target_missing` 事件，停止后续步骤。第一个未落地合并段是 `passed` 且存在 pending `land` 意图时，该段称为落地结果未定。tick 先在写事务之外读取 target 行、第一个未落地合并段与该 `land` 意图；需要判断祖先关系时也在事务之外完成，优先使用本地 `git merge-base --is-ancestor`，缺少本地对象或出错时调用 `github.CompareCommits`，总时限 15 秒。随后开写事务，重新读取这三项并取事务内的时间；段的 id 与 `head`、意图的 id 与 `unknown_at`、`last_landed_head` 中任何一项与判断祖先关系时不同，本轮不写数据、返回无错误，下一轮重新判断。写事务内不运行 git，也不访问 GitHub。按读到的 head 处理：
+1. 记下读取开始时间后读远端 target head。target 分支不存在时写入 `targets.invalid_at`，关闭该 target 的全部 HTTP watcher 并唤醒 `train.event` 订阅，按统一作废清理作废所有未落地合并段（`reason=target_missing`），释放全部资源预约，追加 `target_missing` 事件，停止后续步骤；事件订阅先读完剩余事件（含 `target_missing`）再以 `terminated` 结束。第一个未落地合并段是 `passed` 且存在 pending `land` 意图时，该段称为落地结果未定。tick 先在写事务之外读取 target 行、第一个未落地合并段与该 `land` 意图；需要判断祖先关系时也在事务之外完成，优先使用本地 `git merge-base --is-ancestor`，缺少本地对象或出错时调用 `github.CompareCommits`，总时限 15 秒。随后开写事务，重新读取这三项并取事务内的时间；段的 id 与 `head`、意图的 id 与 `unknown_at`、`last_landed_head` 中任何一项与判断祖先关系时不同，本轮不写数据、返回无错误，下一轮重新判断。写事务内不运行 git，也不访问 GitHub。按读到的 head 处理：
 
    | 读到的 target head | 处理 |
    |---|---|
@@ -1109,7 +1216,7 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 
 GitHub 的 5xx 与网络错误按指数退避重试，退避上限取 `min(train.poll-interval, 20s)`；4xx 除 422 的快进冲突外都不自动重试。落地推送不由动作执行器重试，遇到临时错误后等下一个 tick；`submit` 对同一 target、branch 与 head 的未落地合并段幂等；`cancel` 对已作废合并段返回 `invalid-state`。`RerunFailedJobs` 不套用通用重试：结果未知时先按 run attempt 与 `actions` 记录对账，确认未生效才补发，避免同一 job 重跑两次。
 
-GitHub 不可达期间，GET operation 与 watch 仍从 SQLite 返回已持久化的快照与事件；本地状态写 operation（`pause`、`resume`、`accept`、`cancel`、`retry`）在本地事务推进并留下 pending actions，等 GitHub 恢复后由动作执行器对账补做；需要同步远端校验的 `submit` 与 `sync` 返回 `github-error` 502，不改状态。落地结果未定的合并段要等 GitHub 恢复并由 tick 核实或超过等待期后才能取消；取消该段与用 urgent 提交作废该段立即返回 409，不等待推送结果。
+GitHub 不可达期间，GET operation、HTTP `train.watch` 与 `train.event` 订阅仍从 SQLite 返回已持久化的快照与事件；`train.event` 订阅打开阶段的 Guard 重放遇到 GitHub 502/503 或超时以 `-32603` 拒绝，已开订阅继续到下次核对。本地状态写 operation（`pause`、`resume`、`accept`、`cancel`、`retry`）在本地事务推进并留下 pending actions，等 GitHub 恢复后由动作执行器对账补做；需要同步远端校验的 `submit` 与 `sync` 返回 `github-error` 502，不改状态。落地结果未定的合并段要等 GitHub 恢复并由 tick 核实或超过等待期后才能取消；取消该段与用 urgent 提交作废该段立即返回 409，不等待推送结果。
 
 请求因调用方取消而结束、错误为 `context.Canceled` 时记 INFO；因超过时限而结束、错误为 `context.DeadlineExceeded` 时记 ERROR；同一错误链同时包含两者时按超时记 ERROR。`train.sync` 自己的 30 秒到期按超时记一条 ERROR `train request context ended`，被停机中断的 `train.sync` 记一条 INFO `train sync interrupted by service stop`，不记 ERROR；后台因调用方到期或断开而放弃的等待与登记不写日志。提交超过 60 秒的 502 写一条 ERROR，git 执行失败写一条 WARN；503 限流应答不写日志。
 
@@ -1123,25 +1230,32 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 | `Content-Type: application/json` 但 body 为空字节 | 直接 HTTP | 400 `urn:merge-train:invalid-request` problem，由 HTTP 绑定在进入 handler 前拒绝，不带 `detail` |
 | `Content-Type: application/json` 且 body 为 `{}` 或缺少必填字段 | 直接 HTTP | 400 `urn:merge-train:invalid-request` problem，由 handler 校验产生，带 `detail` |
 | 声明必填请求体的 operation 的工具参数为 `{}`、缺 `body` 字段或 `body: null` | MCP 重放 | speed mcp 对声明 requestBody 的 operation 始终设置 `Content-Type: application/json`，没有 body 字节时不伪造 body；HTTP 绑定在进入 handler 前返回 operation 声明的 400 `urn:merge-train:invalid-request` problem，不带 `detail`。与直接 HTTP 空字节 body 比较 status 与 problem `type`，不比较 `detail` 字节 |
-| 缺必填 path 参数、path 段为空或 `.`/`..` 或含 `/`、未声明参数（包括 `tenant` 与多余 `body`）、query 参数的 JSON 形状不符（标量声明的参数传对象、数组或 `null`，数组声明的参数传 `null`、对象或含非标量元素的数组）、推送工具缺进度令牌或协议旧于 2026-07-28 | MCP 重放前 | `isError=true` 纯文本，命名参数或条件；不发出 HTTP 重放，不是 problem document，不含 `urn:merge-train`；拒绝文本不回显参数值或请求头，不泄漏凭据 |
+| 缺必填 path 参数、path 段为空或 `.`/`..` 或含 `/`、未声明参数（包括 `tenant` 与多余 `body`）、query 参数的 JSON 形状不符（标量声明的参数传对象、数组或 `null`，数组声明的参数传 `null`、对象或含非标量元素的数组） | MCP 重放前 | `isError=true` 纯文本，命名参数或条件；不发出 HTTP 重放，不是 problem document，不含 `urn:merge-train`；拒绝文本不回显参数值或请求头，不泄漏凭据 |
 | path 或 query 传入 JSON 数字或布尔 | MCP 重放 | speed mcp 按 JSON 字面值转写为文本（数字 `123` 写作 `"123"`，布尔 `true` 写作 `"true"`），交由 HTTP operation 绑定判定，不按输入 schema 做严格类型校验；数值 `target` 转写为文本后由 `allowed-targets` 校验，只有被拒的 target 返回 400 `invalid-request` problem，允许的数值 target 继续走常规 200/404/409 处理；范围内的数值 query 参数可被接受 |
-| 重放目标返回非 2xx（含 `train.watch` 在流建立前返回的 400/404/502/503） | MCP 重放 | `isError=true`，文本是目标 HTTP 应答体原文；train 错误为 problem document，例如不允许的 target 返回 400 `invalid-request`，不存在的 target 返回 404 `not-found`；应答体为空时退化为 `<status> <status text>` 纯文本 |
+| 重放目标返回非 2xx | MCP 重放 | `isError=true`，文本是目标 HTTP 应答体原文；train 错误为 problem document，例如不允许的 target 返回 400 `invalid-request`，不存在的 target 返回 404 `not-found`；应答体为空时退化为 `<status> <status text>` 纯文本 |
 | 应答体超过 `mcp.max-result-bytes` | MCP 重放 | `isError=true` 纯文本，指出结果上限字节数；不包装为 problem document |
 | 重放分派被拒（端点未接受请求）或 tenant 名册读取失败 | MCP 重放 | speed mcp 返回 503 `about:blank` problem document；train 不导出 tenant-addressed 工具，名册读取失败不在 train 工具中触发 |
-| 调用未知工具（如 `train.nope`） | MCP 协议 | MCP SDK 返回 JSON-RPC/HTTP 协议错误，客户端报告为 transport/protocol rejection；不是工具结果，不是 problem document；会话保持可用，merge-train 不拦截 |
-| `train.watch` 在流建立后的错误：成功应答不是 SSE、事件超过 `mcp.max-event-bytes`、坏帧、流异常结束 | MCP 推送 | `isError=true` 纯文本，由 speed mcp 生成，不是 problem document |
+| 调用未知工具（如 `train.nope` 或已删除的 `train.watch`） | MCP 协议 | MCP SDK 返回 JSON-RPC/HTTP 协议错误，客户端报告为 transport/protocol rejection；不是工具结果，不是 problem document；会话保持可用，merge-train 不拦截 |
+| HTTP `train.watch` 在流建立前失败（400/404/502/503 等） | 直接 HTTP | 返回 operation 声明的 problem document；HTTP `train.watch` 不是 MCP 工具，不产生工具结果 |
+| `events/stream` 参数不合 schema（缺 `target`、`target` 为空、`segment_id` 不是正整数、`types` 为空数组、重复值或未知类型、未声明属性），或 Guard 返回 400（不允许的 target，包括含 `/`、`.`、`..`） | MCP events 订阅 | JSON-RPC `-32602`，HTTP 400 与 JSON 应答，不建立事件流；不是工具结果，也不是 problem document |
+| Guard 返回 404（target 不存在或无效） | MCP events 订阅 | JSON-RPC `-32024`，HTTP 200 与 JSON 应答，不建立事件流 |
+| 订阅打开后 target 失效，来源读完剩余事件（含 `target_missing`） | MCP events 订阅 | 先送 `event` 帧，再送 `terminated`（`-32023`），最后送最终结果；HTTP 200 `text/event-stream`；之后不再有事件 |
+| Guard 每 5 分钟重放 `train.status` 返回 404 | MCP events 订阅 | 送 `terminated`（`-32024`）并结束流；极端情况下早于来源送出 `target_missing`，调用方用 `train.events` 从最后位置回读补齐 |
+| 来源读取暂时失败（SQLite 错误、上下文超时等） | MCP events 订阅 | 送 `error` 帧，speed 按 1 秒起、上限 30 秒退避重读；`error` 与 `terminated` 是帧，之后继续读到最终结果、连接关闭或客户端关闭 |
+| MCP events 订阅载荷超过 `mcp.max-event-bytes`（默认 1 MiB，最外层保护） | MCP events 订阅 | speed mcp 跳过该事件并标记 `truncated`；来源默认在 16 KiB 处裁剪，调用方用 `train.events` 回读完整事件 |
+| 服务排空或停止 | MCP events 订阅 | 排空由 speed 在 5 秒内写最终结果，不写 `terminated`；来源的 `Close` 不阻塞等待 |
 
-普通工具与推送工具共用重放路径，区别在于推送工具在流建立后按 SSE 解析而不是缓冲整个应答体。
+普通工具共用 operation 重放路径；MCP events 订阅走 `/mcp/train` 的 events 扩展，不经过 operation 重放；HTTP `train.watch` 是独立的 HTTP SSE 入口。
 
 ## 并发与事务边界
 
-每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。actor 的任务包含数据库事务与内存操作，唯一的例外是落地推送：它暂时仍在 actor 任务里调用 `UpdateRef`。轮询在 actor 之外访问 GitHub，写入时在事务里重新检查所依赖的行，行已变化则放弃该项。每个 target 有一把工作锁，tick 与落地全程持有；提交、取消、暂停、恢复、重试、接受、动作执行器与 target 登记不拿这把锁，actor 的任务里也不取工作锁。调用方在消息排队时放弃请求，actor 撤回该消息，请求返回上下文错误，操作不执行，空出的邮箱位置立即可用；消息已开始执行时，请求等待操作结束并返回实际结果。`train.sync` 是例外：到期或断开时立即应答，正在等锁或登记的一轮不再执行，已经开始的 tick 继续执行并可能已经写入部分结果，调用方用 `train.status` 确认。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。`train.status`、`train.events` 与 `train.report` 使用只读 SQLite 事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。`train.status` 在已登记且有效的 target 调用时，在一个只读事务里读取 target 行、未落地合并段与运行期数据；`train.report` 在一个只读事务里读取 target 行与报告所需的合并段、运行、检查与事件记录；`train.events` 直接读 SQLite，每页在一个只读事务里读取游标边界与事件，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。target 的登记、恢复与有效性校验在 actor 之外读取 GitHub，写入由 target actor 在一个事务里重新判定后提交。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段；提交的远端读取与线性校验在 actor 之外执行，接收时由 target actor 在一个写事务里重新判定并接收，下一基点的读取、比较与更新在同一个事务里完成。
+每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。actor 的任务包含数据库事务与内存操作，唯一的例外是落地推送：它暂时仍在 actor 任务里调用 `UpdateRef`。轮询在 actor 之外访问 GitHub，写入时在事务里重新检查所依赖的行，行已变化则放弃该项。每个 target 有一把工作锁，tick 与落地全程持有；提交、取消、暂停、恢复、重试、接受、动作执行器与 target 登记不拿这把锁，actor 的任务里也不取工作锁。调用方在消息排队时放弃请求，actor 撤回该消息，请求返回上下文错误，操作不执行，空出的邮箱位置立即可用；消息已开始执行时，请求等待操作结束并返回实际结果。`train.sync` 是例外：到期或断开时立即应答，正在等锁或登记的一轮不再执行，已经开始的 tick 继续执行并可能已经写入部分结果，调用方用 `train.status` 确认。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。`train.status`、`train.events` 与 `train.report` 使用只读 SQLite 事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。`train.status` 在已登记且有效的 target 调用时，在一个只读事务里读取 target 行、未落地合并段与运行期数据；`train.report` 在一个只读事务里读取 target 行与报告所需的合并段、运行、检查与事件记录；`train.events` 直接读 SQLite，每页在一个只读事务里读取游标边界与事件，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。`train.event` 订阅的 `Latest` 与 `Read` 各在一个只读 SQLite 事务里读取，不把读取投递给 actor，不获取写锁、不调用 GitHub、不写表；订阅经 `Open` 绑定 target actor，`Changed` 返回 actor 的广播唤醒通道，多个订阅共享该通道，不设逐订阅队列或 goroutine；事件提交后 actor 调用 `wakeEvents`，target 失效退场与 actor 停止也关闭唤醒信号；来源不加轮询定时器，speed 默认 30 秒心跳时读取一次。target 的登记、恢复与有效性校验在 actor 之外读取 GitHub，写入由 target actor 在一个事务里重新判定后提交。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段；提交的远端读取与线性校验在 actor 之外执行，接收时由 target actor 在一个写事务里重新判定并接收，下一基点的读取、比较与更新在同一个事务里完成。
 
 同一个 `train.status` 应答的未落地合并段、`next_base`、`broken`、`paused` 与 `cursor` 来自同一事务快照，`next_base` 与列出的最后一个未落地合并段的 `head` 一致；队列为空时是 `last_landed_head`，通常等于 `target_head`。应答可能反映 tick 尚未全部提交时的状态，例如 `observed_at` 已更新时，某个合并段仍处于上一轮 tick 的状态，但单个应答内部一致。`train.submit`、`train.cancel`、`train.retry`、`train.accept`、`train.pause` 与 `train.resume` 都在事务提交后才返回，之后发起的 `train.status` 一定能看到结果。
 
 状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。pending 的 `land` 意图表示推送可能已经发出；它存在时该合并段视为落地结果未定，取消与 urgent 提交不把它作废；作废合并段时在同一个事务里结束它的 `land` 意图。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
 
-服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。run 跟踪循环在 actor 之外访问 GitHub，不取工作锁，写入经 actor 提交一次，在事务里重新检查它依赖的行；它的到期表只放在内存里。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
+服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。run 跟踪循环在 actor 之外访问 GitHub，不取工作锁，写入经 actor 提交一次，在事务里重新检查它依赖的行；它的到期表只放在内存里。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限与 speed 对 `train.event` 订阅的 5 秒排空时限，否则停机时会截断正在等待事件的请求。HTTP `train.watch` 的 watcher 集合挂在 target actor 上；`train.event` 订阅不新增配置项，共享 actor 唤醒通道。多个项目由多个进程隔离，进程之间不共享任何可变状态。
 
 ## 实现状态
 
@@ -1150,4 +1264,5 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 | 合并段队列与线性校验 | 已实现 | `internal/train/submit.go` `Submit`、`internal/train/store.go` `openSegments`、`internal/train/git.go` `validateLinear`、`internal/train/migrations.go` `migrationsResource` |
 | 检查集成与失败动作 | 已实现 | `internal/train/checks.go` `evaluateSegmentChecks`、`internal/train/evidence.go` `buildSegmentFailure`、`internal/train/failure_timeout.go` `stageFailureTimeout`、`internal/train/service_failure_actions.go` `Retry`、`internal/train/service_failure_actions.go` `Accept`、`internal/github/read_checks.go` `CheckRuns`、`internal/github/write_checks.go` `EnsureCheckRequest` |
 | 落地与断枝 | 已实现 | `internal/train/landing.go` `stageLanding`、`internal/train/landing.go` `completeLanding`、`internal/train/breakage.go` `stageBreakage`、`internal/train/breakage.go` `applyBreakageFailure`、`internal/train/breakage.go` `applyBreakagePassed` |
-| 事件推送 `train.watch` | 已实现 | `internal/train/watch.go` `newWatchHandler`、`internal/train/watch.go` `writeWatchStream`、`internal/train/actor.go` `subscribeWatch`、`internal/train/watch_test.go` `TestWatchSSEHeadersReadyAndBaseline` |
+| `train.event` 事件类型与来源 | 已实现 | `internal/train/mcp_event.go` `trainEventType`、`internal/train/mcp_event.go` `trainEventPayload`、`internal/train/mcp_event_source.go` `trainEventSource`、`internal/train/mcp_event_source.go` `trainEventStream`、`internal/train/module.go` `Module` |
+| HTTP `train.watch` 事件流 | 已实现 | `internal/train/watch.go` `newWatchHandler`、`internal/train/watch.go` `writeWatchStream`、`internal/train/actor.go` `subscribeWatch`、`internal/train/watch_test.go` `TestWatchSSEHeadersReadyAndBaseline` |

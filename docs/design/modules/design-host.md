@@ -15,7 +15,7 @@
 - 解析命令行：speed 命令树提供根分组节点与 `serve`、`setup`、`migrate`、`version` 这些 Client 动词及帮助与补全，宿主在 ClientAction 内读取 `--project`、`--config`，把项目根解析为绝对路径并切换工作目录；`version` 不要求项目。结果：后续步骤拿到确定的项目根与配置路径（REQ-operations-001）。
 - 建立运行目录与单例锁：创建 `.merge-train/` 下的日志、备份、临时与 worktree 目录，取得 `daemon.lock` 的排他文件锁。结果：同一项目同时只有一个 `serve`、`migrate` 或 `setup` 在运行（REQ-operations-002、REQ-operations-003）。
 - 生成或校验项目配置：`setup` 在配置缺失时按模板生成，从项目根的 `origin` remote 推导 `github.owner` 与 `github.repo`，无法推导时使用占位值 `example` 与 `project`，分配回环端口，写运行目录的 `.gitignore`；配置存在时校验并保留，不从 remote 推导，`--force` 整份重写并按同一规则推导这两项，其余开关只改对应键。
-- 校验宿主约束：监听地址只允许回环，端口非零，HTTP 排空时限大于 `train.events` 的 30 秒长轮询上限，监听写出时限为 `0s`，`mcp.max-result-bytes` 不小于 1 MiB 且 `mcp.max-event-bytes` 不小于 256 KiB，固定端点与 MCP 服务器存在且前缀覆盖必需路由，MCP 路径落在其端点前缀内，端点引用存在，`github.owner` 与 `github.repo` 必填，数据库定位符必须指向运行目录内的 `state.db`，日志文件落在运行目录内，托管类型受支持。结果：不满足时在装配之前失败，不打开端口（REQ-operations-006）。写出时限为 `0s` 是 `train.watch` 长连接的前提。
+- 校验宿主约束：监听地址只允许回环，端口非零，HTTP 排空时限大于 `train.events` 的 30 秒长轮询上限并覆盖 speed 对 `train.event` 订阅的 5 秒排空时限（缺省模板 `40s`），监听写出时限为 `0s`（同时服务 HTTP `train.watch` 与 MCP `events/stream`），`mcp.max-result-bytes` 不小于 1 MiB 且 `mcp.max-event-bytes` 不小于 256 KiB，固定端点与 MCP 服务器存在且前缀覆盖必需路由，MCP 路径落在其端点前缀内，端点引用存在，`github.owner` 与 `github.repo` 必填，数据库定位符必须指向运行目录内的 `state.db`，日志文件落在运行目录内，托管类型受支持。结果：不满足时在装配之前失败，不打开端口（REQ-operations-006）。写出时限为 `0s` 是 HTTP `train.watch` 与 MCP `events/stream` 长连接的前提。
 - 装配并驱动模块：`serve` 纳入 config、log、db.sqlite、http、ops、mcp、observability、observe 与 train，创建进程内指标记录器并交给 train 与 observe，train 构造 github 客户端时传入记录接口，驱动到 `Serve`；`migrate` 与 `setup` 纳入 log、db.sqlite，静态纳入 train，驱动到 `Migrate`。
 - 备份与迁移：按迁移集指纹决定是否在迁移前备份 `state.db`，保留有限份数；迁移由 speed 的 db 模块执行，宿主决定备份时机、迁移命令与失败后的报告（REQ-operations-003、REQ-operations-007）。
 - 固定日志目录与轮转参数：`setup` 生成 file 输出，默认 100 MB、10 份、30 天；`serve` 校验每个文件输出落在 `.merge-train/logs/` 内。写入与轮转由 speed log 的执行链完成。
@@ -109,10 +109,10 @@
 | `host.daemon` | `none` | 已生成的托管方式，供再次运行 `setup` 时沿用。 |
 | `host.mcp-client-name` | `merge-train` | `.mcp.json` 中本服务的键名。 |
 | `http.listeners.loopback.address` | 必填，`127.0.0.1:<port>` 或 `[::1]:<port>` | 服务唯一的监听地址。端口为 0 或不落在回环地址上都是配置错误。 |
-| `http.listeners.loopback.drain-timeout` | 必填，大于 `30s` | HTTP 排空时限。`train.events` 的长轮询上限是 30 秒，排空时限必须更长，缺省模板写 `40s`。 |
-| `http.listeners.loopback.write-timeout` | 必填，`0s` | 应答写出时限，duration 必须带单位。`train.watch` 的事件流长于默认 30 秒，必须不设上限。 |
-| `mcp.max-result-bytes` | `1048576`，至少 `1048576` | 普通工具成功应答与任一工具缓冲错误应答体的上限；下限保证 `train.events` 的 512 KiB 页预算可用。 |
-| `mcp.max-event-bytes` | `1048576`，至少 `262144` | 推送工具单条 SSE 事件的上限；下限保证 256 KiB 的单事件预算可用；超过时工具调用以错误结果结束。 |
+| `http.listeners.loopback.drain-timeout` | 必填，大于 `30s` | HTTP 排空时限。`train.events` 的长轮询上限是 30 秒，speed 对 `train.event` 订阅的排空时限是 5 秒，排空时限必须更长，缺省模板写 `40s`。 |
+| `http.listeners.loopback.write-timeout` | 必填，`0s` | 应答写出时限，duration 必须带单位。HTTP `train.watch` 与 MCP `events/stream` 的事件流长于默认 30 秒，必须不设上限。 |
+| `mcp.max-result-bytes` | `1048576`，至少 `1048576` | 普通工具成功应答与任一工具缓冲错误应答体的上限；下限保证 `train.events` 的 512 KiB 页预算可用；不适用于 MCP `events/stream` 订阅。 |
+| `mcp.max-event-bytes` | `1048576`，至少 `262144` | 订阅单条事件载荷的上限；默认 1 MiB，保留 256 KiB 的更严格下限；超过时 speed mcp 跳过该事件并标记 `truncated`；来源另按 16 KiB 软上限裁剪。 |
 | `http.endpoints.api` | 必须存在，监听 `loopback` | 承载 `/api` 与 `/mcp` 的端点。 |
 | `http.endpoints.ops` | 必须存在，监听 `loopback` | 承载 `/health`、`/ready` 与 `/openapi.json` 的端点。 |
 | `ops.endpoint` | `ops` | 运维模块挂探针的端点名。 |
@@ -274,7 +274,7 @@ systemd user unit 的 `[Service]` 段写入可选的 `EnvironmentFile=-<用户�
 | speed `db` 与 `db.sqlite` | 连接、迁移、事务、SQLite 驱动 | 宿主只决定迁移时机与备份，不执行 SQL。 |
 | speed `http` | 监听、路由、中间件与排空 | 监听地址由配置给定，宿主校验回环。 |
 | speed `ops` | `/health`、`/ready` 与合并文档 | 端点名由宿主配置。 |
-| speed `mcp` | 把 operation 导出为 MCP 工具，含把 SSE operation 导出为推送工具 | MCP 服务器固定为 `train`；推送经 `notifications/progress` 送达。 |
+| speed `mcp` | 把普通 operation 导出为 MCP 工具，并提供 MCP events 扩展的 `events/list` 与 `events/stream` | MCP 服务器固定为 `train`；事件类型 `train.event` 与来源由 `train` 声明和登记；HTTP `train.watch` 不是 MCP 工具。 |
 | speed `observability` | OpenTelemetry 指标与追踪 | 可选；启用时 observe 从注册表取 MeterProvider，缺席不影响火车与指标端点。 |
 | 进程内指标记录器 | 保存 operation、长轮询等待、GitHub 请求与 tick 的直方图 | 宿主创建并交给 train 与 observe，train 传给 github；不持久化，重启归零。 |
 | `internal/train` | 合并火车 | 宿主只装配与启动，不读它的表，也不替它推进。 |
@@ -458,7 +458,7 @@ type runtimePaths struct {
 
 1. 第一次 `SIGTERM` 或 `SIGINT` 取消上下文；`serve` 的动作返回，驱动进入 `Stop`。取消的上下文同时是 `train` 服务的上下文，正在执行的 tick 与网络读取在 HTTP 排空之前就已中断。
 2. HTTP 入口先收到 `Stop`：关闭监听器，等在途请求结束，时限为 `http.listeners.loopback.drain-timeout`。排空时限到期仍未结束的请求由系统切断，失败在 `Stop` 阶段报出。
-3. `observe` 收到 `Stop`，随后 `train` 收到 `Stop`：`train` 先中断正在执行的 tick 并等它结束，再停止 actor 与 watcher；之后 db 模块停止接受新的查询。该顺序由宿主按明确的停机顺序声明，不依赖模块的构造顺序。
+3. `observe` 收到 `Stop`，随后 `train` 收到 `Stop`：`train` 先中断正在执行的 tick 并等它结束，再停止 actor 与 HTTP watcher；actor 停止关闭事件唤醒信号，`train.event` 订阅按没有剩余事件结束，排空由 speed 写最终结果、不写 `terminated`；之后 db 模块停止接受新的查询。该顺序由宿主按明确的停机顺序声明，不依赖模块的构造顺序。
 4. 全部 `Stop` 返回后进入 `Close`：db 模块关闭连接池，log 模块刷新缓冲并关闭文件，其余模块释放资源。
 5. 驱动返回后删除 `runtime.json`，释放 `daemon.lock`。释放锁放在最后，避免另一个实例在旧进程尚未关闭数据库时启动。
 6. 第二次信号直接退出，退出码 130。内核释放文件锁，日志缓冲可能丢失，`runtime.json` 可能残留。
