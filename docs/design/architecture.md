@@ -165,7 +165,7 @@ SQLite 是状态的唯一真相。轮询器按 required checks 与检查请求�
 
 ### 数据一致性与事务边界
 
-SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同写入，SQLite 写锁把写事务串行化；连接使用 `busy_timeout=5000ms`，锁冲突按写失败重试策略在下一个 tick 或下一维护周期重试。合并段、下一基点与事件在同一个事务里提交。外部动作不可回滚，因此每次开 pull request、落地与清理都先在 `actions` 表写意图，执行后写结果；进程崩溃后，启动对账读取未完成的动作，向 GitHub 确认实际状态，再决定重试还是补记。落地使用 `sha` 与 `force=false` 的 ref 更新，GitHub 拒绝非快进更新，这一步因此是 compare-and-swap。
+SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同写入，SQLite 写锁把写事务串行化；连接使用 `busy_timeout=5000ms`，锁冲突按写失败重试策略在下一个 tick 或下一维护周期重试。合并段、下一基点与事件在同一个事务里提交。外部动作不可回滚，因此每次开 pull request、落地与清理都先在 `actions` 表写意图，执行后写结果；进程崩溃后，启动对账读取未完成的动作，向 GitHub 确认实际状态，再决定重试还是补记；未完成的落地由启动时执行的 tick 核实 target head 后补记、结束或重试。落地使用 `sha` 与 `force=false` 的 ref 更新，GitHub 拒绝非快进更新，这一步因此是 compare-and-swap。
 
 ### 并发模型
 

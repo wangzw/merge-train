@@ -61,9 +61,9 @@
 
 target 发生绕过火车的直接修改时，系统必须作废所有未落地合并段并采用新的 target 末端作为落点。
 
-- **验收**：检测到外部修改后，所有未落地段作废，新落点等于 target 当前末端，事件记录旧末端与新末端。
+- **验收**：检测到外部修改后，所有未落地段作废，新落点等于 target 当前末端，事件记录旧末端与新末端。系统自己的落地不得判为外部修改，包括结果一度未知的落地。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/external_change_test.go` `TestExternalChangeVoidsOpenSegments`
+- **端到端测试**：`internal/testkit/suites/l3/external_change_test.go` `TestExternalChangeVoidsOpenSegments`、`internal/testkit/suites/l2/unknown_landing_test.go` `TestUnknownLandingEndToEnd`
 
 ### REQ-landing-006
 

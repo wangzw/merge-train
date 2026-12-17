@@ -58,6 +58,7 @@ train 只依赖下面的 Go 接口与错误类型。HTTP 方法、路径、头�
 ```go
 type Client interface {
     BranchHead(ctx context.Context, branch string) (string, error)
+    CompareCommits(ctx context.Context, base, head string) (CommitRelation, error)
     CheckRuns(ctx context.Context, sha string, filter CheckFilter) ([]CheckRun, error)
     CommitStatuses(ctx context.Context, sha string, contexts []string) ([]CommitStatus, error)
     WorkflowRuns(ctx context.Context, sha string, filter RunFilter) ([]WorkflowRun, error)
@@ -85,6 +86,8 @@ type RunFilter struct {
     Events       []string
     CheckSuites  []int64
 }
+
+type CommitRelation string // "identical"、"ahead"、"behind"、"diverged"，说明 head 相对 base 的位置
 ```
 
 `Client` 绑定一个 target，仅用于请求预算计量；train 为每个 target actor 构造一个视图，视图共享同一个底层客户端。`Config` 由 train 构造：`owner`、`repo`、`base-url` 取项目配置，token 取进程环境变量 `MERGE_TRAIN_GITHUB_TOKEN`；token 缺失或只含空白时，train 不构造客户端，返回配置错误；宿主不读取 token。所有方法可并发调用。
@@ -92,6 +95,7 @@ type RunFilter struct {
 | 方法 | 语义 | 请求类别 | 条件请求与分页 | 幂等与重试 |
 |---|---|---|---|---|
 | `BranchHead` | 返回远端分支的 head SHA；分支不存在为 `not-found` | 读 | 条件 GET | 幂等，可重试 |
+| `CompareCommits` | 返回 head 相对 base 的位置；`ahead` 表示 head 包含 base；未知 `status` 为 `github-error` | 判定读 | 普通 GET，固定 `per_page=1&page=2`，不缓存 | 幂等，可重试 |
 | `CheckRuns` | 返回提交上符合 `CheckFilter` 的 check-run，取全部页；过滤为空时返回全部 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `CommitStatuses` | 返回提交上符合 `contexts` 的 commit status，取全部页；`contexts` 为空时返回全部 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `WorkflowRuns` | 返回该提交触发且符合 `RunFilter` 的 workflow run，取全部页；带 `Event`、`PullRequests` 与 `CheckSuiteID` 供 train 关联 | 读 | 条件 GET，分页 | 幂等，可重试 |
@@ -104,7 +108,7 @@ type RunFilter struct {
 | `EnsureCheckRequest` | 查已有 open pull request，没有则创建；校验其 head SHA 等于请求的 head、base 等于请求的 base | 写 | 无 | 幂等，可重试 |
 | `CloseCheckRequest` | 把 pull request 置为 closed；已不存在视为成功 | 写 | 无 | 幂等，可重试 |
 | `DeleteBranch` | 删除远端分支；分支已不存在视为成功 | 写 | 无 | 幂等，可重试 |
-| `UpdateRef` | 以 `force=false` 更新分支到 `sha`；非快进复核后返回 `conflict` | 写 | 无 | 幂等，可重试 |
+| `UpdateRef` | 以 `force=false` 更新分支到 `sha`；409 或非快进 422 复核 head；最后一次尝试结果未知时复核 head，仍不能确认时返回带 `MayHaveSucceeded=true` 的错误；上下文取消或超时原样返回，不带该标志 | 写 | 无 | 幂等，可重试 |
 | `RerunFailedJobs` | 重跑一个 run 的失败 job 集合 | 写 | 无 | 非幂等，至多一次；结果未知交 train 对账 |
 | `CancelRun` | 取消一个 workflow run；整 run 粒度，同 run 的其余 job 一并停止；run 已结束、不存在或返回 409 视为成功 | 写 | 无 | 幂等，可重试 |
 
@@ -147,7 +151,7 @@ func KindOf(err error) (Kind, bool)
 | `rate-limited` | `rate-limited` |
 | `github-error` | `github-error` |
 
-`Error` 的 `Status` 是原始 HTTP 状态码，`RetryAfter` 与 `ResetAt` 只在 `rate-limited` 时非零，`MayHaveSucceeded` 只在非幂等写的结果未知时为真。`KindOf` 用 `errors.As` 取类型，非 `*Error` 返回 `false`。
+`Error` 的 `Status` 是原始 HTTP 状态码，`RetryAfter` 与 `ResetAt` 只在 `rate-limited` 时非零，`MayHaveSucceeded` 在写请求的结果未知时为真，用于 `RerunFailedJobs` 与 `UpdateRef`。`UpdateRef` 的上下文取消或超时错误原样返回，不带 `MayHaveSucceeded`，调用方必须按结果未知处理。`KindOf` 用 `errors.As` 取类型，非 `*Error` 返回 `false`。
 
 稳定性：上面的接口、错误类型（含 `Error.CurrentHead`）、`Kind` 取值，以及 `CheckRun`、`WorkflowRun`、`Job`、`RequiredChecks`、`RunnerStatus`、`CheckRequestRef`、`CheckFilter`、`RunFilter` 的导出字段是对外契约；改变它们要同时更新 train。缓存、限流门、HTTP 传输与内部请求路径不承诺稳定。
 
@@ -407,16 +411,17 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 | `conflict` | 409；422 非快进 | 返回 `conflict`，带当前 head；train 重新对账 | 否 |
 | `branch-protected` | 422 或 403 带保护标记 | 返回 `branch-protected`；train 置 `blocked_by=branch_protected` 并给出规则消息 | 否 |
 | `rate-limited` | 429；403 且剩余为 0 或带 retry-after | 返回 `rate-limited`，带 `ResetAt` 或 `RetryAfter`；train 等待窗口 | 等窗口后 |
-| `github-error` | 5xx、网络、请求超时、解码失败、其他 4xx 与 422 | 返回 `github-error`，带状态码；train 保持状态 | 读与幂等写按退避；重跑否，结果未知带 `MayHaveSucceeded=true` |
+| `github-error` | 5xx、网络、请求超时、解码失败、其他 4xx 与 422 | 返回 `github-error`，带状态码；train 保持状态 | 读与幂等写按退避；落地更新在最后一次结果未知时复核 head，仍不能确认时带 `MayHaveSucceeded=true`；重跑否，结果未知带 `MayHaveSucceeded=true` |
 
 幂等与重试边界：
 
 | 操作 | 幂等 | 重试 |
 |---|---|---|
 | 全部 GET | 是 | 网络与 5xx 最多 3 次；4xx 不重试 |
+| `CompareCommits` | 是 | 5xx 与网络最多 3 次；4xx 不重试；不使用条件请求 |
 | `EnsureCheckRequest` | 是 | 可重试；第二次先查已有 pull request |
 | `CloseCheckRequest` | 是 | 404 视为成功；其余按读写边界 |
-| `UpdateRef` | 是 | 可重试；`force=false` 使其成为 compare-and-swap，非快进时复核 head |
+| `UpdateRef` | 是 | 可重试；`force=false` 使其成为 compare-and-swap，409 与非快进时复核 head；最后一次尝试结果未知时复核 head，仍不能确认时返回 `MayHaveSucceeded=true`；上下文错误原样返回，不带该标志 |
 | `DeleteBranch` | 是 | 404 视为成功；其余按读写边界 |
 | `RerunFailedJobs` | 否 | 至多一次；结果未知时交 train 对账 |
 | `CancelRun` | 是 | 404 与 409 视为成功；其余按读写边界 |
@@ -427,7 +432,9 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 - 限流时不失败合并段，门记录窗口，train 的下一个 tick 重新读取；304 使恢复后的第一次轮询通常只花一次请求。
 - `EnsureCheckRequest` 在创建时收到“已存在”的 422，查回已有 open pull request 并校验 head SHA 与 base；head 或 base 不符返回 `conflict`，避免把检查建立到已移动的分支或错误目标上。
 - `CloseCheckRequest` 的 404 视为成功，因为目标状态“没有 open pull request”已经成立。
-- `UpdateRef` 的 422 非快进先重新读取分支 head；head 已等于目标 `sha` 时视为成功，覆盖响应丢失后的重放；否则返回 `conflict` 与当前 head。
+- `UpdateRef` 的 422 非快进或 409 先重新读取分支 head；head 已等于目标 `sha` 时视为成功，覆盖响应丢失后的重放；否则返回 `conflict` 与当前 head。
+- `UpdateRef` 有任意一次尝试结果未知且未确认成功时，返回的错误带 `MayHaveSucceeded=true`，不论最后一次应答是什么；最后一次尝试结果未知时先在剩余时间内读取一次分支 head，等于目标 `sha` 视为成功。所有尝试都是小于 500 的完整应答或一次都没有发出时，标志为假。上下文取消或超时发生在尝试途中时，返回裸的上下文错误，不带 `MayHaveSucceeded`，调用方必须按结果未知处理。
+- `CompareCommits` 调用 `GET /repos/{owner}/{repo}/compare/{base}...{head}?per_page=1&page=2`，从第 2 页开始使 GitHub 不返回文件列表与补丁，`status` 照常返回；请求不带条件头，也不写入缓存。
 - 一次列表读取的任一分页失败都整体失败；模块不返回部分结果，防止 train 用不完整检查集判定通过。
 
 ## 并发与事务边界
@@ -435,7 +442,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 - `Client` 的方法允许多个 goroutine 并发调用。所有 target actor 共享一个底层客户端、一个连接池、一个 ETag 缓存、一个限流门与一个全局预算；每个 target 视图持有自己的 tick 计数。
 - 每个 target actor 在自己的 tick 内串行调用；不同 target 的 actor 并行。共享结构的读写由互斥锁与原子量保护，临界区只覆盖状态读取与更新，不覆盖 HTTP 往返。
 - 连接池：`MaxIdleConns` 64、`MaxIdleConnsPerHost` 32、`IdleConnTimeout` 90 秒、`TLSHandshakeTimeout` 10 秒、`ResponseHeaderTimeout` 15 秒。单次请求上限 20 秒，且不超过调用方 ctx 的截止时间。
-- 请求预算由全局令牌桶与每 tick 计数共同约束。全局令牌桶按主配额的 80% 补充，保留量取配额的 10% 与 200 中的较大者；每个 target 视图另有每个 tick 开始时重置的计数，上限 64，分页计入。请求按用途分档：落地 ref 更新、删除分支、取消 run 与关闭 check request 最高，创建 check request 与重跑次之，判定读（check-run、commit status、workflow run、job、required checks）再次，发现读（runner 与 hosted 在跑 job）最低。保留量以下拒绝可选读取，返回 `rate-limited` 且不发送请求。
+- 请求预算由全局令牌桶与每 tick 计数共同约束。全局令牌桶按主配额的 80% 补充，保留量取配额的 10% 与 200 中的较大者；每个 target 视图另有每个 tick 开始时重置的计数，上限 64，分页计入。请求按用途分档：落地 ref 更新、删除分支、取消 run 与关闭 check request 最高，创建 check request 与重跑次之，判定读（check-run、commit status、workflow run、job、required checks、compare）再次，发现读（runner 与 hosted 在跑 job）最低。保留量以下拒绝可选读取，返回 `rate-limited` 且不发送请求。
 - `InProgressJobs` 与 `Runners` 是仓库级发现读，由项目轮询器每个 `poll_interval` 取一次并缓存，所有 target 共用，不计入单个 target 的 64 次 tick 预算。`InProgressJobs` 按 `status=queued` 与 `status=in_progress` 分别分页列出 workflow run，再逐个 run 读取 job 并统计 queued 与 in_progress 数；单次最多读取 200 个 run，超过返回 `github-error` 并沿用上次缓存值。
 - 门按到达顺序放行，但优先级更高的请求可以消费最后的令牌；因此配额紧张时，一个 target 的大批轮询不会挡住另一个 target 的落地。每 tick 计数防止单个 target 用尽共享预算。
 - 模块没有事务。每次方法调用是一个逻辑操作；`EnsureCheckRequest` 的查询与创建、`UpdateRef` 的更新与复核都可能发多个请求，原子性由幂等规则与 train 的 `actions` 意图记录保证。模块不在后台重试非幂等写，也不跨调用保留未完成的操作。
@@ -452,6 +459,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 | 能力 | 状态 | 代码 |
 |---|---|---|
 | 读取 target 分支 head | 已实现 | `internal/github/read_checks.go` `BranchHead` |
+| 比较两个提交的祖先关系 | 已实现 | `internal/github/read_compare.go` `CompareCommits` |
 | 读取 check-run 与 commit status | 已实现 | `internal/github/read_checks.go` `CheckRuns`、`internal/github/read_checks.go` `CommitStatuses` |
 | 读取 workflow run 与 job | 已实现 | `internal/github/read_runs.go` `WorkflowRuns`、`internal/github/read_runs.go` `WorkflowRun`、`internal/github/read_runs.go` `RunJobs` |
 | 读取 required checks | 已实现 | `internal/github/read_meta.go` `RequiredChecks`、`internal/github/filter.go` `mergeRequiredChecks` |

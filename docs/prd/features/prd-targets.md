@@ -67,9 +67,9 @@ target 记录必须在临时分支删除后保留。
 
 项目维护者必须能暂停一个 target 的接收与调度。
 
-- **验收**：暂停后系统不再接收任何新合并段（含 urgent），不启动新检查，也不落地已通过合并段；已在检查的合并段继续完成并记录结果；暂停状态可查询。
+- **验收**：暂停后系统不再接收任何新合并段（含 urgent），不启动新检查，也不落地已通过合并段；已在检查的合并段继续完成并记录结果；暂停状态可查询。暂停之前已经发出的落地可能仍然成功，暂停应答给出该合并段的标识。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/pause_resume_test.go` `TestPauseResumePauseIntakeSchedulingAndLanding`、`internal/testkit/suites/l3/pause_resume_test.go` `TestPauseResumeKeepsBreakage`
+- **端到端测试**：`internal/testkit/suites/l3/pause_resume_test.go` `TestPauseResumePauseIntakeSchedulingAndLanding`、`internal/testkit/suites/l3/pause_resume_test.go` `TestPauseResumeKeepsBreakage`、`internal/testkit/suites/l2/unknown_landing_test.go` `TestUnknownLandingEndToEnd`
 
 ### REQ-targets-007
 

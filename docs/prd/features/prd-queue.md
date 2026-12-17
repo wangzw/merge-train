@@ -60,9 +60,9 @@
 
 提交者必须能取消一个尚未落地的合并段。
 
-- **验收**：取消后该合并段不再出现在未落地列表中，也不会落地。
+- **验收**：取消成功后，该合并段不再出现在未落地列表中，也不会落地。该段的落地可能已经发出而结果未知时，系统拒绝取消并说明原因；结果确定后，该段要么已落地，要么可以取消。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/cancel_cascade_test.go` `TestCancelCascade`
+- **端到端测试**：`internal/testkit/suites/l3/cancel_cascade_test.go` `TestCancelCascade`、`internal/testkit/suites/l2/unknown_landing_test.go` `TestUnknownLandingEndToEnd`
 
 ### REQ-queue-006
 
@@ -76,9 +76,9 @@
 
 提交者必须能插入一个紧急合并段，并指定它插在 target 当前末端或某个未落地合并段的末端之后。
 
-- **验收**：提交紧急合并段后，它排在指定插入点之后；插入点之后的原未落地段全部作废。
+- **验收**：提交紧急合并段后，它排在指定插入点之后；插入点之后的原未落地段全部作废。其中有落地结果未知的段时，系统拒绝提交并给出该段的标识。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l3/urgent_breakage_test.go` `TestUrgentInsertionAndBreakageLifecycle`
+- **端到端测试**：`internal/testkit/suites/l3/urgent_breakage_test.go` `TestUrgentInsertionAndBreakageLifecycle`、`internal/testkit/suites/l2/unknown_landing_test.go` `TestUnknownLandingEndToEnd`
 
 ### REQ-queue-008
 
