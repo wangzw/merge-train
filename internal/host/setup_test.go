@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -39,6 +40,7 @@ type setupTestRunResult struct {
 	Identifier string            `json:"identifier"`
 	ExitCode   int               `json:"exit_code"`
 	Stdout     string            `json:"stdout"`
+	Stderr     string            `json:"-"`
 	Env        map[string]string `json:"env,omitempty"`
 }
 
@@ -130,9 +132,9 @@ func setupTestRun(t *testing.T, mode, root, configPath string, setup setupOption
 		"MERGE_TRAIN_SETUP_REQ":    requestPath,
 		"MERGE_TRAIN_SETUP_RES":    resultPath,
 	})
-	var output bytes.Buffer
+	var output, stderr bytes.Buffer
 	command.Stdout = &output
-	command.Stderr = &output
+	command.Stderr = io.MultiWriter(&output, &stderr)
 	if err := command.Start(); err != nil {
 		t.Fatalf("starting helper process: %v", err)
 	}
@@ -162,6 +164,7 @@ func setupTestRun(t *testing.T, mode, root, configPath string, setup setupOption
 	if err := json.Unmarshal(resultData, &result); err != nil {
 		t.Fatalf("decoding helper result: %v\n%s", err, resultData)
 	}
+	result.Stderr = stderr.String()
 	return result
 }
 
@@ -507,6 +510,29 @@ func TestSetupNewProjectCreatesLayoutConfigDatabaseFingerprintAndMCP(t *testing.
 	wantEntry := mcpServerEntry{Type: "http", URL: fmt.Sprintf("http://127.0.0.1:%d/mcp/train", port)}
 	if entry != wantEntry {
 		t.Errorf(".mcp.json entry = %+v, want %+v", entry, wantEntry)
+	}
+}
+
+// TestSetupReportsDSNValueFromPrimaryConfig checks setup names the primary config source for a configured db.sqlite.dsn.
+func TestSetupReportsDSNValueFromPrimaryConfig(t *testing.T) {
+	root := t.TempDir()
+	result := setupTestRunSetup(t, root, setupOptions{MCP: true}, setupTestMissingGlobal(t), setupTestInfo(t))
+	if result.Error != "" {
+		t.Fatalf("setup error = %s", result.Error)
+	}
+	want := `sensitive item "db.sqlite.dsn" takes its value from the primary config source`
+	found := false
+	for _, line := range strings.Split(result.Stderr, "\n") {
+		if !strings.Contains(line, `"db.sqlite.dsn"`) {
+			continue
+		}
+		found = true
+		if !strings.Contains(line, want) {
+			t.Errorf("db.sqlite.dsn diagnostic = %q, want %q", line, want)
+		}
+	}
+	if !found {
+		t.Fatalf("setup stderr lacks a db.sqlite.dsn diagnostic:\n%s", result.Stderr)
 	}
 }
 
