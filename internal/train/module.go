@@ -11,6 +11,7 @@ import (
 	"github.com/vislake/speed/pkg/db"
 	speedhttp "github.com/vislake/speed/pkg/http"
 	speedlog "github.com/vislake/speed/pkg/log"
+	"github.com/vislake/speed/pkg/mcp/events"
 
 	"github.com/wangzw/merge-train/internal/clock"
 	"github.com/wangzw/merge-train/internal/metrics"
@@ -29,6 +30,7 @@ func Module() core.Module {
 			{Token: (*speedhttp.Router)(nil)},
 			{Token: (*metrics.Recorder)(nil), Optional: true},
 			{Token: (*clock.Clock)(nil), Optional: true},
+			{Token: (*events.Registry)(nil), Optional: true},
 		},
 		Provides: []core.Provision{
 			{Token: (*modcontract.TrainReady)(nil)},
@@ -39,6 +41,7 @@ func Module() core.Module {
 			trainSpec,
 			trainOperations,
 			migrationsResource(),
+			trainEventType,
 		},
 		Prepare: func(_ context.Context, reg *core.Registry) (core.Enablement, error) {
 			if _, err := readConfig(reg); err != nil {
@@ -103,6 +106,16 @@ func Module() core.Module {
 				return fmt.Errorf("train: endpoint %q is nil", trainSpec.Endpoint)
 			}
 			registerRoutes(endpoint, trainSpec, svc)
+			registry, err := trainOptionalCapability[events.Registry](reg, "the events registry")
+			if err != nil {
+				return err
+			}
+			if trainEventRegistryMissing(registry) {
+				return nil
+			}
+			if err := registry.Register(trainEventType.Name, &trainEventSource{svc: svc}); err != nil {
+				return fmt.Errorf("train: registering the %q event source: %w", trainEventType.Name, err)
+			}
 			return nil
 		},
 		Start: func(ctx context.Context, _ *core.Registry, instance any) error {

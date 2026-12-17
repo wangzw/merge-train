@@ -18,6 +18,7 @@ import (
 	"github.com/vislake/speed/pkg/db"
 	speedhttp "github.com/vislake/speed/pkg/http"
 	speedlog "github.com/vislake/speed/pkg/log"
+	"github.com/vislake/speed/pkg/mcp/events"
 	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/clock"
@@ -116,6 +117,7 @@ func TestModuleDescriptor(t *testing.T) {
 		{token: (*speedhttp.Router)(nil), optional: false},
 		{token: (*metrics.Recorder)(nil), optional: true},
 		{token: (*clock.Clock)(nil), optional: true},
+		{token: (*events.Registry)(nil), optional: true},
 	}
 	if len(mod.Requires) != len(wantRequires) {
 		t.Fatalf("Requires length = %d, want %d", len(mod.Requires), len(wantRequires))
@@ -166,13 +168,14 @@ func TestModuleDescriptor(t *testing.T) {
 // TestModuleResources checks the declared schemas, spec, operations and migrations match the package declarations.
 func TestModuleResources(t *testing.T) {
 	resources := Module().Resources
-	if len(resources) != 5 {
-		t.Fatalf("resources length = %d, want 5", len(resources))
+	if len(resources) != 6 {
+		t.Fatalf("resources length = %d, want 6", len(resources))
 	}
 	var schemas []speedconfig.Schema
 	var specs []speedhttp.Spec
 	var operations []speedhttp.Operations
 	var migrations []db.Migrations
+	var eventTypes []events.Type
 	for i, resource := range resources {
 		switch value := resource.(type) {
 		case speedconfig.Schema:
@@ -183,9 +186,14 @@ func TestModuleResources(t *testing.T) {
 			operations = append(operations, value)
 		case db.Migrations:
 			migrations = append(migrations, value)
+		case events.Type:
+			eventTypes = append(eventTypes, value)
 		default:
 			t.Errorf("resources[%d] has unexpected type %T", i, resource)
 		}
+	}
+	if len(eventTypes) != 1 || !reflect.DeepEqual(eventTypes[0], trainEventType) {
+		t.Errorf("event type resources = %+v, want trainEventType", eventTypes)
 	}
 	if len(schemas) != 2 {
 		t.Fatalf("config schemas = %d, want 2", len(schemas))

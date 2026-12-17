@@ -2,6 +2,7 @@ package train
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"runtime"
 	"strconv"
@@ -141,6 +142,11 @@ type targetActor struct {
 	watchers      map[watcher]struct{}
 	change        chan struct{}
 	eventCh       chan struct{}
+
+	cursorMu      sync.Mutex
+	lastCursor    int64
+	stopCursor    int64
+	stopCursorSet bool
 }
 
 func newTargetActor(s *Service, target string) *targetActor {
@@ -409,6 +415,7 @@ func (a *targetActor) commitWithHooks(ctx context.Context, fn func(tx *gorm.DB, 
 			return err
 		}
 		result = commitResult{Events: events, Cursor: cursor}
+		a.noteCursor(cursor)
 		a.deliverEvents(events)
 		a.wakeEvents()
 		if post != nil {
@@ -580,13 +587,70 @@ func (a *targetActor) tryLockWork() (func(), bool) {
 	return a.s.workLock(a.target).tryLock()
 }
 
+func (a *targetActor) noteCursor(cursor int64) {
+	a.cursorMu.Lock()
+	if cursor > a.lastCursor {
+		a.lastCursor = cursor
+	}
+	a.cursorMu.Unlock()
+}
+
+func (a *targetActor) captureFinalCursor() {
+	if a == nil {
+		return
+	}
+	a.cursorMu.Lock()
+	if a.stopCursorSet {
+		a.cursorMu.Unlock()
+		return
+	}
+	known := a.lastCursor
+	a.cursorMu.Unlock()
+	cursor := known
+	if a.s != nil && a.s.db != nil && a.s.store != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		var rowCursor int64
+		err := a.s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			row, found, err := a.s.store.targetByKey(tx, a.repo, a.target)
+			if err != nil {
+				return err
+			}
+			if found {
+				rowCursor = row.LastCursor
+			}
+			return nil
+		}, &sql.TxOptions{ReadOnly: true})
+		if err == nil {
+			cursor = max(rowCursor, known)
+		}
+	}
+	a.cursorMu.Lock()
+	if !a.stopCursorSet {
+		a.stopCursor = cursor
+		a.stopCursorSet = true
+	}
+	a.cursorMu.Unlock()
+}
+
+func (a *targetActor) finalCursor() (int64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	a.cursorMu.Lock()
+	defer a.cursorMu.Unlock()
+	return a.stopCursor, a.stopCursorSet
+}
+
 func (a *targetActor) beginStop() {
+	a.captureFinalCursor()
 	a.mu.Lock()
 	if !a.stopping {
 		a.stopping = true
 		a.broadcastChangeLocked()
 	}
 	a.mu.Unlock()
+	a.wakeEvents()
 }
 
 func (a *targetActor) stop(ctx context.Context) error {

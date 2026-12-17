@@ -531,6 +531,7 @@ func (s *Service) retireActor(a *targetActor) {
 	if s == nil || a == nil {
 		return
 	}
+	a.captureFinalCursor()
 	s.mu.Lock()
 	if s.actors[a.target] == a {
 		delete(s.actors, a.target)
