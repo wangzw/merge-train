@@ -165,18 +165,3 @@ func TestMCPDispatchRefusalReturns503Problem(t *testing.T) {
 		return requireDispatchRefusalProblem("train.config", problem)
 	})
 }
-
-// TestMCPWatchDispatchRefusalReturns503Problem checks a replayed push tool call whose dispatch is refused returns the speed mcp 503 problem document before any stream.
-func TestMCPWatchDispatchRefusalReturns503Problem(t *testing.T) {
-	runMCPDispatchRefusal(t, func(ctx context.Context, session *mcpsdk.ClientSession) error {
-		problem, err := callMCPDispatchProblem(ctx, session, &mcpsdk.CallToolParams{
-			Name:      "train.watch",
-			Arguments: map[string]any{"target": "main"},
-			Meta:      mcpsdk.Meta{"progressToken": "watch-dispatch-refusal"},
-		})
-		if err != nil {
-			return err
-		}
-		return requireDispatchRefusalProblem("train.watch", problem)
-	})
-}

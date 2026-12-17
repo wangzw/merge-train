@@ -307,7 +307,7 @@ func TestMCPToolsNewOperationInputSchemas(t *testing.T) {
 	}
 }
 
-// TestMCPToolsManifestContract checks every exported tool matches its operation declaration and push tools carry no output schema.
+// TestMCPToolsManifestContract checks every exported tool matches its operation declaration and carries a JSON output schema.
 func TestMCPToolsManifestContract(t *testing.T) {
 	raw, err := generateToolsManifest()
 	if err != nil {
@@ -317,8 +317,14 @@ func TestMCPToolsManifestContract(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("decoding the manifest: %v", err)
 	}
-	if len(manifest.Tools) != len(trainOperations) {
-		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), len(trainOperations))
+	exportedOperations := 0
+	for _, declared := range trainOperations {
+		if declared.Descriptor().Tool != nil {
+			exportedOperations++
+		}
+	}
+	if len(manifest.Tools) != exportedOperations {
+		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), exportedOperations)
 	}
 	byID := make(map[string]toolsManifestEntry, len(manifest.Tools))
 	for _, tool := range manifest.Tools {
@@ -329,6 +335,19 @@ func TestMCPToolsManifestContract(t *testing.T) {
 	}
 	for _, declared := range trainOperations {
 		descriptor := declared.Descriptor()
+		if descriptor.ID == "train.watch" {
+			if descriptor.Tool != nil {
+				t.Errorf("train.watch exports a tool, want none")
+			}
+			if _, ok := byID["train.watch"]; ok {
+				t.Errorf("train.watch is in the manifest, want absent")
+			}
+			continue
+		}
+		if descriptor.Tool == nil {
+			t.Errorf("%s exports no tool", descriptor.ID)
+			continue
+		}
 		tool, ok := byID[descriptor.ID]
 		if !ok {
 			t.Errorf("tool %q is missing from the manifest", descriptor.ID)
@@ -378,15 +397,6 @@ func TestMCPToolsManifestContract(t *testing.T) {
 		slices.Sort(gotRequired)
 		if !slices.Equal(gotRequired, expectedRequired) {
 			t.Errorf("%s input schema required = %v, want %v", descriptor.ID, gotRequired, expectedRequired)
-		}
-		if descriptor.ID == "train.watch" {
-			if tool.OutputSchema != nil {
-				t.Errorf("train.watch carries an output schema")
-			}
-			if !slices.Equal(tool.SuccessMediaTypes, []string{"text/event-stream"}) {
-				t.Errorf("train.watch success media types = %v, want [text/event-stream]", tool.SuccessMediaTypes)
-			}
-			continue
 		}
 		if tool.OutputSchema == nil || tool.OutputSchema["type"] != "object" {
 			t.Errorf("%s output schema = %#v, want an object schema", descriptor.ID, tool.OutputSchema)

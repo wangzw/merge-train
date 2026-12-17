@@ -132,6 +132,13 @@ func TestOpenAPIDocumentStructure(t *testing.T) {
 	if !slices.Equal(success2xx, []string{"200"}) {
 		t.Errorf("train.watch 2xx statuses = %v, want [200]", success2xx)
 	}
+	if _, ok := watch["x-speed-mcp"]; ok {
+		t.Errorf("train.watch operation carries x-speed-mcp, want no MCP export")
+	}
+	status := operationAt(t, document, "get", "/trains/{target}/status")
+	if _, ok := status["x-speed-mcp"]; !ok {
+		t.Errorf("train.status operation lacks x-speed-mcp, want an MCP export")
+	}
 	for _, id := range []string{"train.status", "train.submit", "train.cancel", "train.retry", "train.accept", "train.events", "train.report", "train.sync", "train.pause", "train.resume", "train.config"} {
 		operation := operationByID(t, document, id)
 		responses, _ := operation["responses"].(map[string]any)

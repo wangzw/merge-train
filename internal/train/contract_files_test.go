@@ -507,7 +507,7 @@ func TestContractFilesOpenAPI(t *testing.T) {
 	}
 }
 
-// TestMCPManifestMatchesOperations checks the committed MCP manifest exposes every operation with full tool fields.
+// TestMCPManifestMatchesOperations checks the committed MCP manifest exposes every exported operation with full tool fields.
 func TestMCPManifestMatchesOperations(t *testing.T) {
 	raw, err := os.ReadFile("mcp/tools.json")
 	if err != nil {
@@ -517,8 +517,14 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("decoding mcp/tools.json: %v", err)
 	}
-	if len(manifest.Tools) != len(trainOperations) {
-		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), len(trainOperations))
+	exportedOperations := 0
+	for _, declared := range trainOperations {
+		if declared.Descriptor().Tool != nil {
+			exportedOperations++
+		}
+	}
+	if len(manifest.Tools) != exportedOperations {
+		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), exportedOperations)
 	}
 
 	type expectation struct {
@@ -530,72 +536,66 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 		inputProps    []string
 		inputRequired []string
 		outputFields  []string
-		stream        bool
 	}
 	expected := map[string]expectation{
 		"train.status": {
 			http.MethodGet, pathStatus, true, false, true,
 			[]string{"target"}, []string{"target"},
-			[]string{"target", "target_head", "next_base", "segments", "resources", "broken", "paused", "observed_at", "cursor"}, false,
+			[]string{"target", "target_head", "next_base", "segments", "resources", "broken", "paused", "observed_at", "cursor"},
 		},
 		"train.submit": {
 			http.MethodPost, pathSubmit, false, true, true,
 			[]string{"body"}, []string{"body"},
-			[]string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"}, false,
+			[]string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"},
 		},
 		"train.cancel": {
 			http.MethodPost, pathCancel, false, true, false,
 			[]string{"body", "id"}, []string{"body", "id"},
-			[]string{"voided_segments", "next_base", "cursor"}, false,
+			[]string{"voided_segments", "next_base", "cursor"},
 		},
 		"train.retry": {
 			http.MethodPost, pathRetry, false, false, false,
 			[]string{"body", "id"}, []string{"body", "id"},
-			[]string{"state", "cursor"}, false,
+			[]string{"state", "cursor"},
 		},
 		"train.accept": {
 			http.MethodPost, pathAccept, false, false, false,
 			[]string{"body", "id"}, []string{"body", "id"},
-			[]string{"state", "cursor"}, false,
+			[]string{"state", "cursor"},
 		},
 		"train.events": {
 			http.MethodGet, pathEvents, true, false, true,
 			[]string{"limit", "since", "target", "until", "wait"}, []string{"target"},
-			[]string{"events", "next_cursor", "has_more"}, false,
-		},
-		"train.watch": {
-			http.MethodGet, pathWatch, true, false, true,
-			[]string{"target"}, []string{"target"},
-			nil, true,
+			[]string{"events", "next_cursor", "has_more"},
 		},
 		"train.report": {
 			http.MethodGet, pathReport, true, false, true,
 			[]string{"limit", "since", "target"}, []string{"target"},
-			[]string{"target", "from", "to", "landed", "voided", "checks", "rates", "breakages", "retries", "urgent_inserts", "performance", "has_more"}, false,
+			[]string{"target", "from", "to", "landed", "voided", "checks", "rates", "breakages", "retries", "urgent_inserts", "performance", "has_more"},
 		},
 		"train.sync": {
 			http.MethodPost, pathSync, false, false, true,
 			[]string{"target"}, []string{"target"},
-			[]string{"cursor", "observed_at"}, false,
+			[]string{"cursor", "observed_at"},
 		},
 		"train.pause": {
 			http.MethodPost, pathPause, false, false, true,
 			[]string{"body", "target"}, []string{"body", "target"},
-			[]string{"state", "since", "reason"}, false,
+			[]string{"state", "since", "reason"},
 		},
 		"train.resume": {
 			http.MethodPost, pathResume, false, false, false,
 			[]string{"body", "target"}, []string{"body", "target"},
-			[]string{"state"}, false,
+			[]string{"state"},
 		},
 		"train.config": {
 			http.MethodGet, pathConfig, true, false, true,
 			[]string{}, []string{},
-			[]string{"default_target", "allowed_targets", "max_targets", "targets", "train_capacity", "poll_interval", "failure_timeout", "max_concurrent_jobs", "self_hosted_labels", "history_retention", "event_retention", "cleanup_interval"}, false,
+			[]string{"default_target", "allowed_targets", "max_targets", "targets", "train_capacity", "poll_interval", "failure_timeout", "max_concurrent_jobs", "self_hosted_labels", "history_retention", "event_retention", "cleanup_interval"},
 		},
 	}
-	if len(expected) != len(trainOperations) {
-		t.Fatalf("expected table has %d tools, trainOperations has %d", len(expected), len(trainOperations))
+	if len(expected) != exportedOperations {
+		t.Fatalf("expected table has %d tools, exported operations have %d", len(expected), exportedOperations)
 	}
 	seen := map[string]bool{}
 	manifestByName := map[string]toolsManifestEntry{}
@@ -625,11 +625,7 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 		if tool.Annotations.OpenWorldHint != nil {
 			t.Errorf("%s openWorldHint = %v, want unset", tool.Name, *tool.Annotations.OpenWorldHint)
 		}
-		if want.stream {
-			if !slices.Equal(tool.SuccessMediaTypes, []string{"text/event-stream"}) {
-				t.Errorf("%s success media types = %v, want [text/event-stream]", tool.Name, tool.SuccessMediaTypes)
-			}
-		} else if !slices.Equal(tool.SuccessMediaTypes, []string{"application/json"}) {
+		if !slices.Equal(tool.SuccessMediaTypes, []string{"application/json"}) {
 			t.Errorf("%s success media types = %v, want [application/json]", tool.Name, tool.SuccessMediaTypes)
 		}
 		if tool.InputSchema["type"] != "object" || tool.InputSchema["additionalProperties"] != false {
@@ -648,12 +644,6 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 		slices.Sort(wantRequired)
 		if !slices.Equal(gotRequired, wantRequired) {
 			t.Errorf("%s input required = %v, want %v", tool.Name, gotRequired, wantRequired)
-		}
-		if want.stream {
-			if tool.OutputSchema != nil {
-				t.Errorf("%s carries an output schema", tool.Name)
-			}
-			continue
 		}
 		if tool.OutputSchema == nil || tool.OutputSchema["type"] != "object" {
 			t.Fatalf("%s output schema = %#v, want an object schema", tool.Name, tool.OutputSchema)
@@ -676,8 +666,22 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 	}
 	for _, declared := range trainOperations {
 		descriptor := declared.Descriptor()
+		if descriptor.ID == "train.watch" {
+			if descriptor.Tool != nil {
+				t.Errorf("train.watch exports a tool, want none")
+			}
+			if _, ok := manifestByName["train.watch"]; ok {
+				t.Errorf("train.watch is in the manifest, want absent")
+			}
+			continue
+		}
+		if descriptor.Tool == nil {
+			t.Errorf("%s exports no tool", descriptor.ID)
+			continue
+		}
 		tool, ok := manifestByName[descriptor.ID]
 		if !ok {
+			t.Errorf("tool %q is missing from the manifest", descriptor.ID)
 			continue
 		}
 		if tool.Title != descriptor.Summary {
@@ -685,6 +689,11 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 		}
 		if tool.Description != descriptor.Description {
 			t.Errorf("%s description = %q, want operation description %q", descriptor.ID, tool.Description, descriptor.Description)
+		}
+	}
+	for _, tool := range manifest.Tools {
+		if tool.Name == "train.watch" {
+			t.Errorf("manifest contains train.watch")
 		}
 	}
 }
