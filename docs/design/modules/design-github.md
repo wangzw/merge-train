@@ -151,7 +151,7 @@ func KindOf(err error) (Kind, bool)
 | `rate-limited` | `rate-limited` |
 | `github-error` | `github-error` |
 
-`Error` 的 `Status` 是原始 HTTP 状态码，`RetryAfter` 与 `ResetAt` 只在 `rate-limited` 时非零，`MayHaveSucceeded` 在写请求的结果未知时为真，用于 `RerunFailedJobs` 与 `UpdateRef`。`UpdateRef` 的上下文取消或超时错误原样返回，不带 `MayHaveSucceeded`，调用方必须按结果未知处理。`KindOf` 用 `errors.As` 取类型，非 `*Error` 返回 `false`。
+`Error` 的 `Status` 是原始 HTTP 状态码，`RetryAfter` 与 `ResetAt` 只在 `rate-limited` 时非零；等待限流窗口时到达上下文截止时间也返回 `rate-limited`，`RetryAfter` 是到窗口打开的剩余时间（不足 1 秒取 1 秒），`ResetAt` 在主限流时填重置时间、只有二级限流时为零值；等待退避与请求进行中到达上下文截止时间返回 `github-error`。`MayHaveSucceeded` 在写请求的结果未知时为真，用于 `RerunFailedJobs` 与 `UpdateRef`。`UpdateRef` 的上下文取消或超时错误原样返回，不带 `MayHaveSucceeded`，调用方必须按结果未知处理。`KindOf` 用 `errors.As` 取类型，非 `*Error` 返回 `false`。
 
 稳定性：上面的接口、错误类型（含 `Error.CurrentHead`）、`Kind` 取值，以及 `CheckRun`、`WorkflowRun`、`Job`、`RequiredChecks`、`RunnerStatus`、`CheckRequestRef`、`CheckFilter`、`RunFilter` 的导出字段是对外契约；改变它们要同时更新 train。缓存、限流门、HTTP 传输与内部请求路径不承诺稳定。
 
@@ -228,7 +228,7 @@ stateDiagram-v2
     BudgetExhausted --> Normal: 下一 tick 或窗口开始
 ```
 
-状态由共享的限流门持有，所有 target 共用。等待时间取 `ResetAt` 与 `RetryAfter` 的较晚者；403 二级限流标记缺少 `retry-after` 时按固定 60 秒等待；退避从 1 秒起倍增至 `Config.BackoffMax`，默认 20 秒；train 把该值注入为不超过轮询间隔。门在等待时阻塞请求，不轮询；等待中上下文取消时返回上下文取消错误，由 train 结束本次 tick，不伪装成限流。预算耗尽只拒绝可选读取，落地 ref 更新与关闭请求仍可放行，避免配额紧张时卡住已经通过的合并段。
+状态由共享的限流门持有，所有 target 共用。等待时间取 `ResetAt` 与 `RetryAfter` 的较晚者；403 二级限流标记缺少 `retry-after` 时按固定 60 秒等待；退避从 1 秒起倍增至 `Config.BackoffMax`，默认 20 秒；train 把该值注入为不超过轮询间隔。门在等待时阻塞请求，不轮询；等待中上下文取消时返回上下文取消错误，由 train 结束本次 tick，不伪装成限流；等待限流窗口时到达上下文截止时间返回 `rate-limited` 与剩余等待时间。预算耗尽只拒绝可选读取，落地 ref 更新与关闭请求仍可放行，避免配额紧张时卡住已经通过的合并段。
 
 ## 核心数据结构
 
@@ -375,7 +375,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 3. 主限流等到 `ResetAt`，二级限流等到 `RetryAfter`，两者都有时取较晚者。
 4. 5xx 与网络错误进入退避：从 1 秒起，每次乘 2，加全抖动，上限取 `Config.BackoffMax`，默认 20 秒。
 5. 一次读取调用最多尝试 3 次；3 次后返回 `github-error`。train 的下一 tick 会再次尝试。
-6. 门等待受 ctx 约束；ctx 在等待中取消时返回上下文取消错误，不返回 `rate-limited`；单次请求超时（`RequestTimeout` 或 ctx 截止）归 `github-error`。
+6. 门等待受 ctx 约束；ctx 在等待中取消时返回上下文取消错误，不返回 `rate-limited`；等待限流窗口时到达 ctx 截止时间返回 `rate-limited`，`RetryAfter` 为到窗口打开的剩余时间（不足 1 秒取 1 秒），`ResetAt` 在主限流时为重置时间、只有二级限流时为零值；等待退避和请求进行中到达 ctx 截止时间归 `github-error`。
 
 每次 REST 请求在门放行后开始计时，到响应体读完结束，记录到进程内直方图 `merge_train_github_request_duration_seconds`：`method` 为发起请求的 Client 方法名，`outcome` 为 `ok` 或 `error`。分页的每一页各记一次；限流门与退避等待不计入。
 
@@ -410,7 +410,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 | `not-found` | 404 | 返回 `not-found`；分支、pull request 或 run 不存在 | 否 |
 | `conflict` | 409；422 非快进 | 返回 `conflict`，带当前 head；train 重新对账 | 否 |
 | `branch-protected` | 422 或 403 带保护标记 | 返回 `branch-protected`；train 置 `blocked_by=branch_protected` 并给出规则消息 | 否 |
-| `rate-limited` | 429；403 且剩余为 0 或带 retry-after | 返回 `rate-limited`，带 `ResetAt` 或 `RetryAfter`；train 等待窗口 | 等窗口后 |
+| `rate-limited` | 429；403 且剩余为 0 或带 retry-after；等待限流窗口时到达上下文截止时间 | 返回 `rate-limited`，带 `ResetAt` 或 `RetryAfter`；train 等待窗口，提交等待超过 60 秒时返回 503 与剩余等待秒数 | 等窗口后 |
 | `github-error` | 5xx、网络、请求超时、解码失败、其他 4xx 与 422 | 返回 `github-error`，带状态码；train 保持状态 | 读与幂等写按退避；落地更新在最后一次结果未知时复核 head，仍不能确认时带 `MayHaveSucceeded=true`；重跑否，结果未知带 `MayHaveSucceeded=true` |
 
 幂等与重试边界：

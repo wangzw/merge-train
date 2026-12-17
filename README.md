@@ -81,7 +81,7 @@ The service listens only on loopback addresses (`127.0.0.1` or `::1`) and does n
 | `/mcp/train` | MCP endpoint; tool names match operation IDs and include the `train.watch` streaming tool |
 | `/health`, `/ready`, `/openapi.json` | Health, readiness and the merged OpenAPI 3.1 document |
 
-`train.submit` only validates and accepts a merge segment; building, rebasing and pushing the segment are done by the session. `train.watch` delivers events as MCP progress notifications, requires MCP protocol version `2026-07-28` or later with a progress token, and `train.events` remains the authoritative event record. Error responses use `application/problem+json` problem documents with error codes prefixed by `urn:merge-train:`.
+`train.submit` only validates and accepts a merge segment; building, rebasing and pushing the segment are done by the session. The service deletes a segment branch only when the segment lands; the caller deletes the branch of a rejected submission (except a 409 carrying `branch_in_flight`, meaning an open segment uses it) and of a canceled or voided segment. `train.watch` delivers events as MCP progress notifications, requires MCP protocol version `2026-07-28` or later with a progress token, and `train.events` remains the authoritative event record. Error responses use `application/problem+json` problem documents with error codes prefixed by `urn:merge-train:`.
 
 ## Testing
 

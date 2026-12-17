@@ -151,7 +151,7 @@ flowchart LR
     Actor --> GitHub["check request 与 target 更新"]
 ```
 
-SQLite 是状态的唯一真相。轮询器按 required checks 与检查请求过滤 GitHub 的检查数据，再把检查运行与 check 状态作为消息投给 actor；actor 在同一事务里写记录、状态与事件。事件提交后投给该 target 的 watcher，经 `train.watch` 的 SSE 流送到 MCP 客户端；丢失的提示由 `train.events` 回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；actor 校验提交、创建 check request，落地是对 target 的唯一写操作。
+SQLite 是状态的唯一真相。轮询器按 required checks 与检查请求过滤 GitHub 的检查数据，再把检查运行与 check 状态作为消息投给 actor；actor 在同一事务里写记录、状态与事件。事件提交后投给该 target 的 watcher，经 `train.watch` 的 SSE 流送到 MCP 客户端；丢失的提示由 `train.events` 回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；提交的远端 head 读取与 git 线性校验在 target actor 之外执行，actor 接收提交、创建 check request，落地是对 target 的唯一写操作。
 
 ## 跨切面设计
 
@@ -169,7 +169,7 @@ SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同
 
 ### 并发模型
 
-每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询器为每个活跃 target 拉取 GitHub 状态，把结果作为消息投递给 actor。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史；两者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；MCP 与 HTTP 请求触发的 git 操作由 actor 执行。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径；提交时由 actor 串行校验与接收。多项目由多进程隔离，进程之间没有共享的可变状态。
+每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询器为每个活跃 target 拉取 GitHub 状态，把结果作为消息投递给 actor。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史；两者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；提交的远端读取与 git 线性校验在 actor 之外执行，接收由 target actor 在一个写事务里判定并写入。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径。多项目由多进程隔离，进程之间没有共享的可变状态。
 
 ### 失败与降级
 
