@@ -565,7 +565,7 @@ type Reader interface {
 6. 按 cursor 升序取前 `observe.page-size` 条。还有未返回的事件时 `has_more=true`，`next_cursor` 为最后一条已返回事件的 cursor；不得跳过未返回的事件推进 cursor。
 7. 没有事件时返回空数组，`next_cursor` 等于请求的 cursor。
 
-cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` 并原样回传。observe 不设独立的事件保留窗口，cursor 的有效范围由 train 的事件保留期决定；保留范围内不因为新事件而跳过中间事件，位置早于保留范围时返回 `cursor-expired`，调用方用当前视图的 cursor 重新开始。
+cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` 并原样回传。observe 不设独立的事件保留窗口，cursor 的有效范围由 train 的事件保留期决定；该位置之后有事件已被清理时返回 `cursor-expired`，调用方用当前视图的 cursor 重新开始；保留范围内不因为新事件而跳过中间事件。
 
 ### 报告聚合
 
@@ -597,7 +597,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 | `target` 远端不存在，或报告未收录该 target | `urn:merge-train:not-found` | 404 | 无 | 不改变状态 |
 | `cursor`、`wait`、`since` 格式或取值不合法 | `urn:merge-train:invalid-request` | 400 | 出错字段与允许范围 | 不改变状态 |
 | `cursor` 大于当前最新 cursor | `urn:merge-train:invalid-request` | 400 | `latest_cursor` | 调用方从视图重新取 cursor |
-| `cursor` 早于事件保留范围 | `urn:merge-train:cursor-expired` | 410 | `oldest_supported_cursor`、`latest_cursor` | 调用方重新取视图并从当前 cursor 开始 |
+| 该位置之后有事件已被清理 | `urn:merge-train:cursor-expired` | 410 | `oldest_supported_cursor`、`latest_cursor` | 调用方重新取视图并从当前 cursor 开始 |
 | 请求的 `Accept` 版本不受支持 | `urn:merge-train:invalid-request` | 406 | `supported_schemas` | 不改变状态 |
 | 事件主版本高于服务支持的主版本 | 无 | 200 | 兼容前缀 `events`、`event_schema`、`supported_schema`、`unsupported_event_id`、`has_more=true`、`next_cursor` | 变更页停在兼容边界并交付兼容前缀；调用方升级后从同一 cursor 重试 |
 | train 快照尚未建立 | `urn:merge-train:dependency-unavailable` | 503 | `Retry-After` | 服务启动后短暂出现，调用方重试 |
@@ -614,7 +614,7 @@ cursor 是事件 id，对调用方不透明；调用方只保存 `next_cursor` �
 | `payload.schema_version` 缺失 | 无 | 200 | 按 1 处理 | 兼容旧事件 |
 | 单页事件超过 `page-size` | 无 | 200 | `has_more=true`、`next_cursor` | 调用方立即用 `next_cursor` 继续 |
 
-错误码只使用架构已定义的集合：train 读取失败映射为 `dependency-unavailable` 503，事件位置早于保留范围映射为 `cursor-expired` 410。`supported_schemas` 的当前取值为 `["merge-train.observe/v1"]`。
+错误码只使用架构已定义的集合：train 读取失败映射为 `dependency-unavailable` 503，该位置之后有事件已被清理时映射为 `cursor-expired` 410。`supported_schemas` 的当前取值为 `["merge-train.observe/v1"]`。
 
 ## 并发与事务边界
 

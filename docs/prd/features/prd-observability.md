@@ -44,9 +44,9 @@
 
 调用方必须能读取自某个位置之后的增量事件。
 
-- **验收**：在事件保留期内，使用上次返回的位置继续读取，不重复也不遗漏其后的变化；没有新变化时返回空结果；位置早于保留范围时返回 `cursor-expired` 与可用位置。
+- **验收**：在事件保留期内，使用上次返回的位置继续读取，不重复也不遗漏其后的变化；没有新变化时返回空结果；该位置之后有事件已被清理时返回 `cursor-expired` 与可用位置。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l2/observability_test.go` `TestObservabilityStatusSnapshotFields`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityBlockedByPriority`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsIncrementalPaginationAndBounds`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsLongPoll`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsPageBudget`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsWithoutPush`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityReportHistory`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityConfigSourcesAndCredentials`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilitySyncReturnsCursor`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityResponsesExcludeToken`、`internal/testkit/suites/l2/retention_test.go` `TestRetention`
+- **端到端测试**：`internal/testkit/suites/l2/observability_test.go` `TestObservabilityStatusSnapshotFields`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityBlockedByPriority`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsIncrementalPaginationAndBounds`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsLongPoll`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsPageBudget`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityEventsWithoutPush`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityReportHistory`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityConfigSourcesAndCredentials`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilitySyncReturnsCursor`、`internal/testkit/suites/l2/observability_test.go` `TestObservabilityResponsesExcludeToken`、`internal/testkit/suites/l2/retention_test.go` `TestRetention`、`internal/testkit/suites/l2/observe_contract_test.go` `TestObserveChangesContract`
 
 ### REQ-observability-004
 
@@ -92,6 +92,6 @@
 
 系统必须按配置的保留期清理已结束的历史与事件，未落地的合并段与待完成的外部动作不得删除。
 
-- **验收**：超过保留期的已结束合并段、检查运行、失败证据、完成的外部动作与事件被清理；未落地合并段与 pending 动作保留；清理不影响进行中的合并段状态；早于保留范围的事件位置返回 `cursor-expired`。
+- **验收**：超过保留期的已结束合并段、检查运行、失败证据、完成的外部动作与事件被清理；未落地合并段与 pending 动作保留；清理不影响进行中的合并段状态；该位置之后有事件已被清理时返回 `cursor-expired`。
 - **状态**：已实现
 - **端到端测试**：`internal/testkit/suites/l2/retention_test.go` `TestRetention`

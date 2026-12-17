@@ -479,7 +479,7 @@ Content-Type: application/json
 
 会话把 `next_cursor` 存下来；重连 `train.watch` 后，用它补齐 ready 游标之前的遗漏。没有本地位置时先调用 `train.status` 取当前 cursor。`train.events` 的 `wait` 只服务回读与不支持推送的客户端，不再建议会话用 `/loop` 轮询。
 
-事件按 `train.event-retention` 清理后，早于保留范围的 `since` 返回 `cursor-expired` 410，附 `oldest_supported_cursor` 与 `latest_cursor`；调用方先取 `train.status`，把本地位置重置为它的 `cursor`，再用 `train.report` 补充历史与指标。
+事件按 `train.event-retention` 清理后，该位置之后有事件已被清理的 `since` 返回 `cursor-expired` 410，附 `oldest_supported_cursor` 与 `latest_cursor`；调用方先取 `train.status`，把本地位置重置为它的 `cursor`，再用 `train.report` 补充历史与指标。
 
 ### `train.watch`
 
@@ -660,10 +660,12 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 1. 删除 `ended` 早于 `now - history-retention` 的 `landed` 或 `voided` 合并段，并级联删除它们的 `runs`、`check_runs`、`failures`。
 2. 删除 `finished` 早于 `now - history-retention` 且 `status` 为 `done` 或 `failed` 的 `actions`；`pending` 动作永不删除。
-3. 删除 `at` 早于 `now - event-retention` 的 `events`。
+3. 删除 `at` 早于 `now - event-retention` 的 `events`；同一事务里按 `repo`、`target` 汇总本批删除的最大事件 id，把每个受影响 target 的 `cleaned_event_id` 更新为原值与此 id 中较大的一个。
 4. 未落地合并段、它们关联的 `runs` 与 `check_runs`、`targets` 记录永不删除。备份文件由 host 的 `host.backup-keep` 单独清理。
 
-事件被清理后，`train.events` 对早于保留范围的位置返回 `cursor-expired` 410：`latest_cursor` 取 `targets.last_cursor`；若该 target 有保留事件，`since` 小于最早保留事件 id 减一即过期；没有保留事件时 `since` 小于 `latest_cursor` 即过期。应答附 `oldest_supported_cursor` 与 `latest_cursor`，调用方用 `train.status` 的 cursor 从当前视图重新开始。observe.changes 透传该错误。
+`targets.cleaned_event_id` 记录该 target 已被清理事件的最大 id，新登记的 target 为 0；旧数据库升级时，有保留事件的 target 取最小事件 id 减一，没有保留事件的 target 取 `last_cursor`。`train.events` 在 `since` 小于该值时返回 `cursor-expired` 410：`oldest_supported_cursor` 等于该值，`latest_cursor` 取 `targets.last_cursor`；`since` 等于或大于该值不过期，没有事件时也一样；`since` 大于 `latest_cursor` 仍返回 `invalid-request`。target 失效后又恢复时该值保留。应答附 `oldest_supported_cursor` 与 `latest_cursor`，调用方用 `train.status` 的 cursor 从当前视图重新开始。observe.changes 透传该错误。
+
+升级时的回填取保守值，原因是升级时无法知道旧版本是否清理过事件；这个值等于升级前的判断，升级后最多多报一次 `cursor-expired`，但不会掩盖真实的丢失。已知限制：升级前最后一次清理若删除了时间较早、id 较大的一条事件，同时保留了时间较晚、id 较小的一条事件，两条时间与 id 不同序的事件就跨过了这次清理，回填值会小于实际清理位置；`since` 落在回填值与实际清理位置之间时不会返回 `cursor-expired`，那一次丢失可能不被发现。回滚到旧版本后再升级时，旧版本清理事件不更新该列，重新升级前需对每个 target 再执行一次保守回填，取 `cleaned_event_id` 当前值与保守值中的较大者；保守值在有保留事件时取最小事件 id 减一，没有保留事件时取 `last_cursor`。
 
 ### 事件
 
@@ -815,7 +817,7 @@ sequenceDiagram
 
 | 表 | 关键列 | 说明 |
 |---|---|---|
-| `targets` | `repo, target, next_base, last_landed_head, last_cursor, invalid_at, broken_at, broken_head, fix_segment_id, paused, updated` | 每个 target 一行。`next_base` 是最后一个未落地合并段的 head；`last_cursor` 是该 target 最近一条事件的 id；`invalid_at` 非空表示远端分支缺失、记录无效；`broken_head` 是断枝打开时的 target head；`fix_segment_id` 是断枝期间最近一次落地的合并段 id |
+| `targets` | `repo, target, next_base, last_landed_head, last_cursor, cleaned_event_id, invalid_at, broken_at, broken_head, fix_segment_id, paused, updated` | 每个 target 一行。`next_base` 是最后一个未落地合并段的 head；`last_cursor` 是该 target 最近一条事件的 id；`cleaned_event_id` 是该 target 已被清理事件的最大 id，新 target 为 0；`invalid_at` 非空表示远端分支缺失、记录无效；`broken_head` 是断枝打开时的 target head；`fix_segment_id` 是断枝期间最近一次落地的合并段 id |
 | `segments` | `id, repo, target, branch, kind, base, head, tag, requested_by, state, check_pr, accepted_at, ended, why` | 合并段记录。`id` 自增，即接收顺序；`kind` 为 `segment` 或 `urgent`；`why` 是取消或作废请求给出的自由文本原因 |
 | `runs` | `id, segment_id, github_run_id, run_attempt, url, started, ended, verdict, demand_json` | 每个包含 required check 的检查运行与重跑一行；无关 workflow 的 run 不记录 |
 | `check_runs` | `id, run_id, check_run_id, name, app_id, conclusion, started, completed` | 每个关联 run 的 check-run 一行，按 `check_run_id` 去重；时间取 GitHub 的时间，用于 job 耗时与慢检查统计 |
@@ -825,7 +827,7 @@ sequenceDiagram
 
 `segments.ended` 非空当且仅当 `state` 为 `landed` 或 `voided`。未落地合并段按 `id` 升序排列，`targets.next_base` 等于最后一个未落地合并段的 `head`；全部落地时等于 `last_landed_head`。`actions` 的 `status` 为 `pending`、`done` 或 `failed`，恢复时只重新对账 `pending`。
 
-`events.id` 使用 `INTEGER PRIMARY KEY AUTOINCREMENT`，删除旧事件后序列不回退。追加事件时在同一事务里更新 `targets.last_cursor`；它也是 `train.status.cursor`、`train.watch` ready cursor 与 `train.events.latest_cursor` 的唯一来源。事件清理不修改 `last_cursor`。`oldest_supported_cursor` 取该 target 最早保留事件 id 减一；没有保留事件时等于 `last_cursor`。
+`events.id` 使用 `INTEGER PRIMARY KEY AUTOINCREMENT`，删除旧事件后序列不回退。追加事件时在同一事务里更新 `targets.last_cursor`；它也是 `train.status.cursor`、`train.watch` ready cursor 与 `train.events.latest_cursor` 的唯一来源。事件清理不修改 `last_cursor`，但在同一事务里推进该 target 的 `cleaned_event_id`；它是 `train.events` 的 `oldest_supported_cursor`，只有 `since` 小于它时返回 `cursor-expired`。
 
 约束与索引：
 
@@ -986,7 +988,7 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 |---|---|---|
 | `invalid-request` | 字段缺失、类型错误、取值不合法、target 不匹配 `allowed-targets` | 400，不改变状态；target 不匹配时，应答带 `target` 与 `allowed_targets` |
 | `not-found` | target、合并段或分支不存在 | 404，不改变状态 |
-| `cursor-expired` | `train.events` 的 `since` 早于事件保留范围 | 410，附 `oldest_supported_cursor`、`latest_cursor`；调用方用 `train.status` 的 cursor 重新开始 |
+| `cursor-expired` | `train.events` 的 `since` 小于该 target 的 `cleaned_event_id`，即该位置之后有事件已被清理 | 410，附 `oldest_supported_cursor`、`latest_cursor`；调用方用 `train.status` 的 cursor 重新开始 |
 | `invalid-state` | 取消已落地或已作废的合并段、对非 `failed` 合并段 retry 或 accept、对失败只来自 commit status、没有关联 workflow run 的合并段 retry、target 暂停或普通段断枝时 retry、target 暂停时提交（含 urgent）、恢复未暂停的 target | 409，不改变状态 |
 | `conflict` | base 不等于下一基点、urgent 的 base 不是有效插入点、head 不是 base 的线性后代、同一分支已有未落地合并段、未落地合并段达到容量上限、已注册 target 达到 `max-targets`、远端 head 不一致 | 409，按触发返回 `next_base`、`current_target_head`、`insert_points`、`actual_head`、`branch_in_flight`、`capacity` 或 `max_targets` |
 | `github-error` | GitHub 5xx、网络失败、应答解码失败，以及未映射到其他错误码的 4xx 与 422 | 502，动作保留为 `pending`，下一 tick 重试；`RerunFailedJobs` 例外，见下 |
