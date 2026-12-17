@@ -77,6 +77,7 @@ type Service struct {
 	pushTimeout     time.Duration
 	judgmentTimeout time.Duration
 	landingWait     time.Duration
+	submitTimeout   time.Duration
 }
 
 // New builds a Service from opts, applying defaults for nil dependencies.
@@ -114,6 +115,7 @@ func New(opts Options) (*Service, error) {
 		pushTimeout:     defaultLandingPushTimeout,
 		judgmentTimeout: defaultLandingJudgmentTimeout,
 		landingWait:     defaultLandingUnknownWait,
+		submitTimeout:   defaultSubmitTimeout,
 	}
 	if opts.DB != nil {
 		svc.store = newStore(opts.DB)

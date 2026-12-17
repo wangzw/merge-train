@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -16,7 +17,15 @@ const (
 	submitModeNormal     = "normal"
 	submitModeUrgent     = "urgent"
 	submitMaxReasonBytes = 1024
+	defaultSubmitTimeout = 60 * time.Second
 )
+
+func (s *Service) submitTimeLimit() time.Duration {
+	if s != nil && s.submitTimeout > 0 {
+		return s.submitTimeout
+	}
+	return defaultSubmitTimeout
+}
 
 type submitBranchInFlight struct {
 	ID int64
@@ -49,6 +58,8 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 	if s == nil {
 		return SubmitResponse{}, newInternalProblem(nil, errors.New("train: service is nil"))
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, s.submitTimeLimit(), errSubmitTimeLimit)
+	defer cancel()
 	req := in
 	mode, perr := submitNormalizeRequest(&req)
 	if perr != nil {
@@ -68,6 +79,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return SubmitResponse{}, perr
 	}
 	if err := ctxErr(ctx); err != nil {
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return SubmitResponse{}, perr
+		}
 		return SubmitResponse{}, contextProblem(s, err)
 	}
 	gh := s.githubFor(req.Target)
@@ -75,6 +89,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return SubmitResponse{}, newProblemError(http.StatusBadGateway, errorCodeGitHubError, "GitHub request failed", "GitHub client is not configured", nil, nil)
 	}
 	if _, err := gh.BranchHead(ctx, req.Target); err != nil {
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return SubmitResponse{}, perr
+		}
 		return SubmitResponse{}, submitBranchHeadProblem(s, err, "target not found", "target branch does not exist")
 	}
 	actualHead, branchErr := gh.BranchHead(ctx, req.Branch)
@@ -86,6 +103,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return loadErr
 	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return SubmitResponse{}, perr
+		}
 		if isContextError(err) {
 			return SubmitResponse{}, contextProblem(s, err)
 		}
@@ -95,6 +115,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return SubmitResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
 	}
 	if branchErr != nil {
+		if perr := submitTimeLimitProblem(ctx, s, branchErr); perr != nil {
+			return SubmitResponse{}, perr
+		}
 		return SubmitResponse{}, submitBranchHeadProblem(s, branchErr, "branch not found", "segment branch does not exist")
 	}
 	if actualHead != req.Head {
@@ -112,6 +135,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return submitReplayResponse(facts.Target, facts.Open, *plan.Replay), nil
 	}
 	if err := s.gitRepo().validateLinear(ctx, req.Base, req.Head); err != nil {
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return SubmitResponse{}, perr
+		}
 		if isContextError(err) {
 			return SubmitResponse{}, contextProblem(s, err)
 		}
@@ -122,7 +148,10 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		case errors.Is(err, errMergeCommit):
 			return SubmitResponse{}, newConflictProblem("history contains a merge commit", "base..head must not contain merge commits", ext)
 		default:
-			return SubmitResponse{}, newConflictProblem("linear validation failed", "could not validate linear history", ext)
+			if s != nil && s.logger != nil {
+				s.logger.Warn("train linear validation failed", "target", req.Target, "error", err)
+			}
+			return SubmitResponse{}, newProblemError(http.StatusBadGateway, errorCodeGitHubError, "linear validation failed", "could not validate linear history", nil, nil)
 		}
 	}
 
@@ -136,6 +165,9 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		}
 		var perr *problem.Error
 		if errors.As(err, &perr) && perr != nil {
+			return SubmitResponse{}, perr
+		}
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
 			return SubmitResponse{}, perr
 		}
 		if isContextError(err) {
@@ -364,6 +396,9 @@ func (s *Service) submitWriteAttempt(ctx context.Context, req SubmitRequest, mod
 	if err != nil {
 		if errors.Is(err, errActorStopped) {
 			return SubmitResponse{}, err
+		}
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return SubmitResponse{}, perr
 		}
 		return SubmitResponse{}, submitCommitProblem(s, repo, mode, latestFacts.Target, latestFacts.Open, req, err)
 	}

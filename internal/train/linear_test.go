@@ -2,6 +2,8 @@ package train
 
 import (
 	"context"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -338,12 +340,14 @@ func TestLinearIgnoresHostileGitConfigAndEnvironment(t *testing.T) {
 	})
 }
 
-// TestLinearGitFailureReturnsConflict checks that an unexpected git failure during linear validation maps to conflict.
-func TestLinearGitFailureReturnsConflict(t *testing.T) {
+// TestLinearGitFailureReturnsGitHubError checks that an unexpected git execution failure during linear validation returns 502 github-error and logs one WARN with the git error text.
+func TestLinearGitFailureReturnsGitHubError(t *testing.T) {
 	targetHead := strings.Repeat("1", 40)
 	head := strings.Repeat("2", 40)
 	gh := newFakeGitHub()
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, t.TempDir())
+	capture := &captureLogHandler{}
+	svc.logger = slog.New(capture)
 	submitRegisterTarget(t, svc, gh, "main", targetHead)
 	gh.setBranch("train/main/seg", head)
 	req := SubmitRequest{
@@ -354,14 +358,30 @@ func TestLinearGitFailureReturnsConflict(t *testing.T) {
 		RequestedBy: "dev",
 	}
 	_, err := svc.Submit(context.Background(), req)
-	perr := submitCheckProblem(t, err, 409, "conflict")
+	perr := submitCheckProblem(t, err, http.StatusBadGateway, "github-error")
+	if perr.Title != "linear validation failed" || perr.Detail != "could not validate linear history" {
+		t.Errorf("problem title/detail = %q/%q, want linear validation failed/could not validate linear history", perr.Title, perr.Detail)
+	}
 	if len(perr.Ext) != 0 {
-		t.Errorf("git failure conflict extensions = %v, want none", perr.Ext)
+		t.Errorf("git failure problem extensions = %v, want none", perr.Ext)
+	}
+	if strings.Contains(perr.Detail, "repository root") {
+		t.Errorf("problem detail = %q, must not include the git error text", perr.Detail)
 	}
 	if got := submitTestCount(t, db, "segments"); got != 0 {
 		t.Errorf("segments = %d, want 0", got)
 	}
 	if got := submitTestCount(t, db, "events"); got != 0 {
 		t.Errorf("events = %d, want 0", got)
+	}
+	records := capture.snapshot()
+	if len(records) != 1 {
+		t.Fatalf("git failure logged %d records, want 1: %#v", len(records), records)
+	}
+	if records[0].level != slog.LevelWarn {
+		t.Errorf("git failure log level = %s, want WARN (record %#v)", records[0].level, records[0])
+	}
+	if !strings.Contains(records[0].attrs["error"], "not a git repository") {
+		t.Errorf("git failure log error attribute = %q, want git error text", records[0].attrs["error"])
 	}
 }

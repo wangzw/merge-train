@@ -585,6 +585,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 
 	unlock, lockErr := s.lockTargetRegistration(ctx, target)
 	if lockErr != nil {
+		if perr := submitTimeLimitProblem(ctx, s, lockErr); perr != nil {
+			return nil, perr
+		}
 		return nil, contextProblem(s, lockErr)
 	}
 	defer unlock()
@@ -632,6 +635,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 	now := s.clock.Now().UTC()
 	head, err := gh.BranchHead(ctx, target)
 	if err != nil {
+		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+			return nil, perr
+		}
 		if isGitHubNotFound(err) {
 			return s.registrationTargetMissing(ctx, target, found, row, now)
 		}
@@ -730,6 +736,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		if errors.Is(runErr, errTargetUnavailable) {
 			return nil, newNotFoundProblem("target not found", "target is not registered")
 		}
+		if perr := submitTimeLimitProblem(ctx, s, runErr); perr != nil {
+			return nil, perr
+		}
 		if isContextError(runErr) {
 			return nil, contextProblem(s, runErr)
 		}
@@ -777,6 +786,9 @@ func (s *Service) registrationTargetMissing(ctx context.Context, target string, 
 	if runErr != nil {
 		if errors.Is(runErr, errTargetUnavailable) {
 			return nil, newNotFoundProblem("target not found", "target is not registered")
+		}
+		if perr := submitTimeLimitProblem(ctx, s, runErr); perr != nil {
+			return nil, perr
 		}
 		if isContextError(runErr) {
 			return nil, contextProblem(s, runErr)

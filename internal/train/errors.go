@@ -1,6 +1,7 @@
 package train
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"github.com/wangzw/merge-train/internal/github"
 	"github.com/wangzw/merge-train/internal/problem"
 )
+
+var errSubmitTimeLimit = errors.New("train: submission time limit reached")
 
 const (
 	errorCodeInvalidRequest  = "invalid-request"
@@ -92,6 +95,27 @@ func newCursorExpiredProblem(oldestSupported, latest int64) *problem.Error {
 			"oldest_supported_cursor": oldestSupported,
 			"latest_cursor":           latest,
 		},
+		nil,
+	)
+}
+
+func submitTimeLimitProblem(ctx context.Context, s *Service, err error) *problem.Error {
+	if ctx == nil || err == nil || context.Cause(ctx) != errSubmitTimeLimit {
+		return nil
+	}
+	kind, isGitHub := github.KindOf(err)
+	if !isContextError(err) && !(isGitHub && kind == github.GitHub) {
+		return nil
+	}
+	if s != nil && s.logger != nil {
+		s.logger.Error("train submission timed out", "error", err)
+	}
+	return newProblemError(
+		http.StatusBadGateway,
+		errorCodeGitHubError,
+		"submission timed out",
+		"the submission did not finish within 60 seconds; the segment was not accepted. Repeat the same request.",
+		nil,
 		nil,
 	)
 }
