@@ -54,6 +54,11 @@ type runWorkflowRunsCall struct {
 	Filter github.RunFilter
 }
 
+type runCheckRunsCall struct {
+	SHA    string
+	Filter github.CheckFilter
+}
+
 type runFollowupClient struct {
 	*checkLifecycleFakeGitHub
 
@@ -66,6 +71,8 @@ type runFollowupClient struct {
 	runJobsCalled    []int64
 	workflowRunHook  func(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error, bool)
 	workflowRunCalls []runWorkflowRunsCall
+	checkRunHook     func(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error, bool)
+	checkRunCalls    []runCheckRunsCall
 }
 
 func newRunFollowupClient(gh *checkLifecycleFakeGitHub) *runFollowupClient {
@@ -104,6 +111,23 @@ func (c *runFollowupClient) setWorkflowRunsHook(hook func(ctx context.Context, s
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.workflowRunHook = hook
+}
+
+func (c *runFollowupClient) setCheckRunsHook(hook func(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error, bool)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checkRunHook = hook
+}
+
+func (c *runFollowupClient) checkRunsCallsSnapshot() []runCheckRunsCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]runCheckRunsCall, len(c.checkRunCalls))
+	for i, call := range c.checkRunCalls {
+		call.Filter.Checks = append([]github.RequiredCheck(nil), call.Filter.Checks...)
+		out[i] = call
+	}
+	return out
 }
 
 func (c *runFollowupClient) workflowRunsCallsSnapshot() []runWorkflowRunsCall {
@@ -179,6 +203,19 @@ func (c *runFollowupClient) RunJobs(ctx context.Context, runID int64) ([]github.
 	return c.checkLifecycleFakeGitHub.RunJobs(ctx, runID)
 }
 
+func (c *runFollowupClient) CheckRuns(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error) {
+	c.mu.Lock()
+	c.checkRunCalls = append(c.checkRunCalls, runCheckRunsCall{SHA: sha, Filter: filter})
+	hook := c.checkRunHook
+	c.mu.Unlock()
+	if hook != nil {
+		if runs, err, handled := hook(ctx, sha, filter); handled {
+			return runs, err
+		}
+	}
+	return c.checkLifecycleFakeGitHub.CheckRuns(ctx, sha, filter)
+}
+
 type runFollowupEnv struct {
 	*checkLifecycleEnv
 	client *runFollowupClient
@@ -241,6 +278,18 @@ func (e *runFollowupEnv) loadRun(id int64) runRow {
 		e.t.Fatalf("loading run row %d: %v", id, err)
 	}
 	return canonicalRun(row)
+}
+
+func (e *runFollowupEnv) allCheckRuns() []checkRunRow {
+	e.t.Helper()
+	var rows []checkRunRow
+	if err := e.db.Table("check_runs").Order("id ASC").Find(&rows).Error; err != nil {
+		e.t.Fatalf("reading check_runs: %v", err)
+	}
+	for i := range rows {
+		rows[i] = canonicalCheckRun(rows[i])
+	}
+	return rows
 }
 
 func (e *runFollowupEnv) runFinishedEvents(target string) []Event {
@@ -545,6 +594,862 @@ func TestRunFollowupRecordsRunsEndingAfterSegmentDecision(t *testing.T) {
 	})
 }
 
+// TestRunFollowupFinishesCheckRunsAfterDecision checks a check run left in progress when its segment is voided is completed from GitHub when the run follow-up records the run end.
+func TestRunFollowupFinishesCheckRunsAfterDecision(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 121
+	seg := env.seedSegment("train/main/finish-checks", "head-finish-checks", "segment", "checking", &pr, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+	})
+	env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+	started := supportTestTime.Add(-5 * time.Minute)
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 6111, Name: "unit", AppID: 1, Status: "in_progress",
+		CheckSuiteID: 8201, HeadSHA: seg.Head, StartedAt: started,
+	})
+	workflowRun := github.WorkflowRun{
+		ID: 7003, Name: "ci", Event: "pull_request", Status: "in_progress", HeadSHA: seg.Head,
+		CheckSuiteID: 8201, RunAttempt: 1, StartedAt: started, UpdatedAt: started,
+		URL: "https://example.test/runs/7003", PullRequests: []int{pr},
+	}
+	env.gh.setWorkflowRuns(workflowRun)
+	env.gh.setJobs(workflowRun.ID, github.Job{ID: 101, RunID: workflowRun.ID, Name: "unit", Status: "in_progress"})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("pollChecks() error = %v", err)
+	}
+	runs := env.allRuns()
+	if len(runs) != 1 {
+		t.Fatalf("runs after poll = %+v, want one", runs)
+	}
+	run := runs[0]
+	before, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(before) != 1 || before[0].Completed != nil || before[0].State != "in_progress" {
+		t.Fatalf("check_runs before decision = %+v err=%v, want one in_progress row", before, err)
+	}
+	if _, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "void while check in progress", RequestedBy: "tester"}); err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if got := env.segment(seg.ID); got.State != "voided" || got.Ended == nil {
+		t.Fatalf("segment after cancel = %+v, want voided", got)
+	}
+	callsBefore := len(env.client.checkRunsCallsSnapshot())
+	githubStarted := supportTestTime.Add(-3 * time.Minute)
+	completedAt := supportTestTime.Add(-time.Minute)
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 6111, Name: "unit-renamed", AppID: 9, Status: "completed", Conclusion: "failure",
+		CheckSuiteID: 8201, HeadSHA: seg.Head, StartedAt: githubStarted, CompletedAt: completedAt,
+	})
+	attempt := followupAttemptRun(7003, 1, "completed", "failure", started, completedAt, workflowRun.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7003, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	gotRun := env.loadRun(run.ID)
+	if gotRun.Ended == nil || !gotRun.Ended.Equal(completedAt) || gotRun.Verdict != "failed" || gotRun.Conclusion != "failure" {
+		t.Fatalf("run = ended %v verdict %q conclusion %q, want %v failed failure", gotRun.Ended, gotRun.Verdict, gotRun.Conclusion, completedAt)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs after follow-up = %+v err=%v, want one row", checks, err)
+	}
+	check := checks[0]
+	if check.Completed == nil || !check.Completed.Equal(completedAt) {
+		t.Fatalf("check run completed = %v, want %v; row=%+v", check.Completed, completedAt, check)
+	}
+	if check.State != "completed" || check.Conclusion != "failure" {
+		t.Fatalf("check run state/conclusion = %q/%q, want completed/failure", check.State, check.Conclusion)
+	}
+	if check.Started == nil || !check.Started.Equal(githubStarted) {
+		t.Fatalf("check run started = %v, want GitHub started_at %v", check.Started, githubStarted)
+	}
+	if check.Name != "unit" || check.AppID != 1 || check.RunID == nil || *check.RunID != run.ID || check.SegmentID != seg.ID {
+		t.Fatalf("check run identity = name %q app %d run_id %v segment_id %d, want unit 1 %d %d", check.Name, check.AppID, check.RunID, check.SegmentID, run.ID, seg.ID)
+	}
+	report := env.reportFor("main")
+	if len(report.Performance.Jobs) != 1 {
+		t.Fatalf("report performance jobs = %+v, want one unit job", report.Performance.Jobs)
+	}
+	job := report.Performance.Jobs[0]
+	if job.Name != "unit" || job.Runs != 1 || job.Failed != 1 {
+		t.Fatalf("report job = %+v, want unit runs=1 failed=1", job)
+	}
+	calls := env.client.checkRunsCallsSnapshot()
+	if len(calls) != callsBefore+1 {
+		t.Fatalf("CheckRuns calls = %+v, want one more than %d", calls, callsBefore)
+	}
+	followupCall := calls[len(calls)-1]
+	if followupCall.SHA != seg.Head || len(followupCall.Filter.Checks) != 0 {
+		t.Fatalf("follow-up CheckRuns call = %+v, want unfiltered call for %s", followupCall, seg.Head)
+	}
+}
+
+// TestRunFollowupSkipsCheckRunsReadWhenAllCompleted checks a run whose check-run rows are all completed backfills its end without reading GitHub check-runs.
+func TestRunFollowupSkipsCheckRunsReadWhenAllCompleted(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/all-checks-complete", "head-all-checks-complete", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7011,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	completed := supportTestTime.Add(-2 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6120, Name: "unit", AppID: 1,
+		State: "completed", Conclusion: "success", Started: &started, Completed: &completed,
+	}); err != nil {
+		t.Fatalf("inserting completed check run: %v", err)
+	}
+	attempt := followupAttemptRun(7011, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7011, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 0 {
+		t.Fatalf("CheckRuns calls = %+v, want none when all check-run rows are completed", calls)
+	}
+	got := env.loadRun(run.ID)
+	if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+		t.Fatalf("run = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs = %+v err=%v, want one completed row", checks, err)
+	}
+	if checks[0].Conclusion != "success" || checks[0].Completed == nil || !checks[0].Completed.Equal(completed) {
+		t.Fatalf("check run changed = %+v, want completed success at %v", checks[0], completed)
+	}
+}
+
+// TestRunFollowupSkipsCheckRunsReadWithoutCheckRows checks a run with no stored check-run rows backfills its end without reading GitHub check-runs.
+func TestRunFollowupSkipsCheckRunsReadWithoutCheckRows(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/no-check-rows", "head-no-check-rows", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7016,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	attempt := followupAttemptRun(7016, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7016, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 0 {
+		t.Fatalf("CheckRuns calls = %+v, want none without check-run rows", calls)
+	}
+	got := env.loadRun(run.ID)
+	if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+		t.Fatalf("run = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+	}
+	if rows := env.allCheckRuns(); len(rows) != 0 {
+		t.Fatalf("check_runs = %+v, want none", rows)
+	}
+}
+
+// TestRunFollowupCheckRunsReadErrorRetriesNextRound checks a CheckRuns read failure skips the run end and retries on the next round.
+func TestRunFollowupCheckRunsReadErrorRetriesNextRound(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/check-runs-error", "head-check-runs-error", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7021,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6130, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	attempt := followupAttemptRun(7021, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7021, 1, attempt)
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	var calls atomic.Int32
+	env.client.setCheckRunsHook(func(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error, bool) {
+		if calls.Add(1) == 1 {
+			return nil, &github.Error{Kind: github.GitHub, Status: 500, Message: "boom"}, true
+		}
+		return []github.CheckRun{{
+			ID: 6130, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8401, HeadSHA: sha, StartedAt: started, CompletedAt: completedAt,
+		}}, nil, true
+	})
+	err := env.follower().runRound(context.Background())
+	if err == nil {
+		t.Fatal("first runRound() error = nil, want CheckRuns error")
+	}
+	if got := env.loadRun(run.ID); got.Ended != nil {
+		t.Fatalf("run ended after read error = %v, want nil", got.Ended)
+	}
+	if events := env.runFinishedEvents("main"); len(events) != 0 {
+		t.Fatalf("run_finished events after read error = %+v, want none", events)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 || checks[0].Completed != nil || checks[0].State != "in_progress" {
+		t.Fatalf("check_runs after read error = %+v err=%v, want unchanged in_progress row", checks, err)
+	}
+	if warnings := followupLogCount(env.logs, "WARN", "train run follow-up failed"); warnings != 1 {
+		t.Fatalf("read failure WARN count = %d, want 1; logs:\n%s", warnings, env.logs.String())
+	}
+	callsAfterFirst := env.client.checkRunsCallsSnapshot()
+	if len(callsAfterFirst) != 1 || callsAfterFirst[0].SHA != seg.Head || len(callsAfterFirst[0].Filter.Checks) != 0 {
+		t.Fatalf("CheckRuns calls after first round = %+v, want one unfiltered call for %s", callsAfterFirst, seg.Head)
+	}
+	item := env.follower().items[runFollowupKey{kind: followupKindRun, runID: 7021, attempt: 1}]
+	if item == nil || !item.due.After(env.clk.Now()) {
+		t.Fatalf("item due = %v, want rescheduled after %v", item, env.clk.Now())
+	}
+	env.clk.Advance(2 * time.Minute)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("second runRound() error = %v", err)
+	}
+	got := env.loadRun(run.ID)
+	if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+		t.Fatalf("run after retry = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+	}
+	checks, err = env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs after retry = %+v err=%v, want one row", checks, err)
+	}
+	if checks[0].State != "completed" || checks[0].Conclusion != "failure" || checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+		t.Fatalf("check run after retry = %+v, want completed failure at %v", checks[0], completedAt)
+	}
+	if got := len(env.client.checkRunsCallsSnapshot()); got != 2 {
+		t.Fatalf("CheckRuns calls after retry = %d, want 2", got)
+	}
+	if warnings := followupLogCount(env.logs, "WARN", "train run follow-up failed"); warnings != 1 {
+		t.Fatalf("read failure WARN count after retry = %d, want still 1", warnings)
+	}
+}
+
+// TestRunFollowupKeepsCheckRunsWithoutMatchOrHead checks missing check-run matches and an empty run head leave check-run rows unchanged while recording the run end.
+func TestRunFollowupKeepsCheckRunsWithoutMatchOrHead(t *testing.T) {
+	t.Run("missing matching check run", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/no-check-match", "head-no-check-match", "segment", "voided", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7031,
+			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		})
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6140, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		completedAt := supportTestTime.Add(-2 * time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6149, Name: "other", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8501, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		})
+		attempt := followupAttemptRun(7031, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+		attempt.HeadSHA = seg.Head
+		env.client.setAttempt(7031, 1, attempt)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("runRound() error = %v", err)
+		}
+		got := env.loadRun(run.ID)
+		if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" {
+			t.Fatalf("run = ended %v verdict %q, want backfilled failed end", got.Ended, got.Verdict)
+		}
+		if events := env.runFinishedEvents("main"); len(events) != 1 || events[0].RunID != 7031 {
+			t.Fatalf("run_finished events = %+v, want one for 7031", events)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 {
+			t.Fatalf("check_runs = %+v err=%v, want one row", checks, err)
+		}
+		check := checks[0]
+		if check.State != "in_progress" || check.Conclusion != "" || check.Completed != nil {
+			t.Fatalf("check run without match changed = %+v, want unchanged in_progress row", check)
+		}
+		if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 1 || calls[0].SHA != seg.Head {
+			t.Fatalf("CheckRuns calls = %+v, want one call for %s", calls, seg.Head)
+		}
+	})
+
+	t.Run("same name different check_run_id", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/same-name-different-id", "head-same-name-different-id", "segment", "voided", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7033,
+			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		})
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6142, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		completedAt := supportTestTime.Add(-2 * time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6149, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8502, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		})
+		attempt := followupAttemptRun(7033, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+		attempt.HeadSHA = seg.Head
+		env.client.setAttempt(7033, 1, attempt)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("runRound() error = %v", err)
+		}
+		got := env.loadRun(run.ID)
+		if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" {
+			t.Fatalf("run = ended %v verdict %q, want backfilled failed end", got.Ended, got.Verdict)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 {
+			t.Fatalf("check_runs = %+v err=%v, want one row", checks, err)
+		}
+		if checks[0].CheckRunID != 6142 || checks[0].State != "in_progress" || checks[0].Completed != nil {
+			t.Fatalf("check run matched by name = %+v, want unchanged row 6142", checks[0])
+		}
+		if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 1 || calls[0].SHA != seg.Head {
+			t.Fatalf("CheckRuns calls = %+v, want one call for %s", calls, seg.Head)
+		}
+	})
+
+	t.Run("empty head sha", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/empty-head", "head-empty", "segment", "voided", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7032,
+			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		})
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6141, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		env.client.setAttempt(7032, 1, followupAttemptRun(7032, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL))
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("runRound() error = %v", err)
+		}
+		got := env.loadRun(run.ID)
+		if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" {
+			t.Fatalf("run = ended %v verdict %q, want backfilled failed end", got.Ended, got.Verdict)
+		}
+		if events := env.runFinishedEvents("main"); len(events) != 1 || events[0].RunID != 7032 {
+			t.Fatalf("run_finished events = %+v, want one for 7032", events)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "in_progress" || checks[0].Completed != nil {
+			t.Fatalf("check_runs = %+v err=%v, want unchanged in_progress row", checks, err)
+		}
+		if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 0 {
+			t.Fatalf("CheckRuns calls with empty head = %+v, want none", calls)
+		}
+	})
+}
+
+// TestRunFollowupIgnoresExtraCheckRuns checks check-runs returned by GitHub without a stored row are not inserted.
+func TestRunFollowupIgnoresExtraCheckRuns(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/extra-check-run", "head-extra-check-run", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7041,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6150, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{
+			ID: 6150, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8601, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+		github.CheckRun{
+			ID: 6151, Name: "extra", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8601, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+	)
+	attempt := followupAttemptRun(7041, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7041, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs = %+v err=%v, want only the stored row", checks, err)
+	}
+	if checks[0].CheckRunID != 6150 || checks[0].State != "completed" || checks[0].Conclusion != "failure" || checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+		t.Fatalf("stored check run = %+v, want completed failure row without extra insert", checks[0])
+	}
+	if events := env.events(); len(events) != 1 || events[0].Type != "run_finished" {
+		t.Fatalf("events = %+v, want only run_finished", checkLifecycleEventTypes(events))
+	}
+}
+
+// TestRunFollowupPreservesCompletedCheckRuns checks an already completed check-run row is not rewritten while an incomplete row of the same run is updated.
+func TestRunFollowupPreservesCompletedCheckRuns(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/preserve-completed-check", "head-preserve-completed-check", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7051,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	oldStarted := supportTestTime.Add(-9 * time.Minute)
+	oldCompleted := supportTestTime.Add(-6 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6160, Name: "unit", AppID: 1,
+		State: "completed", Conclusion: "success", Started: &oldStarted, Completed: &oldCompleted,
+	}); err != nil {
+		t.Fatalf("inserting completed check run: %v", err)
+	}
+	started := supportTestTime.Add(-7 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6161, Name: "lint", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{
+			ID: 6160, Name: "renamed", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8701, HeadSHA: seg.Head, StartedAt: completedAt, CompletedAt: completedAt,
+		},
+		github.CheckRun{
+			ID: 6161, Name: "lint", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8701, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+	)
+	attempt := followupAttemptRun(7051, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7051, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 2 {
+		t.Fatalf("check_runs = %+v err=%v, want two rows", checks, err)
+	}
+	var preserved, updated checkRunRow
+	for _, check := range checks {
+		switch check.CheckRunID {
+		case 6160:
+			preserved = check
+		case 6161:
+			updated = check
+		}
+	}
+	if preserved.CheckRunID != 6160 {
+		t.Fatalf("completed check run row missing: %+v", checks)
+	}
+	if preserved.Name != "unit" || preserved.AppID != 1 || preserved.State != "completed" || preserved.Conclusion != "success" ||
+		preserved.Started == nil || !preserved.Started.Equal(oldStarted) ||
+		preserved.Completed == nil || !preserved.Completed.Equal(oldCompleted) {
+		t.Fatalf("completed check run changed = %+v, want original unit success at %v", preserved, oldCompleted)
+	}
+	if updated.CheckRunID != 6161 || updated.State != "completed" || updated.Conclusion != "success" ||
+		updated.Completed == nil || !updated.Completed.Equal(completedAt) {
+		t.Fatalf("incomplete check run = %+v, want completed success at %v", updated, completedAt)
+	}
+}
+
+// TestRunFollowupFinishesAllIncompleteCheckRunsOfRun checks every incomplete check-run row of the run is completed from the matching GitHub check-run.
+func TestRunFollowupFinishesAllIncompleteCheckRunsOfRun(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/multiple-incomplete", "head-multiple-incomplete", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7056,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	for _, row := range []struct {
+		checkRunID int64
+		name       string
+	}{
+		{checkRunID: 6162, name: "unit"},
+		{checkRunID: 6163, name: "lint"},
+	} {
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: row.checkRunID, Name: row.name, AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run %d: %v", row.checkRunID, err)
+		}
+	}
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{
+			ID: 6162, Name: "unit-renamed", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8702, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+		github.CheckRun{
+			ID: 6163, Name: "lint-renamed", AppID: 9, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8702, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+	)
+	attempt := followupAttemptRun(7056, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7056, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 2 {
+		t.Fatalf("check_runs = %+v err=%v, want two rows", checks, err)
+	}
+	want := map[int64]struct {
+		name       string
+		conclusion string
+	}{
+		6162: {name: "unit", conclusion: "failure"},
+		6163: {name: "lint", conclusion: "success"},
+	}
+	for _, check := range checks {
+		expect := want[check.CheckRunID]
+		if check.State != "completed" || check.Conclusion != expect.conclusion ||
+			check.Completed == nil || !check.Completed.Equal(completedAt) ||
+			check.Name != expect.name || check.AppID != 1 {
+			t.Fatalf("check run %d = %+v, want %s %s at %v", check.CheckRunID, check, expect.name, expect.conclusion, completedAt)
+		}
+	}
+}
+
+// TestRunFollowupLeavesOtherRunsIncompleteCheckRun checks an incomplete check-run row belonging to another run of the same segment is not updated.
+func TestRunFollowupLeavesOtherRunsIncompleteCheckRun(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/other-run-check", "head-other-run-check", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7061,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	otherEnd := supportTestTime.Add(-3 * time.Minute)
+	other := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7062,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		Ended:       &otherEnd,
+		Verdict:     "failed",
+		Conclusion:  "failure",
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6180, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run for tracked run: %v", err)
+	}
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &other.ID, SegmentID: seg.ID, CheckRunID: 6190, Name: "lint", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run for other run: %v", err)
+	}
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{
+			ID: 6180, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 8703, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+		github.CheckRun{
+			ID: 6190, Name: "lint", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 8703, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		},
+	)
+	attempt := followupAttemptRun(7061, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7061, 1, attempt)
+	if err := env.follower().runRound(context.Background()); err != nil {
+		t.Fatalf("runRound() error = %v", err)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 || checks[0].State != "completed" || checks[0].Conclusion != "success" ||
+		checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+		t.Fatalf("tracked run check_runs = %+v err=%v, want completed success at %v", checks, err, completedAt)
+	}
+	otherChecks, err := env.st.checkRunsForRun(env.db, other.ID)
+	if err != nil || len(otherChecks) != 1 {
+		t.Fatalf("other run check_runs = %+v err=%v, want one row", otherChecks, err)
+	}
+	if otherChecks[0].State != "in_progress" || otherChecks[0].Conclusion != "" || otherChecks[0].Completed != nil {
+		t.Fatalf("other run check run changed = %+v, want unchanged in_progress row", otherChecks[0])
+	}
+	if got := env.loadRun(other.ID); got.Ended == nil || !got.Ended.Equal(otherEnd) {
+		t.Fatalf("other run ended = %v, want %v", got.Ended, otherEnd)
+	}
+}
+
+// TestRunFollowupRetriesUntilMatchedCheckRunCompleted checks an unfinished or timeless matched check-run defers the run end and is retried next round.
+func TestRunFollowupRetriesUntilMatchedCheckRunCompleted(t *testing.T) {
+	t.Run("in_progress then completed", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/unfinished-check-retry", "head-unfinished-check-retry", "segment", "voided", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7071,
+			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		})
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6200, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		completedAt := supportTestTime.Add(-2 * time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6200, Name: "unit", AppID: 1, Status: "in_progress",
+			CheckSuiteID: 9001, HeadSHA: seg.Head, StartedAt: started,
+		})
+		attempt := followupAttemptRun(7071, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+		attempt.HeadSHA = seg.Head
+		env.client.setAttempt(7071, 1, attempt)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("first runRound() error = %v, want nil", err)
+		}
+		if got := env.loadRun(run.ID); got.Ended != nil {
+			t.Fatalf("run ended while check run in_progress = %v, want nil", got.Ended)
+		}
+		if events := env.runFinishedEvents("main"); len(events) != 0 {
+			t.Fatalf("run_finished events while check run in_progress = %+v, want none", events)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 {
+			t.Fatalf("check_runs after first round = %+v err=%v, want one row", checks, err)
+		}
+		if checks[0].State != "in_progress" || checks[0].Conclusion != "" || checks[0].Completed != nil {
+			t.Fatalf("check run after first round = %+v, want unchanged in_progress row", checks[0])
+		}
+		item := env.follower().items[runFollowupKey{kind: followupKindRun, runID: 7071, attempt: 1}]
+		if item == nil || !item.due.After(env.clk.Now()) {
+			t.Fatalf("item after first round = %+v, want rescheduled after %v", item, env.clk.Now())
+		}
+		if got := len(env.client.checkRunsCallsSnapshot()); got != 1 {
+			t.Fatalf("CheckRuns calls after first round = %d, want 1", got)
+		}
+		if warnings := followupLogCount(env.logs, "WARN", "train run follow-up failed"); warnings != 0 {
+			t.Fatalf("WARN count after unfinished snapshot = %d, want 0; logs:\n%s", warnings, env.logs.String())
+		}
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6200, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 9001, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		})
+		env.clk.Advance(2 * time.Minute)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("second runRound() error = %v", err)
+		}
+		got := env.loadRun(run.ID)
+		if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+			t.Fatalf("run after retry = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+		}
+		checks, err = env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "completed" || checks[0].Conclusion != "failure" ||
+			checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+			t.Fatalf("check run after retry = %+v err=%v, want completed failure at %v", checks, err, completedAt)
+		}
+		if got := len(env.client.checkRunsCallsSnapshot()); got != 2 {
+			t.Fatalf("CheckRuns calls after retry = %d, want 2", got)
+		}
+	})
+
+	t.Run("missing completed_at then completed", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/timeless-check-retry", "head-timeless-check-retry", "segment", "voided", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7072,
+			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+		})
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6210, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		completedAt := supportTestTime.Add(-2 * time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6210, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 9002, HeadSHA: seg.Head, StartedAt: started,
+		})
+		attempt := followupAttemptRun(7072, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+		attempt.HeadSHA = seg.Head
+		env.client.setAttempt(7072, 1, attempt)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("first runRound() error = %v, want nil", err)
+		}
+		if got := env.loadRun(run.ID); got.Ended != nil {
+			t.Fatalf("run ended while check run lacks completed_at = %v, want nil", got.Ended)
+		}
+		if events := env.runFinishedEvents("main"); len(events) != 0 {
+			t.Fatalf("run_finished events while check run lacks completed_at = %+v, want none", events)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 {
+			t.Fatalf("check_runs after first round = %+v err=%v, want one row", checks, err)
+		}
+		if checks[0].State != "in_progress" || checks[0].Conclusion != "" || checks[0].Completed != nil {
+			t.Fatalf("check run after first round = %+v, want unchanged in_progress row", checks[0])
+		}
+		item := env.follower().items[runFollowupKey{kind: followupKindRun, runID: 7072, attempt: 1}]
+		if item == nil || !item.due.After(env.clk.Now()) {
+			t.Fatalf("item after first round = %+v, want rescheduled after %v", item, env.clk.Now())
+		}
+		if warnings := followupLogCount(env.logs, "WARN", "train run follow-up failed"); warnings != 0 {
+			t.Fatalf("WARN count after timeless snapshot = %d, want 0; logs:\n%s", warnings, env.logs.String())
+		}
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 6210, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 9002, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+		})
+		env.clk.Advance(2 * time.Minute)
+		if err := env.follower().runRound(context.Background()); err != nil {
+			t.Fatalf("second runRound() error = %v", err)
+		}
+		got := env.loadRun(run.ID)
+		if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+			t.Fatalf("run after retry = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+		}
+		checks, err = env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "completed" || checks[0].Conclusion != "failure" ||
+			checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+			t.Fatalf("check run after retry = %+v err=%v, want completed failure at %v", checks, err, completedAt)
+		}
+		if got := len(env.client.checkRunsCallsSnapshot()); got != 2 {
+			t.Fatalf("CheckRuns calls after retry = %d, want 2", got)
+		}
+	})
+}
+
+// TestRunFollowupCheckRunsNotFoundRetriesNextRound checks a not-found CheckRuns read is retried as a read failure rather than dropping the run.
+func TestRunFollowupCheckRunsNotFoundRetriesNextRound(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/check-runs-not-found", "head-check-runs-not-found", "segment", "voided", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-10 * time.Minute)
+		row.Ended = supportTimePtr(supportTestTime.Add(-5 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7081,
+		Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
+	})
+	started := supportTestTime.Add(-7 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6220, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	completedAt := supportTestTime.Add(-2 * time.Minute)
+	var calls atomic.Int32
+	env.client.setCheckRunsHook(func(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error, bool) {
+		if calls.Add(1) == 1 {
+			return nil, &github.Error{Kind: github.NotFound, Status: 404, Message: "check runs not found"}, true
+		}
+		return []github.CheckRun{{
+			ID: 6220, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 9101, HeadSHA: sha, StartedAt: started, CompletedAt: completedAt,
+		}}, nil, true
+	})
+	attempt := followupAttemptRun(7081, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-time.Minute), run.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7081, 1, attempt)
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("seeding check_runs = %+v err=%v, want one row", checks, err)
+	}
+	err = env.follower().runRound(context.Background())
+	if err == nil {
+		t.Fatal("first runRound() error = nil, want CheckRuns not-found error")
+	}
+	if got := env.loadRun(run.ID); got.Ended != nil {
+		t.Fatalf("run ended after CheckRuns not-found = %v, want nil", got.Ended)
+	}
+	checks, err = env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 || checks[0].State != "in_progress" || checks[0].Completed != nil {
+		t.Fatalf("check_runs after CheckRuns not-found = %+v err=%v, want unchanged row", checks, err)
+	}
+	key := runFollowupKey{kind: followupKindRun, runID: 7081, attempt: 1}
+	follower := env.follower()
+	item := follower.items[key]
+	if item == nil || !item.due.After(env.clk.Now()) {
+		t.Fatalf("item after CheckRuns not-found = %+v, want rescheduled after %v", item, env.clk.Now())
+	}
+	if follower.gone[key] {
+		t.Fatal("run marked gone after CheckRuns not-found, want retry")
+	}
+	if warnings := followupLogCount(env.logs, "WARN", "train run follow-up failed"); warnings != 1 {
+		t.Fatalf("WARN count after CheckRuns not-found = %d, want 1; logs:\n%s", warnings, env.logs.String())
+	}
+	if infos := followupLogCount(env.logs, "INFO", "train run follow-up not found"); infos != 0 {
+		t.Fatalf("not-found INFO count after CheckRuns not-found = %d, want 0; logs:\n%s", infos, env.logs.String())
+	}
+	env.clk.Advance(2 * time.Minute)
+	if err := follower.runRound(context.Background()); err != nil {
+		t.Fatalf("second runRound() error = %v", err)
+	}
+	got := env.loadRun(run.ID)
+	if got.Ended == nil || !got.Ended.Equal(supportTestTime.Add(-time.Minute)) || got.Verdict != "failed" || got.Conclusion != "failure" {
+		t.Fatalf("run after retry = ended %v verdict %q conclusion %q, want backfilled failure end", got.Ended, got.Verdict, got.Conclusion)
+	}
+	checks, err = env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 || checks[0].State != "completed" || checks[0].Conclusion != "failure" ||
+		checks[0].Completed == nil || !checks[0].Completed.Equal(completedAt) {
+		t.Fatalf("check run after retry = %+v err=%v, want completed failure at %v", checks, err, completedAt)
+	}
+}
+
 // TestRunFollowupSkipsCommitWhenRunAlreadyEnded checks a writer finishing the run after the read prevents a duplicate event.
 func TestRunFollowupSkipsCommitWhenRunAlreadyEnded(t *testing.T) {
 	env := newRunFollowupEnv(t, nil)
@@ -556,6 +1461,18 @@ func TestRunFollowupSkipsCommitWhenRunAlreadyEnded(t *testing.T) {
 	run := env.seedRun(seg.ID, runRow{
 		GitHubRunID: 7250,
 		Started:     supportTimePtr(supportTestTime.Add(-15 * time.Minute)),
+	})
+	started := supportTestTime.Add(-14 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6260, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	completedAt := supportTestTime.Add(-5 * time.Minute)
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 6260, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+		CheckSuiteID: 9301, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
 	})
 	otherEnd := supportTestTime.Add(-6 * time.Minute)
 	env.client.setAttemptHook(func(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error, bool) {
@@ -573,7 +1490,9 @@ func TestRunFollowupSkipsCommitWhenRunAlreadyEnded(t *testing.T) {
 		}}); err != nil {
 			t.Errorf("other writer appending event: %v", err)
 		}
-		return followupAttemptRun(7250, 1, "completed", "failure", supportTestTime.Add(-15*time.Minute), supportTestTime.Add(-5*time.Minute), run.URL), nil, true
+		attemptRun := followupAttemptRun(7250, 1, "completed", "failure", supportTestTime.Add(-15*time.Minute), completedAt, run.URL)
+		attemptRun.HeadSHA = seg.Head
+		return attemptRun, nil, true
 	})
 	if err := env.follower().runRound(context.Background()); err != nil {
 		t.Fatalf("runRound() error = %v", err)
@@ -581,6 +1500,16 @@ func TestRunFollowupSkipsCommitWhenRunAlreadyEnded(t *testing.T) {
 	got := env.loadRun(run.ID)
 	if got.Ended == nil || !got.Ended.Equal(otherEnd) || got.Conclusion != "timed_out" {
 		t.Fatalf("run = ended %v conclusion %q, want other writer values %v/timed_out", got.Ended, got.Conclusion, otherEnd)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs = %+v err=%v, want one row", checks, err)
+	}
+	if checks[0].State != "in_progress" || checks[0].Conclusion != "" || checks[0].Completed != nil {
+		t.Fatalf("check run updated after other writer ended run = %+v, want unchanged row", checks[0])
+	}
+	if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 1 || calls[0].SHA != seg.Head {
+		t.Fatalf("CheckRuns calls = %+v, want one call for %s", calls, seg.Head)
 	}
 	events := env.runFinishedEvents("main")
 	if len(events) != 1 {
@@ -644,6 +1573,141 @@ func TestRunFollowupTickKeepsBackfilledEnd(t *testing.T) {
 	}
 	if !events[0].EndedAt.Equal(supportTestTime.Add(-4 * time.Minute)) {
 		t.Fatalf("run_finished ended_at = %v, want backfilled end", events[0].EndedAt)
+	}
+	checkRows := env.allCheckRuns()
+	for _, check := range checkRows {
+		if check.Completed == nil {
+			t.Fatalf("incomplete check_runs row after late poll = %+v, want none", check)
+		}
+		if check.RunID != nil && *check.RunID == attempt1.ID {
+			t.Fatalf("check_runs row for ended attempt after late poll = %+v, want none", check)
+		}
+	}
+	if len(checkRows) != 0 {
+		t.Fatalf("check_runs after late poll = %+v, want none", checkRows)
+	}
+}
+
+// TestRunFollowupTickKeepsBackfilledCompletedCheckRun checks a late poll observation does not revert a check run completed by the run follow-up.
+func TestRunFollowupTickKeepsBackfilledCompletedCheckRun(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 7
+	seg := env.seedSegment("train/main/tick-race-completed", "head-tick-race-completed", "segment", "checking", &pr, nil)
+	attempt1 := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7310,
+		RunAttempt:  1,
+		Started:     supportTimePtr(supportTestTime.Add(-15 * time.Minute)),
+	})
+	attempt2 := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7310,
+		RunAttempt:  2,
+		Started:     supportTimePtr(supportTestTime.Add(-5 * time.Minute)),
+	})
+	env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+	started := supportTestTime.Add(-14 * time.Minute)
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &attempt1.ID, SegmentID: seg.ID, CheckRunID: 6111, Name: "unit", AppID: 1,
+		State: "in_progress", Started: &started,
+	}); err != nil {
+		t.Fatalf("inserting in-progress check run: %v", err)
+	}
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 6111, Name: "unit", AppID: 1, Status: "in_progress",
+		CheckSuiteID: 8002, HeadSHA: seg.Head, StartedAt: started,
+	})
+	env.gh.setWorkflowRuns(github.WorkflowRun{
+		ID: 7310, Name: "ci", Event: "pull_request", Status: "in_progress",
+		HeadSHA: seg.Head, CheckSuiteID: 8002, RunAttempt: 1,
+		StartedAt: supportTestTime.Add(-15 * time.Minute), UpdatedAt: supportTestTime.Add(-15 * time.Minute),
+		URL: attempt1.URL, PullRequests: []int{pr},
+	})
+	completedAt := supportTestTime.Add(-4 * time.Minute)
+	attempt := followupAttemptRun(7310, 1, "completed", "failure", supportTestTime.Add(-15*time.Minute), completedAt, attempt1.URL)
+	attempt.HeadSHA = seg.Head
+	env.client.setAttempt(7310, 1, attempt)
+	var once sync.Once
+	var roundErr error
+	env.client.setRunJobsHook(func(ctx context.Context, runID int64) ([]github.Job, error, bool) {
+		once.Do(func() {
+			env.gh.setCheckRuns(seg.Head, github.CheckRun{
+				ID: 6111, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+				CheckSuiteID: 8002, HeadSHA: seg.Head, StartedAt: started, CompletedAt: completedAt,
+			})
+			roundErr = env.follower().runRound(context.Background())
+		})
+		return []github.Job{}, nil, true
+	})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("pollChecks() error = %v", err)
+	}
+	if roundErr != nil {
+		t.Fatalf("nested runRound() error = %v", roundErr)
+	}
+	got1 := env.loadRun(attempt1.ID)
+	if got1.Ended == nil || !got1.Ended.Equal(completedAt) || got1.Verdict != "failed" || got1.Conclusion != "failure" {
+		t.Fatalf("attempt 1 = ended %v verdict %q conclusion %q, want backfilled failure end", got1.Ended, got1.Verdict, got1.Conclusion)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, attempt1.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs = %+v err=%v, want one row", checks, err)
+	}
+	check := checks[0]
+	if check.State != "completed" || check.Conclusion != "failure" || check.Completed == nil || !check.Completed.Equal(completedAt) {
+		t.Fatalf("check run after late poll = %+v, want completed failure at %v", check, completedAt)
+	}
+	if check.Name != "unit" || check.AppID != 1 || check.RunID == nil || *check.RunID != attempt1.ID || check.SegmentID != seg.ID {
+		t.Fatalf("check run identity after late poll = %+v, want unit 1 run %d segment %d", check, attempt1.ID, seg.ID)
+	}
+	if got2 := env.loadRun(attempt2.ID); got2.Ended != nil {
+		t.Fatalf("attempt 2 ended = %v, want nil", got2.Ended)
+	}
+	if got := env.segment(seg.ID); got.State != "checking" {
+		t.Fatalf("segment state = %q, want checking", got.State)
+	}
+	if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 2 {
+		t.Fatalf("CheckRuns calls = %+v, want one poll call and one follow-up call", calls)
+	}
+}
+
+// TestPollChecksDoesNotRevertCompletedCheckRun checks a stale in-progress observation does not turn a completed check-run row back into unfinished.
+func TestPollChecksDoesNotRevertCompletedCheckRun(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 9
+	seg := env.seedSegment("train/main/poll-keeps-completed", "head-poll-keeps-completed", "segment", "checking", &pr, nil)
+	env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+	started := supportTestTime.Add(-6 * time.Minute)
+	completed := supportTestTime.Add(-2 * time.Minute)
+	run := env.seedRun(seg.ID, runRow{GitHubRunID: 7320, URL: "https://example.test/runs/7320"})
+	if err := env.st.insertCheckRun(env.db, &checkRunRow{
+		RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6121, Name: "unit", AppID: 1,
+		State: "completed", Conclusion: "success", Started: &started, Completed: &completed,
+	}); err != nil {
+		t.Fatalf("inserting completed check run: %v", err)
+	}
+	env.gh.setWorkflowRuns(github.WorkflowRun{
+		ID: 7320, Name: "ci", Event: "pull_request", Status: "in_progress",
+		HeadSHA: seg.Head, CheckSuiteID: 8102, RunAttempt: 1,
+		StartedAt: started, UpdatedAt: started, URL: run.URL, PullRequests: []int{pr},
+	})
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 6121, Name: "unit", AppID: 1, Status: "in_progress",
+		CheckSuiteID: 8102, HeadSHA: seg.Head, StartedAt: started,
+	})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("pollChecks() error = %v", err)
+	}
+	checks, err := env.st.checkRunsForRun(env.db, run.ID)
+	if err != nil || len(checks) != 1 {
+		t.Fatalf("check_runs = %+v err=%v, want one row", checks, err)
+	}
+	got := checks[0]
+	if got.State != "completed" || got.Conclusion != "success" || got.Completed == nil || !got.Completed.Equal(completed) {
+		t.Fatalf("completed check run reverted = %+v, want completed success at %v", got, completed)
+	}
+	if got := env.segment(seg.ID); got.State != "checking" {
+		t.Fatalf("segment state = %q, want checking", got.State)
 	}
 }
 
@@ -1004,7 +2068,16 @@ func TestRunFollowupErrorHandling(t *testing.T) {
 			GitHubRunID: 7901,
 			Started:     supportTimePtr(supportTestTime.Add(-8 * time.Minute)),
 		})
-		env.client.setAttempt(7901, 1, followupAttemptRun(7901, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-4*time.Minute), run.URL))
+		started := supportTestTime.Add(-7 * time.Minute)
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 6301, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		attempt := followupAttemptRun(7901, 1, "completed", "failure", supportTestTime.Add(-8*time.Minute), supportTestTime.Add(-4*time.Minute), run.URL)
+		attempt.HeadSHA = seg.Head
+		env.client.setAttempt(7901, 1, attempt)
 		if err := env.follower().runRound(context.Background()); err != nil {
 			t.Fatalf("runRound() error = %v", err)
 		}
@@ -1016,6 +2089,20 @@ func TestRunFollowupErrorHandling(t *testing.T) {
 		}
 		if lines := lockedBufferLines(env.logs); len(lines) != 0 {
 			t.Fatalf("logs = %v, want no log without actor", lines)
+		}
+		if calls := env.client.checkRunsCallsSnapshot(); len(calls) != 0 {
+			t.Fatalf("CheckRuns calls without actor = %+v, want none", calls)
+		}
+		if calls := env.client.attemptCallsSnapshot(); len(calls) != 0 {
+			t.Fatalf("attempt calls without actor = %+v, want none", calls)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "in_progress" || checks[0].Completed != nil {
+			t.Fatalf("check_runs without actor = %+v err=%v, want unchanged in_progress row", checks, err)
+		}
+		item := env.follower().items[runFollowupKey{kind: followupKindRun, runID: 7901, attempt: 1}]
+		if item == nil || !item.due.After(env.clk.Now()) {
+			t.Fatalf("item due = %v, want rescheduled after %v", item, env.clk.Now())
 		}
 		if _, ok := env.svc.actorByTarget(target); ok {
 			t.Fatalf("actor created for %s, want none", target)
@@ -1089,6 +2176,9 @@ func TestRunFollowupRebuiltServiceQueriesFirstRound(t *testing.T) {
 		defer cancel()
 		_ = rebuilt.Stop(ctx)
 	})
+	if _, err := rebuilt.ensureActor(env.target); err != nil {
+		t.Fatalf("creating rebuilt actor: %v", err)
+	}
 	follower, ok := rebuilt.extensions[3].(*runFollower)
 	if !ok {
 		t.Fatalf("rebuilt extensions[3] = %T, want *runFollower", rebuilt.extensions[3])

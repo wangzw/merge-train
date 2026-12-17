@@ -27,6 +27,8 @@ const (
 	runFollowupCancelEventLogTitle = "train run follow-up cancelling run"
 )
 
+var errCheckRunNotTerminal = errors.New("train: matched check run is not completed")
+
 type followupItemKind uint8
 
 const (
@@ -584,6 +586,11 @@ func (f *runFollower) processRunItem(ctx context.Context, item *runFollowupItem)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	actor, ok := f.svc.actorByTarget(item.target)
+	if !ok {
+		f.reschedule(item, f.now())
+		return nil
+	}
 	gh := f.svc.githubFor(item.target)
 	if gh == nil {
 		err := errors.New("GitHub client is not configured")
@@ -621,16 +628,40 @@ func (f *runFollower) processRunItem(ctx context.Context, item *runFollowupItem)
 		f.reschedule(item, f.now())
 		return nil
 	}
-	actor, ok := f.svc.actorByTarget(item.target)
-	if !ok {
-		f.reschedule(item, f.now())
-		return nil
-	}
-	if err := f.commitFinished(ctx, actor, item, run); err != nil {
+	var checkRuns []github.CheckRun
+	unfinished, err := f.unfinishedCheckRunsExist(item.rowID)
+	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, errActorStopped) {
+		f.logWarn("train run follow-up failed",
+			"segment_id", item.segmentID,
+			"run_id", item.key.runID,
+			"attempt", item.key.attempt,
+			"error", err)
+		f.reschedule(item, f.now())
+		return err
+	}
+	if unfinished && run.HeadSHA != "" {
+		checkRuns, err = gh.CheckRuns(ctx, run.HeadSHA, github.CheckFilter{})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			f.logWarn("train run follow-up failed",
+				"segment_id", item.segmentID,
+				"run_id", item.key.runID,
+				"attempt", item.key.attempt,
+				"error", err)
+			f.reschedule(item, f.now())
+			return err
+		}
+	}
+	if err := f.commitFinished(ctx, actor, item, run, checkRuns); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errActorStopped) || errors.Is(err, errCheckRunNotTerminal) {
 			f.reschedule(item, f.now())
 			return nil
 		}
@@ -886,7 +917,51 @@ func (f *runFollower) handleSegmentLookupError(ctx context.Context, item *runFol
 	return err
 }
 
-func (f *runFollower) commitFinished(ctx context.Context, actor *targetActor, item *runFollowupItem, attempt github.WorkflowRun) error {
+func (f *runFollower) unfinishedCheckRunsExist(runID int64) (bool, error) {
+	rows, err := f.svc.store.checkRunsForRun(f.svc.db, runID)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		if row.Completed == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *runFollower) finishUnfinishedCheckRuns(tx *gorm.DB, runID int64, fetched []github.CheckRun) error {
+	if len(fetched) == 0 {
+		return nil
+	}
+	byID := make(map[int64]github.CheckRun, len(fetched))
+	for _, checkRun := range fetched {
+		byID[checkRun.ID] = checkRun
+	}
+	rows, err := f.svc.store.checkRunsForRun(tx, runID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.Completed != nil {
+			continue
+		}
+		checkRun, ok := byID[row.CheckRunID]
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(checkRun.Status, "completed") || checkRun.CompletedAt.IsZero() {
+			return errCheckRunNotTerminal
+		}
+		if err := f.svc.store.completeCheckRun(tx, row.ID, checkRun.Status, checkRun.Conclusion,
+			utcTimePtrIfSet(checkRun.StartedAt), utcTimePtrIfSet(checkRun.CompletedAt)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *runFollower) commitFinished(ctx context.Context, actor *targetActor, item *runFollowupItem, attempt github.WorkflowRun, checkRuns []github.CheckRun) error {
 	target := actor.target
 	_, err := actor.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
 		now := f.svc.clockNow()
@@ -896,6 +971,9 @@ func (f *runFollower) commitFinished(ctx context.Context, actor *targetActor, it
 		}
 		if !found || row.Ended != nil {
 			return nil
+		}
+		if err := f.finishUnfinishedCheckRuns(tx, row.ID, checkRuns); err != nil {
+			return err
 		}
 		endedAt := workflowRunEndedAt(attempt, now)
 		verdict := checkConclusionVerdict(attempt.Conclusion)

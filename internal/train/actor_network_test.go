@@ -2,6 +2,7 @@ package train
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -977,23 +978,61 @@ func TestGitHubCallsOffActorGoroutine(t *testing.T) {
 		if err := env.st.insertRun(env.db, &run); err != nil {
 			t.Fatalf("inserting run: %v", err)
 		}
+		if err := env.st.insertCheckRun(env.db, &checkRunRow{
+			RunID: &run.ID, SegmentID: seg.ID, CheckRunID: 9611, Name: "unit", AppID: 1,
+			State: "in_progress", Started: &started,
+		}); err != nil {
+			t.Fatalf("inserting in-progress check run: %v", err)
+		}
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 9611, Name: "unit", AppID: 1, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 9501, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+		})
 		env.gh.setWorkflowRuns(github.WorkflowRun{
 			ID: 9601, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure",
-			RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: run.URL,
+			HeadSHA: seg.Head, RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: run.URL,
 		})
+		var failed atomic.Bool
+		const callback = "test:fail_followup_check_run_commit_once"
+		if err := env.db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+			if tx.Statement.Table == "runs" && failed.CompareAndSwap(false, true) {
+				_ = tx.AddError(errors.New("injected follow-up commit failure"))
+			}
+		}); err != nil {
+			t.Fatalf("registering update callback: %v", err)
+		}
+		t.Cleanup(func() { env.db.Callback().Update().Remove(callback) })
+		if err := newRunFollower(env.svc).runRound(context.Background()); err == nil {
+			t.Fatal("first runRound() error = nil, want injected commit failure")
+		}
+		if !failed.Load() {
+			t.Fatal("injected runs update failure did not run")
+		}
+		var got runRow
+		if err := env.db.Table("runs").Where("id = ?", run.ID).Take(&got).Error; err != nil {
+			t.Fatalf("loading run row after failed commit: %v", err)
+		}
+		if canonicalRun(got).Ended != nil {
+			t.Fatalf("run ended after failed commit = %v, want nil", got.Ended)
+		}
+		checks, err := env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "in_progress" || checks[0].Completed != nil {
+			t.Fatalf("check_runs after failed commit = %+v err=%v, want unchanged in_progress row", checks, err)
+		}
 		if err := newRunFollower(env.svc).runRound(context.Background()); err != nil {
-			t.Fatalf("runRound() error = %v", err)
+			t.Fatalf("second runRound() error = %v", err)
 		}
 		calls, violations := wrapper.snapshot()
-		found := false
+		wantCalls := map[string]bool{"WorkflowRunAttempt": false, "CheckRuns": false}
 		for _, call := range calls {
-			if call == "WorkflowRunAttempt" {
-				found = true
-				break
+			if _, ok := wantCalls[call]; ok {
+				wantCalls[call] = true
 			}
 		}
-		if !found {
-			t.Fatalf("WorkflowRunAttempt was not called; calls = %v", calls)
+		for name, found := range wantCalls {
+			if !found {
+				t.Fatalf("%s was not called; calls = %v", name, calls)
+			}
 		}
 		for _, violation := range violations {
 			t.Errorf("GitHub call on actor goroutine: %s", violation)
@@ -1001,13 +1040,17 @@ func TestGitHubCallsOffActorGoroutine(t *testing.T) {
 		if got := env.segment(seg.ID); got.State != "failed" {
 			t.Fatalf("segment state = %q, want failed", got.State)
 		}
-		var got runRow
 		if err := env.db.Table("runs").Where("id = ?", run.ID).Take(&got).Error; err != nil {
 			t.Fatalf("loading run row: %v", err)
 		}
 		got = canonicalRun(got)
 		if got.Ended == nil || !got.Ended.Equal(ended) {
 			t.Fatalf("run ended = %v, want %v", got.Ended, ended)
+		}
+		checks, err = env.st.checkRunsForRun(env.db, run.ID)
+		if err != nil || len(checks) != 1 || checks[0].State != "completed" || checks[0].Conclusion != "failure" ||
+			checks[0].Completed == nil || !checks[0].Completed.Equal(ended) {
+			t.Fatalf("check_runs after follow-up = %+v err=%v, want completed failure at %v", checks, err, ended)
 		}
 	})
 

@@ -224,6 +224,9 @@ func (s *store) upsertCheckRun(db *gorm.DB, row *checkRunRow) (checkRunRow, bool
 		}
 		return next, false, nil
 	}
+	if existing.Completed != nil && next.Completed == nil {
+		return existing, true, nil
+	}
 	next.ID = existing.ID
 	if next.RunID == nil && existing.RunID != nil {
 		next.RunID = existing.RunID
@@ -261,7 +264,11 @@ func (s *store) updateCheckRun(db *gorm.DB, row checkRunRow) error {
 	if row.SegmentID > 0 {
 		updates["segment_id"] = row.SegmentID
 	}
-	res := s.handle(db).Table("check_runs").Where("id = ?", row.ID).Updates(updates)
+	query := s.handle(db).Table("check_runs").Where("id = ?", row.ID)
+	if row.Completed == nil {
+		query = query.Where("completed IS NULL")
+	}
+	res := query.Updates(updates)
 	if res.Error != nil {
 		return res.Error
 	}
@@ -269,6 +276,16 @@ func (s *store) updateCheckRun(db *gorm.DB, row checkRunRow) error {
 		return fmt.Errorf("update check run %d: %w", row.ID, gorm.ErrRecordNotFound)
 	}
 	return nil
+}
+
+func (s *store) completeCheckRun(db *gorm.DB, id int64, state, conclusion string, started, completed *time.Time) error {
+	updates := map[string]any{
+		"state":      state,
+		"conclusion": conclusion,
+		"started":    timeValue(started),
+		"completed":  timeValue(completed),
+	}
+	return s.handle(db).Table("check_runs").Where("id = ? AND completed IS NULL", id).Updates(updates).Error
 }
 
 func (s *store) checkRunsForRun(db *gorm.DB, runID int64) ([]checkRunRow, error) {

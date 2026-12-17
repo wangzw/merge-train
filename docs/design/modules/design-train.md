@@ -1042,7 +1042,7 @@ tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 
 
    读取得到的 `observed_at` 与传给后续阶段的 `tickState` 的 `At`、`ObservedAt` 都用读 target head 的开始时间；写入 `observed_at` 时只增不减，已有的值更晚就保留。事件的 `at`、作废时间与落地写入的 `observed_at` 用事务内的时间；`failure-timeout` 的比较使用本轮读取开始时间。一个事务里写多个事件时使用同一个事务内的时间，顺序为 `segment_landed`、`segment_voided`、`target_changed_externally`。记 `landed` 后释放资源预约并唤醒清理动作。
 2. 对每节未落地合并段查远端分支 head。分支不存在或与记录的 `head` 不同时，作废该合并段与后续合并段；该段 `reason=branch_changed`，后续段 `reason=superseded`；`next_base` 回退，每段追加 `segment_voided`。落地结果未定的合并段遇到分支不存在或 head 不符时，本轮既不作废也不推送，继续检查后面的合并段；意图结束后按 `branch_changed` 作废。
-3. 对 `checking` 合并段按 required checks 身份查询 check request head 的 check-runs、commit statuses 与 workflow runs，只把 required check 及其所属 run、check-run 记录与 job 写入检查运行记录与 `check_runs` 表；`All=true` 时取全部检查。每个首次观察到的 required workflow run 或新 attempt 追加一条 `run_started` 事件。
+3. 对 `checking` 合并段按 required checks 身份查询 check request head 的 check-runs、commit statuses 与 workflow runs，只把 required check 及其所属 run、check-run 记录与 job 写入检查运行记录与 `check_runs` 表；`All=true` 时取全部检查。每个首次观察到的 required workflow run 或新 attempt 追加一条 `run_started` 事件。检查轮询提交观察时，若对应 run 行在库里已经有 `ended` 且这次观察没有结束它，就不再为该 run 所属 check suite 插入或更新 `check_runs` 行；任何后续观察都不能把 `completed` 已有值的行改回未完成。
 4. 判定检查运行。任一 required check 尚未完成时保持 `checking`；全部完成后，全部通过则 `passed`，任一失败则 `failed` 并写入失败证据，追加 `segment_failed` 事件。
 5. 处理失败动作：`failed` 合并段等待调用方选择 retry、accept 或 cancel；超过 `failure-timeout` 时按上文的作废清理作废该段与所有后续合并段，每段 `reason=timeout`，下一基点回退。
 6. 落地队首的 `passed` 合并段，分认领、推送、记录三步。target 暂停时不落地。认领是一次 actor 提交，重新检查落地条件并写入或沿用 `land` 意图与事务内的 `unknown_at`；推送在 actor 之外，在推送时限内以 `force=false` 更新 ref；记录是另一次 actor 提交，按“落地”一节的规则写入推送结果。认领与记录两次提交在 actor 里。结果为未知时意图保持 pending，本轮不报错。成功后写 `landed`，清理资源，更新 `next_base` 与 `last_landed_head`；若 target 处于断枝，同时把 `fix_segment_id` 设为该合并段 id。
@@ -1079,7 +1079,7 @@ target head 的检查采用相同的身份规则与过滤。声明了 required c
 
 ### 判定之后的检查运行
 
-检查判定之后仍有两件事要由项目级 run 跟踪循环完成：补记判定之后才结束的 run 的结束时间，取消段作废之后才出现的 run。循环是项目级的，一个服务一个，所有 target 共用；它不放进 tick，因为 tick 里的请求会推迟判定与落地，而周期 tick 在一个协程里逐个处理 target，一个请求变慢会推迟所有 target。循环在 actor 之外访问 GitHub，写入时经 actor 提交一次，在事务里重新检查它依赖的行；取得 actor 只用 `actorByTarget`，不用 `ensureActor`，没有 actor 时跳过这一项。到期表与下次查询时间只放在进程内存里，不写数据库。
+检查判定之后仍有两件事要由项目级 run 跟踪循环完成：补记判定之后才结束的 run 的结束时间，取消段作废之后才出现的 run。循环是项目级的，一个服务一个，所有 target 共用；它不放进 tick，因为 tick 里的请求会推迟判定与落地，而周期 tick 在一个协程里逐个处理 target，一个请求变慢会推迟所有 target。循环在 actor 之外访问 GitHub，写入时经 actor 提交一次，在事务里重新检查它依赖的行；取得 actor 只用 `actorByTarget`，不用 `ensureActor`，没有 actor 时跳过这一项，不做查询也不读取 GitHub。到期表与下次查询时间只放在进程内存里，不写数据库。
 
 run 跟踪循环按下面的期限与间隔查询：
 
@@ -1093,7 +1093,9 @@ run 跟踪循环按下面的期限与间隔查询：
 
 run 跟踪的候选是 `ended` 为空、所属段属于本项目且 target 已登记并有效、在跟踪期限之内，并且段的状态不是 `checking` 或同一 `github_run_id` 已有更大的 `run_attempt` 的 `runs` 行。每一轮把新出现的候选立即排期，到期项按到期时间升序最多取 5 项。run 项每处理一项不论结果都从处理完的时间起按跟踪间隔重新排期；作废段项按段 `ended` 对齐到查找间隔，首轮之后的下一次查找可能不足一个查找间隔，下一次对齐点超过查找期限时截到期限，期限之后不再查找。循环读取每个 attempt 的当前状态，读到 attempt 已结束时在事务里重新读取该行，`ended` 仍为空才写入结束时间、判定与结论，并追加一条 `run_finished`；`failed_jobs` 与 `failed_tests` 取该行已有值，不再读取 job 与日志。一个 attempt 的结束是事实，段这时回到 `checking` 也照样补记。读不到 actor 或提交返回 actor 已停止时重新排期，不写日志；`not-found` 在本进程内不再查询并写 INFO；其他错误写 WARN 并结束本轮，未处理的项下一轮再处理。`run_started` 与 `run_finished` 的含义仍是观察到 run 开始与 attempt 完成，与段是否已经结束无关，载荷不变。
 
-跟踪一个 run 的请求数，按默认的 20 秒轮询间隔计算，每次查询是一个请求：
+处理 run 项时先确认目标有 actor；没有 actor 时静默重新排期，不查询 `check_runs`，也不读取 GitHub。有 actor 且 attempt 已结束时，run 跟踪先用只读查询查看这条 run 的 `check_runs` 行有没有 `completed` 为空的行。没有这样的行时不读取 GitHub 的 check-run，行为与上面相同；有未完成的行且 `HeadSHA` 非空时，按 `HeadSHA` 不带过滤读取该提交的全部 check-run。读取失败（包括 `not-found`）时写 WARN `train run follow-up failed`，重新排期，不提交 run 结束，下一轮重试；这里的 `not-found` 按读取失败重试，不套用 run 查询的停止规则；`HeadSHA` 为空时跳过这次读取，未完成行保持原状，run 结束照常补记。在补记 run 结束的同一个事务里，重读该 run 行，`ended` 非空时不动该行；随后对本 run 的 `check_runs` 行中 `completed` 为空的行按 `check_run_id` 匹配刚读到的 check-run：找到且该项已 `completed` 并有 `completed_at` 时，只用 GitHub 的 `status`、`conclusion`、`started_at`、`completed_at` 更新该行的 `state`、`conclusion`、`started`、`completed`，保留原有 `name`、`app_id`、`run_id`、`segment_id`；匹配到但还没 `completed` 或 `completed_at` 为空时，不写这一行，也不在本轮补记 run 结束，重新排期，下一轮重新读取后再判断，期限到点仍等不到终态则按现有期限规则不再跟踪；找不到时保持原状；已经完成的行不动。补全这些行不写事件，也不插入 GitHub 返回而库里没有的 check-run；补记只更新本次 run 的已有行，不修补其他 run 遗留的未完成行。更新检查行后再按现有逻辑写 run 的结束、判定与 `run_finished`。检查轮询提交较晚的观察时遵守同一不变量：已结束 run 的后续观察不插入未完成行，也不把 `completed` 已有值的行改回未完成。
+
+跟踪一个 run 的请求数，按默认的 20 秒轮询间隔计算，每次查询是一个请求。attempt 已结束且这条 run 有 `completed` 为空的 `check_runs` 行、`HeadSHA` 非空时，每个处理该 run 的到期轮次各读取一次该提交的 check-run，直到补记成功或跟踪期限到点；没有未完成的行时不发这个请求。下表中的请求数只计 attempt 查询：
 
 | run 开始 1 分钟后段被判定，run 的总时长 | 请求数 | 结束之后最多多久被记录 |
 |---|---|---|

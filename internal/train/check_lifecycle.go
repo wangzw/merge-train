@@ -152,11 +152,13 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 			return nil
 		}
 		suiteRunIDs := make(map[int64]int64, len(planned))
+		skipSuites := make(map[int64]bool)
 		for _, data := range planned {
 			existing, found, err := s.store.runByGitHubAttempt(tx, data.obs.Run.ID, data.attempt)
 			if err != nil {
 				return err
 			}
+			endedBeforeObservation := found && existing.Ended != nil && !data.finished
 			row := data.row
 			if found {
 				row.ID = existing.ID
@@ -179,7 +181,15 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 				internalRunIDs[data.obs.Run.ID] = row.ID
 			}
 			if row.ID > 0 && data.obs.Run.CheckSuiteID != 0 {
-				suiteRunIDs[data.obs.Run.CheckSuiteID] = row.ID
+				suiteID := data.obs.Run.CheckSuiteID
+				if endedBeforeObservation {
+					if _, active := suiteRunIDs[suiteID]; !active {
+						skipSuites[suiteID] = true
+					}
+				} else {
+					suiteRunIDs[suiteID] = row.ID
+					delete(skipSuites, suiteID)
+				}
 			}
 			if !found {
 				b.Add(checkRunStartedDraft(target, seg.ID, data, txNow))
@@ -189,7 +199,7 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 				b.Add(checkRunFinishedDraft(target, seg.ID, data, row, txNow))
 			}
 		}
-		if err := upsertObservationCheckRuns(tx, s.store, seg.ID, eval.CheckRuns, suiteRunIDs); err != nil {
+		if err := upsertObservationCheckRuns(tx, s.store, seg.ID, eval.CheckRuns, suiteRunIDs, skipSuites); err != nil {
 			return err
 		}
 		cur.CheckWaitCount, cur.CheckWaitNames = checkWaitSummary(eval)
@@ -263,8 +273,11 @@ func buildCheckObservationData(ctx context.Context, s *Service, arb *arbiter, gh
 	}
 }
 
-func upsertObservationCheckRuns(tx *gorm.DB, s *store, segmentID int64, checkRuns []github.CheckRun, suiteRunIDs map[int64]int64) error {
+func upsertObservationCheckRuns(tx *gorm.DB, s *store, segmentID int64, checkRuns []github.CheckRun, suiteRunIDs map[int64]int64, skipSuites map[int64]bool) error {
 	for _, cr := range checkRuns {
+		if skipSuites[cr.CheckSuiteID] {
+			continue
+		}
 		next := checkRunRow{
 			SegmentID:  segmentID,
 			CheckRunID: cr.ID,
