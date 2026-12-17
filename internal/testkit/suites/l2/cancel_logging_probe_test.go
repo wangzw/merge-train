@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit"
+	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
 const cancelLogSlowBranchPath = "/repos/example/project/git/ref/heads/integ/slow"
@@ -61,7 +62,7 @@ func cancelLogTrainRequests(h *testkit.Harness) []testkit.Request {
 	return count
 }
 
-// TestCanceledWatchAndEventsRequestsLogNoWarnOrError checks canceling an open watch, a waiting events request and a watch blocked in target registration leaves no WARN or ERROR log records and records the canceled request at INFO.
+// TestCanceledWatchAndEventsRequestsLogNoWarnOrError checks canceling an open watch, a waiting events request, a watch blocked in target registration and closing an event subscription leaves no WARN or ERROR log records and records the cancellations at INFO.
 func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 	h := frStartHarness(t, testkit.WithConfigOverride("train.allowed-targets", []string{"main", "integ/*"}))
 	_ = frPrepareTarget(t, h, "main")
@@ -152,6 +153,21 @@ func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 		t.Fatal("train.watch blocked in registration did not return after client cancellation")
 	}
 
+	subscriptionCursor := strconv.FormatInt(frStatus(t, h, "main").Cursor, 10)
+	session := mcpEventsConnect(t, h)
+	stream := mcpEventsOpen(t, session, mcp.EventsStreamOptions{
+		Name:      "train.event",
+		Arguments: map[string]any{"target": "main"},
+		Cursor:    &subscriptionCursor,
+	})
+	mcpEventsExpectActive(t, stream, subscriptionCursor, false)
+	endedBefore := mcpEventsLogCount(t, h, mcpEventsEndedLog)
+	if err := stream.Close(); err != nil {
+		t.Fatalf("closing event subscription: %v", err)
+	}
+	h.WaitIdle()
+	mcpEventsWaitLogAtLeast(t, h, mcpEventsEndedLog, endedBefore+1)
+
 	h.Eventually(testkit.HangTimeout, func() bool {
 		lines := cancelLogLines(t, h)
 		if len(lines) < baseline {
@@ -179,6 +195,7 @@ func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 	newLines := lines[baseline:]
 	var warnOrError []string
 	var canceledInfo []string
+	var subscriptionEndedInfo []string
 	for _, line := range newLines {
 		var record cancelLogRecord
 		if err := json.Unmarshal([]byte(line), &record); err != nil {
@@ -190,12 +207,18 @@ func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 		if record.Level == "INFO" && record.Module == "train" && record.Msg == "train request canceled by caller" {
 			canceledInfo = append(canceledInfo, line)
 		}
+		if record.Level == "INFO" && record.Msg == mcpEventsEndedLog {
+			subscriptionEndedInfo = append(subscriptionEndedInfo, line)
+		}
 	}
 	if len(warnOrError) != 0 {
 		t.Fatalf("canceled requests wrote %d WARN or ERROR log records:\n%s", len(warnOrError), strings.Join(warnOrError, "\n"))
 	}
 	if len(canceledInfo) == 0 {
 		t.Fatalf("canceled request did not log train request canceled by caller at INFO; log records:\n%s", strings.Join(newLines, "\n"))
+	}
+	if len(subscriptionEndedInfo) == 0 {
+		t.Fatalf("closed subscription did not log %q at INFO; log records:\n%s", mcpEventsEndedLog, strings.Join(newLines, "\n"))
 	}
 	for _, line := range canceledInfo {
 		var record cancelLogRecord

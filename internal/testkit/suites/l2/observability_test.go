@@ -1718,7 +1718,7 @@ func TestObservabilityEventsPageBudget(t *testing.T) {
 	}
 }
 
-// TestObservabilityEventsWithoutPush checks all retained events can be paginated through train.events without establishing a watch stream.
+// TestObservabilityEventsWithoutPush checks all retained events can be paginated through train.events while an idle events subscription is open.
 func TestObservabilityEventsWithoutPush(t *testing.T) {
 	h := obsStartHarness(t,
 		testkit.WithConfigOverride("train.poll-interval", "1000h"),
@@ -1738,6 +1738,13 @@ func TestObservabilityEventsWithoutPush(t *testing.T) {
 	h.Clock().Advance(30 * 24 * time.Hour)
 	obsRequireStatusCursor(t, h, "main", 4)
 
+	session := mcpEventsConnect(t, h)
+	stream := mcpEventsOpen(t, session, mcp.EventsStreamOptions{
+		Name:      "train.event",
+		Arguments: map[string]any{"target": "main"},
+	})
+	active := mcpEventsExpectActive(t, stream, "4", false)
+
 	var collected []testkit.Event
 	since := int64(0)
 	for {
@@ -1753,6 +1760,12 @@ func TestObservabilityEventsWithoutPush(t *testing.T) {
 		if len(collected) > 20 {
 			t.Fatalf("train.events pagination did not terminate: %s", body)
 		}
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("closing idle subscription: %v", err)
+	}
+	if active.SubscriptionID == "" {
+		t.Error("idle subscription has an empty subscription id")
 	}
 	dbEvents := obsDBEvents(t, h, "main")
 	if len(dbEvents) != 4 {

@@ -1,13 +1,19 @@
 package train
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -16,6 +22,7 @@ import (
 	speedhttp "github.com/vislake/speed/pkg/http"
 	speedlog "github.com/vislake/speed/pkg/log"
 	speedmcp "github.com/vislake/speed/pkg/mcp"
+	"github.com/vislake/speed/pkg/mcp/events"
 )
 
 const mcpDispatchTransportModuleName = "test.mcp-dispatch-transport"
@@ -89,7 +96,16 @@ func requireDispatchRefusalProblem(label string, problem mcpDispatchProblem) err
 	return nil
 }
 
+type mcpDispatchExercise func(ctx context.Context, baseURL string, httpClient *http.Client, session *mcpsdk.ClientSession) error
+
 func runMCPDispatchRefusal(t *testing.T, exercise func(context.Context, *mcpsdk.ClientSession) error) {
+	t.Helper()
+	runMCPDispatchAssembly(t, nil, nil, func(ctx context.Context, _ string, _ *http.Client, session *mcpsdk.ClientSession) error {
+		return exercise(ctx, session)
+	})
+}
+
+func runMCPDispatchAssembly(t *testing.T, extraResources []any, moduleInit func(context.Context, *core.Registry) error, exercise mcpDispatchExercise) {
 	t.Helper()
 	document, err := generateOpenAPIDocument()
 	if err != nil {
@@ -120,7 +136,18 @@ func runMCPDispatchRefusal(t *testing.T, exercise func(context.Context, *mcpsdk.
 		New: func(context.Context, *core.Registry) (any, error) { return transport, nil },
 	})
 	reg.Register(speedmcp.Module())
-	reg.Register(core.Module{Name: ModuleName, Resources: []any{spec}})
+	resources := append([]any{spec}, extraResources...)
+	reg.Register(core.Module{
+		Name:      ModuleName,
+		Resources: resources,
+		Requires:  []core.Requirement{{Token: (*events.Registry)(nil), Optional: true}},
+		Init: func(ctx context.Context, reg *core.Registry, _ any) error {
+			if moduleInit == nil {
+				return nil
+			}
+			return moduleInit(ctx, reg)
+		},
+	})
 	reg.Supply(reader, config.ModuleName)
 	logs := &toolsLogSink{}
 	reg.Supply(toolsCaptureLogger{logger: slog.New(slog.NewJSONHandler(logs, nil))}, speedlog.ModuleName)
@@ -144,13 +171,44 @@ func runMCPDispatchRefusal(t *testing.T, exercise func(context.Context, *mcpsdk.
 				return fmt.Errorf("connecting the SDK client: %w", err)
 			}
 			defer func() { _ = session.Close() }()
-			return exercise(ctx, session)
+			httpClient := server.Client()
+			httpClient.Timeout = testHangTimeout
+			return exercise(ctx, server.URL, httpClient, session)
 		},
 	})
 	if err != nil {
 		t.Fatalf("running the speed MCP assembly: %v", err)
 	}
 }
+
+type mcpEventStandInSource struct {
+	opened atomic.Int32
+}
+
+var _ events.Source = (*mcpEventStandInSource)(nil)
+
+func (s *mcpEventStandInSource) Open(context.Context, events.Caller, json.RawMessage) (events.Stream, error) {
+	s.opened.Add(1)
+	return &mcpEventStandInStream{}, nil
+}
+
+type mcpEventStandInStream struct{}
+
+var _ events.Stream = (*mcpEventStandInStream)(nil)
+
+func (*mcpEventStandInStream) Latest(context.Context) (string, error) { return "0", nil }
+
+func (*mcpEventStandInStream) Read(context.Context, string, time.Time) (events.Page, error) {
+	return events.Page{}, events.ErrEnded
+}
+
+func (*mcpEventStandInStream) Changed() <-chan struct{} {
+	closed := make(chan struct{})
+	close(closed)
+	return closed
+}
+
+func (*mcpEventStandInStream) Close() {}
 
 // TestMCPDispatchRefusalReturns503Problem checks a replayed tool call whose dispatch is refused returns the speed mcp 503 problem document.
 func TestMCPDispatchRefusalReturns503Problem(t *testing.T) {
@@ -164,4 +222,75 @@ func TestMCPDispatchRefusalReturns503Problem(t *testing.T) {
 		}
 		return requireDispatchRefusalProblem("train.config", problem)
 	})
+}
+
+// TestMCPEventStreamGuardDispatchRefusalIsError checks an events/stream request whose Guard replay is refused returns JSON-RPC -32603 and never opens the source.
+func TestMCPEventStreamGuardDispatchRefusalIsError(t *testing.T) {
+	source := &mcpEventStandInSource{}
+	runMCPDispatchAssembly(t,
+		[]any{trainEventType},
+		func(_ context.Context, reg *core.Registry) error {
+			registry, err := core.Resolve[events.Registry](reg)
+			if err != nil {
+				return fmt.Errorf("resolving the events registry: %w", err)
+			}
+			if registry == nil {
+				return errors.New("events registry is nil")
+			}
+			if err := registry.Register("train.event", source); err != nil {
+				return fmt.Errorf("registering the train.event source: %w", err)
+			}
+			return nil
+		},
+		func(ctx context.Context, baseURL string, httpClient *http.Client, _ *mcpsdk.ClientSession) error {
+			body := `{"jsonrpc":"2.0","id":"events-1","method":"events/stream","params":{"name":"train.event","arguments":{"target":"main"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/events":{}}},"io.modelcontextprotocol/clientInfo":{"name":"merge-train-testkit","version":"0.1.0"}}}}`
+			request, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/mcp/train", strings.NewReader(body))
+			if err != nil {
+				return fmt.Errorf("building events/stream request: %w", err)
+			}
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Accept", "application/json, text/event-stream")
+			request.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+			request.Header.Set("Mcp-Method", "events/stream")
+			request.Header.Set("Mcp-Name", "train.event")
+			response, err := httpClient.Do(request)
+			if err != nil {
+				return fmt.Errorf("posting events/stream request: %w", err)
+			}
+			defer func() { _ = response.Body.Close() }()
+			raw, err := io.ReadAll(response.Body)
+			if err != nil {
+				return fmt.Errorf("reading events/stream refusal: %w", err)
+			}
+			if response.StatusCode != http.StatusOK {
+				return fmt.Errorf("events/stream refusal status = %d, want 200: %s", response.StatusCode, raw)
+			}
+			if contentType := response.Header.Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
+				return fmt.Errorf("events/stream refusal Content-Type = %q, want application/json", contentType)
+			}
+			if bytes.Contains(raw, []byte("data:")) || bytes.Contains(raw, []byte("text/event-stream")) {
+				return fmt.Errorf("events/stream refusal carried SSE bytes: %s", raw)
+			}
+			var envelope struct {
+				JSONRPC string `json:"jsonrpc"`
+				ID      string `json:"id"`
+				Error   *struct {
+					Code    int64  `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(raw, &envelope); err != nil {
+				return fmt.Errorf("decoding events/stream refusal %q: %w", raw, err)
+			}
+			if envelope.JSONRPC != "2.0" || envelope.ID != "events-1" {
+				return fmt.Errorf("events/stream refusal envelope = jsonrpc %q id %q, want 2.0 and events-1", envelope.JSONRPC, envelope.ID)
+			}
+			if envelope.Error == nil || envelope.Error.Code != -32603 {
+				return fmt.Errorf("events/stream refusal = %+v, want JSON-RPC error -32603", envelope.Error)
+			}
+			if opened := source.opened.Load(); opened != 0 {
+				return fmt.Errorf("stand-in event source Open was called %d times, want 0", opened)
+			}
+			return nil
+		})
 }

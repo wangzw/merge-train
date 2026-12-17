@@ -947,35 +947,46 @@ func TestEntryEquivalenceProblemDocuments(t *testing.T) {
 	}
 }
 
-// TestEntryEquivalenceWatchStream checks HTTP SSE watch frames arrive in order and the stream ends with EOF.
+// TestEntryEquivalenceWatchStream checks HTTP SSE watch and events/stream deliver the same events in order and both end after target removal.
 func TestEntryEquivalenceWatchStream(t *testing.T) {
 	h := entryEquivalenceHarness(t)
 
 	if code, _, body := entryEquivalenceRequest(t, h, http.MethodGet, "/api/v1/trains/main/status", "", ""); code != http.StatusOK {
 		t.Fatalf("initial GET train.status status = %d, body=%s", code, body)
 	}
+	session := entryEquivalenceConnect(t, h)
 	sse := entryEquivalenceOpenSSE(t, h, "/api/v1/trains/main/watch")
+	stream := mcpEventsOpen(t, session, mcp.EventsStreamOptions{
+		Name:      "train.event",
+		Arguments: map[string]any{"target": "main"},
+	})
 
-	nextFrame := func(wantType string) map[string]any {
+	nextFrame := func(wantType string) (map[string]any, []byte) {
 		t.Helper()
 		frame := sse.next(t)
 		if frame.Event != "message" {
 			t.Errorf("SSE event name = %q, want message", frame.Event)
 		}
-		payload := entryEquivalenceDecode(t, []byte(frame.Data), "SSE event data")
+		raw := []byte(frame.Data)
+		payload := entryEquivalenceDecode(t, raw, "SSE event data")
 		if payload["type"] != wantType {
 			t.Errorf("SSE event type = %v, want %q", payload["type"], wantType)
 		}
 		if payload["target"] != "main" {
 			t.Errorf("SSE event target = %v, want main", payload["target"])
 		}
-		return payload
+		return payload, raw
 	}
 
-	ready := nextFrame("ready")
-	if ready["cursor"] != json.Number("0") {
-		t.Errorf("ready cursor = %v, want 0", ready["cursor"])
+	ready, _ := nextFrame("ready")
+	readyCursor, ok := ready["cursor"].(json.Number)
+	if !ok {
+		t.Fatalf("ready cursor = %#v, want number", ready["cursor"])
 	}
+	if _, err := readyCursor.Int64(); err != nil {
+		t.Fatalf("ready cursor %q is not an integer: %v", readyCursor, err)
+	}
+	mcpEventsExpectActive(t, stream, readyCursor.String(), false)
 	if ready["observed_at"] != entryEquivalenceClockStart.Format(time.RFC3339Nano) {
 		t.Errorf("ready observed_at = %v, want %v", ready["observed_at"], entryEquivalenceClockStart.Format(time.RFC3339))
 	}
@@ -990,7 +1001,7 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 	}
 
 	for _, wantType := range []string{"target_paused", "target_resumed"} {
-		payload := nextFrame(wantType)
+		payload, watchRaw := nextFrame(wantType)
 		if payload["schema_version"] != json.Number("1") {
 			t.Errorf("%s schema_version = %v, want 1", wantType, payload["schema_version"])
 		}
@@ -999,6 +1010,13 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 		}
 		if wantType == "target_resumed" && (payload["reason"] != "done" || payload["requested_by"] != "ops") {
 			t.Errorf("target_resumed payload = %v", payload)
+		}
+		eventFrame := mcpEventsRequireEventFrame(t, stream)
+		if eventFrame.Event.Name != "train.event" {
+			t.Errorf("%s events/stream name = %q, want train.event", wantType, eventFrame.Event.Name)
+		}
+		if got, want := entryEquivalenceCanonical(t, eventFrame.Event.Data, "events/stream "+wantType), entryEquivalenceCanonical(t, watchRaw, "HTTP watch "+wantType); got != want {
+			t.Errorf("%s events/stream payload = %s, HTTP watch payload = %s", wantType, got, want)
 		}
 	}
 
@@ -1012,7 +1030,7 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 		t.Errorf("sync problem type = %v, want urn:merge-train:not-found", syncProblem["type"])
 	}
 
-	missing := nextFrame("target_missing")
+	missing, missingRaw := nextFrame("target_missing")
 	if missing["last_head"] != mainHead {
 		t.Errorf("target_missing last_head = %v, want %s", missing["last_head"], mainHead)
 	}
@@ -1020,4 +1038,121 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 		t.Errorf("target_missing voided_segments = %v, want empty array", missing["voided_segments"])
 	}
 	sse.expectEnd(t)
+
+	missingFrame := mcpEventsRequireEventFrame(t, stream)
+	missingPayload := mcpEventsDecodePayload(t, missingFrame, "events/stream target_missing")
+	if missingPayload["type"] != "target_missing" {
+		t.Errorf("events/stream target_missing type = %v, want target_missing", missingPayload["type"])
+	}
+	if got, want := entryEquivalenceCanonical(t, missingFrame.Event.Data, "events/stream target_missing"), entryEquivalenceCanonical(t, missingRaw, "HTTP watch target_missing"); got != want {
+		t.Errorf("events/stream target_missing payload = %s, HTTP watch = %s", got, want)
+	}
+	terminated := mcpEventsNext(t, stream)
+	if terminated.Kind != mcp.EventFrameTerminated || terminated.Error == nil {
+		t.Fatalf("frame after target_missing event = %+v, want terminated frame", terminated)
+	}
+	if terminated.Error.Code != -32023 {
+		t.Errorf("terminated error code = %d, want -32023", terminated.Error.Code)
+	}
+	result := mcpEventsNext(t, stream)
+	if result.Kind != mcp.EventFrameResult || result.Result == nil {
+		t.Fatalf("frame after terminated = %+v, want final result", result)
+	}
+	if result.Result.ResultType != "complete" {
+		t.Errorf("final result type = %q, want complete", result.Result.ResultType)
+	}
+	mcpEventsExpectEOF(t, stream)
+}
+
+// TestEntryEquivalenceEmptyResultsAcrossSubscriptions checks two concurrent subscriptions both receive target_missing, terminated and an empty final result without mixing frames.
+func TestEntryEquivalenceEmptyResultsAcrossSubscriptions(t *testing.T) {
+	h := entryEquivalenceHarness(t)
+	if code, _, body := entryEquivalenceRequest(t, h, http.MethodGet, "/api/v1/trains/main/status", "", ""); code != http.StatusOK {
+		t.Fatalf("initial GET train.status status = %d, body=%s", code, body)
+	}
+	session := entryEquivalenceConnect(t, h)
+	streamA := mcpEventsOpen(t, session, mcp.EventsStreamOptions{
+		Name:      "train.event",
+		Arguments: map[string]any{"target": "main"},
+	})
+	streamB := mcpEventsOpen(t, session, mcp.EventsStreamOptions{
+		Name:      "train.event",
+		Arguments: map[string]any{"target": "main"},
+	})
+	activeA := mcpEventsExpectActive(t, streamA, "0", false)
+	activeB := mcpEventsExpectActive(t, streamB, "0", false)
+	if activeA.SubscriptionID == activeB.SubscriptionID {
+		t.Fatalf("two subscriptions share subscription id %q", activeA.SubscriptionID)
+	}
+
+	mainHead := h.Repo().Head("main")
+	h.Repo().DeleteBranch("main")
+	code, _, syncBody := entryEquivalenceRequest(t, h, http.MethodPost, "/api/v1/trains/main/sync", "", "")
+	if code != http.StatusNotFound {
+		t.Fatalf("sync after deleting main status = %d, want 404, body=%s", code, syncBody)
+	}
+	if syncProblem := entryEquivalenceDecode(t, syncBody, "sync problem"); syncProblem["type"] != "urn:merge-train:not-found" {
+		t.Errorf("sync problem type = %v, want urn:merge-train:not-found", syncProblem["type"])
+	}
+
+	readMissing := func(label string, stream *mcp.EventStream, wantSubscription string) {
+		t.Helper()
+		frame := mcpEventsRequireEventFrame(t, stream)
+		if frame.SubscriptionID != wantSubscription {
+			t.Errorf("%s target_missing subscription id = %q, want %q", label, frame.SubscriptionID, wantSubscription)
+		}
+		payload := mcpEventsDecodePayload(t, frame, label+" target_missing")
+		if payload["type"] != "target_missing" {
+			t.Errorf("%s event type = %v, want target_missing", label, payload["type"])
+		}
+		if payload["last_head"] != mainHead {
+			t.Errorf("%s target_missing last_head = %v, want %s", label, payload["last_head"], mainHead)
+		}
+		if voided, ok := payload["voided_segments"].([]any); !ok || len(voided) != 0 {
+			t.Errorf("%s target_missing voided_segments = %v, want empty array", label, payload["voided_segments"])
+		}
+	}
+	readMissing("first", streamA, activeA.SubscriptionID)
+	readMissing("second", streamB, activeB.SubscriptionID)
+
+	readTerminated := func(label string, stream *mcp.EventStream, wantSubscription string) {
+		t.Helper()
+		frame := mcpEventsNext(t, stream)
+		if frame.Kind != mcp.EventFrameTerminated || frame.Error == nil {
+			t.Fatalf("%s frame after target_missing = %+v, want terminated frame", label, frame)
+		}
+		if frame.SubscriptionID != wantSubscription {
+			t.Errorf("%s terminated subscription id = %q, want %q", label, frame.SubscriptionID, wantSubscription)
+		}
+		if frame.Error.Code != -32023 {
+			t.Errorf("%s terminated error code = %d, want -32023", label, frame.Error.Code)
+		}
+	}
+	readTerminated("first", streamA, activeA.SubscriptionID)
+	readTerminated("second", streamB, activeB.SubscriptionID)
+
+	readResult := func(label string, stream *mcp.EventStream, wantSubscription string) {
+		t.Helper()
+		frame := mcpEventsNext(t, stream)
+		if frame.Kind != mcp.EventFrameResult || frame.Result == nil {
+			t.Fatalf("%s frame after terminated = %+v, want final result", label, frame)
+		}
+		if frame.SubscriptionID != wantSubscription {
+			t.Errorf("%s result subscription id = %q, want %q", label, frame.SubscriptionID, wantSubscription)
+		}
+		if frame.Result.ResultType != "complete" {
+			t.Errorf("%s final result type = %q, want complete", label, frame.Result.ResultType)
+		}
+		envelope := entryEquivalenceDecode(t, frame.Raw, label+" final result frame")
+		resultObject, _ := envelope["result"].(map[string]any)
+		if _, present := resultObject["events"]; present {
+			t.Errorf("%s final result carries events: %s", label, frame.Raw)
+		}
+		if len(resultObject) != 2 {
+			t.Errorf("%s final result fields = %v, want only resultType and _meta", label, resultObject)
+		}
+		mcpEventsExpectEOF(t, stream)
+	}
+	readResult("first", streamA, activeA.SubscriptionID)
+	readResult("second", streamB, activeB.SubscriptionID)
 }

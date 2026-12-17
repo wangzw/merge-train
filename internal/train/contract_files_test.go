@@ -315,6 +315,12 @@ func TestContractFilesOpenAPI(t *testing.T) {
 		}
 	}
 
+	if watch := contractFileOperationByID(t, document, "train.watch"); watch != nil {
+		if _, exported := watch["x-speed-mcp"]; exported {
+			t.Errorf("train.watch carries x-speed-mcp, want no MCP export")
+		}
+	}
+
 	bodyFields := map[string]struct {
 		properties []string
 		required   []string

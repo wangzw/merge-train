@@ -212,6 +212,152 @@ func TestContractManifestMatchesToolsList(t *testing.T) {
 	}
 }
 
+// TestContractManifestEventsList checks events/list declares train.event with the documented argument and payload schemas.
+func TestContractManifestEventsList(t *testing.T) {
+	const wantInputSchema = `{
+  "type": "object",
+  "properties": {
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target branch name; a slash is written as ~ in the path."
+    },
+    "segment_id": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Only events whose own segment_id equals this value; target-level events are excluded."
+    },
+    "types": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "segment_accepted", "segment_retry_requested", "run_started",
+          "run_finished", "segment_failed", "segment_passed",
+          "segment_voided", "segment_landed", "target_breakage_opened",
+          "target_breakage_closed", "target_paused", "target_resumed",
+          "target_changed_externally", "target_missing"
+        ]
+      },
+      "description": "Only these event types; absent means every type."
+    }
+  },
+  "required": ["target"],
+  "additionalProperties": false
+}`
+	wantEventTypes := []string{
+		"segment_accepted", "segment_retry_requested", "run_started",
+		"run_finished", "segment_failed", "segment_passed",
+		"segment_voided", "segment_landed", "target_breakage_opened",
+		"target_breakage_closed", "target_paused", "target_resumed",
+		"target_changed_externally", "target_missing",
+	}
+	wantRequired := []string{"id", "type", "at", "target", "schema_version"}
+
+	h := entryEquivalenceHarness(t)
+	session := entryEquivalenceConnect(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
+	defer cancel()
+	result, err := session.ListEvents(ctx)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	if result == nil {
+		t.Fatal("ListEvents returned no result")
+	}
+	if result.ResultType != "complete" {
+		t.Errorf("events/list resultType = %q, want complete", result.ResultType)
+	}
+	if result.NextCursor != "" {
+		t.Errorf("events/list nextCursor = %q, want absent", result.NextCursor)
+	}
+	rawResult := contractManifestDecodeObject(t, result.Raw, "events/list result")
+	if _, present := rawResult["nextCursor"]; present {
+		t.Errorf("events/list result carries nextCursor: %s", result.Raw)
+	}
+	if len(result.Events) != 1 {
+		t.Fatalf("events/list returned %d event types, want 1: %+v", len(result.Events), result.Events)
+	}
+	event := result.Events[0]
+	if event.Name != "train.event" {
+		t.Errorf("event type name = %q, want train.event", event.Name)
+	}
+	if event.Title != "Train event" {
+		t.Errorf("event type title = %q, want Train event", event.Title)
+	}
+	if strings.TrimSpace(event.Description) == "" {
+		t.Error("event type description is empty")
+	}
+	if len(event.Delivery) != 1 || event.Delivery[0] != "push" {
+		t.Errorf("event type delivery = %v, want [push]", event.Delivery)
+	}
+	if got, want := contractManifestCanonical(t, event.InputSchema, "train.event input schema"), contractManifestCanonical(t, []byte(wantInputSchema), "expected train.event input schema"); got != want {
+		t.Errorf("train.event inputSchema = %s, want %s", got, want)
+	}
+
+	payloadSchema := contractManifestDecodeObject(t, event.PayloadSchema, "train.event payload schema")
+	if payloadSchema["type"] != "object" {
+		t.Errorf("payload schema root type = %v, want object", payloadSchema["type"])
+	}
+	properties, ok := payloadSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload schema properties = %#v, want object", payloadSchema["properties"])
+	}
+	required, ok := payloadSchema["required"].([]any)
+	if !ok {
+		t.Fatalf("payload schema required = %#v, want array", payloadSchema["required"])
+	}
+	requiredSet := make(map[string]bool, len(required))
+	for _, rawName := range required {
+		name, ok := rawName.(string)
+		if !ok {
+			t.Fatalf("payload schema required item = %#v, want string", rawName)
+		}
+		requiredSet[name] = true
+	}
+	for _, field := range wantRequired {
+		if !requiredSet[field] {
+			t.Errorf("payload schema required lacks %q: %v", field, required)
+		}
+	}
+	if requiredSet["details_omitted"] {
+		t.Errorf("payload schema requires details_omitted, want optional")
+	}
+	details, ok := properties["details_omitted"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload schema properties.details_omitted = %#v, want object", properties["details_omitted"])
+	}
+	if details["type"] != "boolean" {
+		t.Errorf("payload schema details_omitted type = %v, want boolean", details["type"])
+	}
+	typeProperty, ok := properties["type"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload schema properties.type = %#v, want object", properties["type"])
+	}
+	typeEnum, ok := typeProperty["enum"].([]any)
+	if !ok {
+		t.Fatalf("payload schema type enum = %#v, want array", typeProperty["enum"])
+	}
+	if len(typeEnum) != len(wantEventTypes) {
+		t.Errorf("payload schema type enum has %d values, want %d: %v", len(typeEnum), len(wantEventTypes), typeEnum)
+	} else {
+		for i, want := range wantEventTypes {
+			if got, ok := typeEnum[i].(string); !ok || got != want {
+				t.Errorf("payload schema type enum[%d] = %#v, want %q", i, typeEnum[i], want)
+			}
+		}
+	}
+	schemaVersion, ok := properties["schema_version"].(map[string]any)
+	if !ok {
+		t.Fatalf("payload schema properties.schema_version = %#v, want object", properties["schema_version"])
+	}
+	if schemaVersion["type"] != "integer" {
+		t.Errorf("payload schema schema_version type = %v, want integer", schemaVersion["type"])
+	}
+}
+
 // TestContractManifestOpenAPIMergesObserveFragment checks GET /openapi.json publishes the observe fragment alongside the train fragment.
 func TestContractManifestOpenAPIMergesObserveFragment(t *testing.T) {
 	root := contractManifestModuleRoot(t)
