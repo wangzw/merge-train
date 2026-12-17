@@ -217,7 +217,7 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 		"FailureEvidence": {"checks", "diff_files", "diff_file_count", "attempts"},
 		"FailureCheck":    {"check", "app_id", "source", "run_id", "job", "tests", "conclusion", "state", "log_url", "target_url"},
 		"Event":           {"id", "type", "at", "target", "schema_version", "segment_id", "kind", "branch", "base", "head", "tag", "requested_by", "reason", "reason_detail", "by", "next_base", "voided_segments", "run_ids", "run_id", "run_url", "trigger", "started_at", "ended_at", "verdict", "conclusion", "failed_jobs", "failed_tests", "failure", "accepted_failure", "landed_at", "duration_seconds", "since", "closed_at", "failing", "last_passed", "fixed_by", "previous_head", "new_head", "last_head"},
-		"SubmitResponse":  {"segment_id", "state", "position", "voided_segments", "cursor"},
+		"SubmitResponse":  {"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"},
 		"CancelResponse":  {"voided_segments", "next_base", "cursor"},
 		"RetryResponse":   {"state", "cursor"},
 		"AcceptResponse":  {"state", "cursor"},
@@ -266,6 +266,23 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 			if !strings.Contains(description, needle) {
 				t.Errorf("component schema %q tag description = %q, want it to mention %q", schemaName, description, needle)
 			}
+		}
+	}
+
+	statusComponent := openAPIComponentSchema(t, document, "StatusResponse")
+	statusProperties, _ := statusComponent["properties"].(map[string]any)
+	observedAtSchema, _ := statusProperties["observed_at"].(map[string]any)
+	observedAtDescription, _ := observedAtSchema["description"].(string)
+	for _, needle := range []string{
+		"the target head in the snapshot was last recorded from GitHub",
+		"updated by the periodic tick, sync or landing",
+		"submit validation also reads GitHub but does not update it",
+		"not the time of this query",
+		"earlier than this call",
+		"accepted_at of a segment in the same response",
+	} {
+		if !strings.Contains(observedAtDescription, needle) {
+			t.Errorf("StatusResponse.observed_at description = %q, want it to mention %q", observedAtDescription, needle)
 		}
 	}
 
@@ -439,6 +456,24 @@ func TestOpenAPISubmitResponseStateEnum(t *testing.T) {
 		t.Fatalf("decoding train.json: %v", err)
 	}
 	component := openAPIComponentSchema(t, document, "SubmitResponse")
+	required := stringSlice(component["required"])
+	positionIndex := slices.Index(required, "position")
+	if positionIndex < 0 || !slices.Contains(required, "accepted_at") {
+		t.Errorf("SubmitResponse required = %v, want position and accepted_at", required)
+	} else if acceptedIndex := slices.Index(required, "accepted_at"); acceptedIndex != positionIndex+1 {
+		t.Errorf("SubmitResponse required = %v, want accepted_at immediately after position", required)
+	}
+	properties, _ := component["properties"].(map[string]any)
+	acceptedAtSchema, ok := properties["accepted_at"].(map[string]any)
+	if !ok {
+		t.Fatalf("SubmitResponse has no accepted_at property: %#v", properties)
+	}
+	if acceptedAtSchema["format"] != "date-time" || acceptedAtSchema["type"] != "string" {
+		t.Errorf("SubmitResponse.accepted_at schema = %#v, want date-time string", acceptedAtSchema)
+	}
+	if got := acceptedAtSchema["description"]; got != "When the segment was accepted, in UTC." {
+		t.Errorf("SubmitResponse.accepted_at description = %#v, want the train.status accepted_at description", got)
+	}
 	resolved := resolveJSONSchema(t, component)
 	states := []string{"accepted", "checking", "passed", "failed"}
 	for _, state := range states {
@@ -446,6 +481,7 @@ func TestOpenAPISubmitResponseStateEnum(t *testing.T) {
 			"segment_id":      float64(1),
 			"state":           state,
 			"position":        float64(1),
+			"accepted_at":     "2026-12-14T09:00:00Z",
 			"voided_segments": []any{},
 			"cursor":          float64(2),
 		}
@@ -457,6 +493,7 @@ func TestOpenAPISubmitResponseStateEnum(t *testing.T) {
 		"segment_id":      float64(1),
 		"state":           "voided",
 		"position":        float64(1),
+		"accepted_at":     "2026-12-14T09:00:00Z",
 		"voided_segments": []any{},
 		"cursor":          float64(2),
 	}

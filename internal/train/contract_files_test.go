@@ -420,7 +420,7 @@ func TestContractFilesOpenAPI(t *testing.T) {
 		"FailureEvidence": {"checks", "diff_files", "diff_file_count", "attempts"},
 		"FailureCheck":    {"check", "app_id", "source", "run_id", "job", "tests", "conclusion", "state", "log_url", "target_url"},
 		"Event":           {"id", "type", "at", "target", "schema_version", "segment_id", "kind", "branch", "base", "head", "tag", "requested_by", "reason", "reason_detail", "by", "next_base", "voided_segments", "run_ids", "run_id", "run_url", "trigger", "started_at", "ended_at", "verdict", "conclusion", "failed_jobs", "failed_tests", "failure", "accepted_failure", "landed_at", "duration_seconds", "since", "closed_at", "failing", "last_passed", "fixed_by", "previous_head", "new_head", "last_head"},
-		"SubmitResponse":  {"segment_id", "state", "position", "voided_segments", "cursor"},
+		"SubmitResponse":  {"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"},
 		"CancelResponse":  {"voided_segments", "next_base", "cursor"},
 		"RetryResponse":   {"state", "cursor"},
 		"AcceptResponse":  {"state", "cursor"},
@@ -541,7 +541,7 @@ func TestMCPManifestMatchesOperations(t *testing.T) {
 		"train.submit": {
 			http.MethodPost, pathSubmit, false, true, true,
 			[]string{"body"}, []string{"body"},
-			[]string{"segment_id", "state", "position", "voided_segments", "cursor"}, false,
+			[]string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"}, false,
 		},
 		"train.cancel": {
 			http.MethodPost, pathCancel, false, true, false,

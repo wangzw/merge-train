@@ -144,6 +144,20 @@ func TestSpecOperationDescriptions(t *testing.T) {
 	if !strings.Contains(accept.Description, "no GitHub action") {
 		t.Errorf("train.accept description does not state that it triggers no GitHub action: %q", accept.Description)
 	}
+	descriptionNeedles := map[string][]string{
+		"train.status": {"the target head in the snapshot was last recorded from GitHub", "updated by the periodic tick, sync or landing", "submit validation also reads GitHub but does not update it", "not the time of this query", "earlier than this call", "accepted_at of a segment in the same response"},
+		"train.retry":  {"rerun passes", "lands as usual", "train.accept is not needed"},
+		"train.accept": {"decides to land with this failure", "requiring a passing run", "intermittent failure"},
+		"train.report": {"end while their segment is still in checking", "ends after its segment is decided is not counted", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
+	}
+	for id, needles := range descriptionNeedles {
+		description := operationDescriptor(t, trainOperations, id).Description
+		for _, needle := range needles {
+			if !strings.Contains(description, needle) {
+				t.Errorf("%s description lacks %q: %q", id, needle, description)
+			}
+		}
+	}
 	resume := operationDescriptor(t, trainOperations, "train.resume")
 	if strings.Contains(resume.Description, "reason or requested_by is missing") {
 		t.Errorf("train.resume description treats reason as required: %q", resume.Description)
@@ -202,7 +216,7 @@ func TestSpecRequestAndResponseFields(t *testing.T) {
 		{"StatusResponse", StatusResponse{}, []string{"target", "target_head", "next_base", "segments", "resources", "broken", "paused", "observed_at", "cursor"}},
 		{"SegmentStatus", SegmentStatus{}, []string{"segment_id", "kind", "branch", "base", "head", "state", "check_pr", "tag", "requested_by", "accepted_at", "blocked_by", "blocked_detail", "failure"}},
 		{"SubmitRequest", SubmitRequest{}, []string{"target", "branch", "head", "base", "tag", "requested_by", "mode", "reason"}},
-		{"SubmitResponse", SubmitResponse{}, []string{"segment_id", "state", "position", "voided_segments", "cursor"}},
+		{"SubmitResponse", SubmitResponse{}, []string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"}},
 		{"CancelRequest", CancelRequest{}, []string{"reason", "requested_by"}},
 		{"CancelResponse", CancelResponse{}, []string{"voided_segments", "next_base", "cursor"}},
 		{"RetryRequest", RetryRequest{}, []string{"requested_by"}},
@@ -265,6 +279,50 @@ func TestSpecRequestAndResponseFields(t *testing.T) {
 		slices.Sort(want)
 		if !slices.Equal(got, want) {
 			t.Errorf("%s %s tags = %v, want %v", expectation.name, expectation.tag, got, want)
+		}
+	}
+}
+
+// TestSpecAcceptedAtAndObservedAtFields checks SubmitResponse exposes accepted_at after position and StatusResponse describes observed_at.
+func TestSpecAcceptedAtAndObservedAtFields(t *testing.T) {
+	submitType := reflect.TypeOf(SubmitResponse{})
+	var ordered []string
+	for i := 0; i < submitType.NumField(); i++ {
+		field := submitType.Field(i)
+		ordered = append(ordered, strings.Split(field.Tag.Get("json"), ",")[0])
+	}
+	wantOrder := []string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"}
+	if !slices.Equal(ordered, wantOrder) {
+		t.Errorf("SubmitResponse JSON fields = %v, want %v", ordered, wantOrder)
+	}
+	acceptedAt, ok := submitType.FieldByName("AcceptedAt")
+	if !ok {
+		t.Fatalf("SubmitResponse has no AcceptedAt field")
+	}
+	if acceptedAt.Type != reflect.TypeOf(time.Time{}) {
+		t.Errorf("SubmitResponse.AcceptedAt type = %v, want time.Time", acceptedAt.Type)
+	}
+	if got := acceptedAt.Tag.Get("required"); got != "true" {
+		t.Errorf("SubmitResponse.AcceptedAt required tag = %q, want true", got)
+	}
+	if got := acceptedAt.Tag.Get("description"); got != "When the segment was accepted, in UTC." {
+		t.Errorf("SubmitResponse.AcceptedAt description = %q, want the train.status accepted_at description", got)
+	}
+	observedAt, ok := reflect.TypeOf(StatusResponse{}).FieldByName("ObservedAt")
+	if !ok {
+		t.Fatalf("StatusResponse has no ObservedAt field")
+	}
+	observedDescription := observedAt.Tag.Get("description")
+	for _, needle := range []string{
+		"the target head in the snapshot was last recorded from GitHub",
+		"updated by the periodic tick, sync or landing",
+		"submit validation also reads GitHub but does not update it",
+		"not the time of this query",
+		"earlier than this call",
+		"accepted_at of a segment in the same response",
+	} {
+		if !strings.Contains(observedDescription, needle) {
+			t.Errorf("StatusResponse.ObservedAt description = %q, want it to mention %q", observedDescription, needle)
 		}
 	}
 }

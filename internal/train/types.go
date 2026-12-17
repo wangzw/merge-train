@@ -28,8 +28,8 @@ type StatusResponse struct {
 	Broken *BreakageStatus `json:"broken" required:"true" nullable:"true" description:"Breakage state, or null when the target is healthy."`
 	// Paused is false when the target is not paused, otherwise an object with since and reason.
 	Paused PausedStatus `json:"paused" required:"true" description:"False when the target is not paused, otherwise an object with since and reason."`
-	// ObservedAt is the time of the last target head observation.
-	ObservedAt time.Time `json:"observed_at" required:"true" description:"Time of the last target head observation."`
+	// ObservedAt is the time the target head in the snapshot was last recorded from GitHub, updated by the periodic tick, sync or landing; submit validation also reads GitHub but does not update it. It is not the time of this query; it may be earlier than this call and earlier than accepted_at of a segment in the same response.
+	ObservedAt time.Time `json:"observed_at" required:"true" description:"Time the target head in the snapshot was last recorded from GitHub, updated by the periodic tick, sync or landing; submit validation also reads GitHub but does not update it. It is not the time of this query; it may be earlier than this call and earlier than accepted_at of a segment in the same response."`
 	// Cursor is the latest event cursor of the target.
 	Cursor int64 `json:"cursor" required:"true" description:"Latest event cursor of the target."`
 }
@@ -223,6 +223,8 @@ type SubmitResponse struct {
 	State string `json:"state" required:"true" enum:"accepted,checking,passed,failed" description:"Current state of the returned segment."`
 	// Position is the 1-based position among open segments.
 	Position int `json:"position" required:"true" description:"Position among open segments, starting at 1."`
+	// AcceptedAt is when the segment was accepted, in UTC.
+	AcceptedAt time.Time `json:"accepted_at" required:"true" description:"When the segment was accepted, in UTC."`
 	// VoidedSegments are the segments voided by an urgent insert; empty for a normal submission.
 	VoidedSegments []int64 `json:"voided_segments" required:"true" description:"Segments voided by an urgent insert; empty for a normal submission."`
 	// Cursor is the latest event cursor of the target.

@@ -342,6 +342,38 @@ func entryEquivalenceStatusDocument(t *testing.T, h *testkit.Harness, target str
 	return entryEquivalenceDecode(t, body, "train.status response")
 }
 
+func entryEquivalenceStatusSegmentAcceptedAt(t *testing.T, status map[string]any, segmentID int64) string {
+	t.Helper()
+	segments, ok := status["segments"].([]any)
+	if !ok {
+		t.Fatalf("train.status segments = %#v, want an array", status["segments"])
+	}
+	for _, raw := range segments {
+		segment, ok := raw.(map[string]any)
+		if !ok {
+			t.Fatalf("train.status segment = %#v, want an object", raw)
+		}
+		number, ok := segment["segment_id"].(json.Number)
+		if !ok {
+			t.Fatalf("train.status segment_id = %#v, want a number", segment["segment_id"])
+		}
+		id, err := number.Int64()
+		if err != nil {
+			t.Fatalf("decoding train.status segment_id %q: %v", number, err)
+		}
+		if id != segmentID {
+			continue
+		}
+		acceptedAt, ok := segment["accepted_at"].(string)
+		if !ok || acceptedAt == "" {
+			t.Fatalf("train.status segment %d accepted_at = %#v, want a timestamp", segmentID, segment["accepted_at"])
+		}
+		return acceptedAt
+	}
+	t.Fatalf("train.status lacks segment %d: %v", segmentID, status["segments"])
+	return ""
+}
+
 func entryEquivalenceWriteHTTP(t *testing.T, h *testkit.Harness, method, path string, payload map[string]any) []byte {
 	t.Helper()
 	encoded, err := json.Marshal(payload)
@@ -621,11 +653,102 @@ func TestEntryEquivalenceWriteOperationsMatch(t *testing.T) {
 		if position, _ := decoded["position"].(json.Number); position.String() != "1" {
 			t.Errorf("submit position = %v, want 1", decoded["position"])
 		}
+		acceptedAt, ok := decoded["accepted_at"].(string)
+		if !ok || acceptedAt == "" {
+			t.Fatalf("submit accepted_at = %v, want a timestamp", decoded["accepted_at"])
+		}
 		if voided, ok := decoded["voided_segments"].([]any); !ok || len(voided) != 0 {
 			t.Errorf("submit voided_segments = %v, want empty array", decoded["voided_segments"])
 		}
-		if id := frRequireIntField(t, decoded, "segment_id"); frDBState(t, hMCP, id) != "accepted" {
+		id := frRequireIntField(t, decoded, "segment_id")
+		if frDBState(t, hMCP, id) != "accepted" {
 			t.Errorf("MCP submit segment %d state = %q, want accepted", id, frDBState(t, hMCP, id))
+		}
+		if statusAccepted := entryEquivalenceStatusSegmentAcceptedAt(t, entryEquivalenceStatusDocument(t, hHTTP, "main"), id); statusAccepted != acceptedAt {
+			t.Errorf("HTTP submit accepted_at = %q, train.status accepted_at = %q", acceptedAt, statusAccepted)
+		}
+		if statusAccepted := entryEquivalenceStatusSegmentAcceptedAt(t, entryEquivalenceStatusDocument(t, hMCP, "main"), id); statusAccepted != acceptedAt {
+			t.Errorf("MCP submit accepted_at = %q, train.status accepted_at = %q", acceptedAt, statusAccepted)
+		}
+
+		hHTTP.Clock().Advance(time.Minute)
+		hMCP.Clock().Advance(time.Minute)
+		replayHTTPBody := entryEquivalenceWriteHTTP(t, hHTTP, http.MethodPost, "/api/v1/trains/submit", bodyHTTP)
+		replayResult, err := session.Call(ctx, "train.submit", map[string]any{"body": bodyMCP})
+		if err != nil {
+			t.Fatalf("MCP train.submit replay: %v", err)
+		}
+		entryEquivalenceRequireMCPMatchesHTTP(t, "train.submit replay", replayResult, replayHTTPBody)
+		replayDecoded := entryEquivalenceDecode(t, replayHTTPBody, "submit replay response")
+		if replayDecoded["accepted_at"] != acceptedAt {
+			t.Errorf("idempotent submit accepted_at = %v, want original %q", replayDecoded["accepted_at"], acceptedAt)
+		}
+	})
+
+	t.Run("train.submit urgent", func(t *testing.T) {
+		hHTTP, hMCP, session, ctx, cancel := entryEquivalenceWritePair(t)
+		defer cancel()
+
+		setup := func(h *testkit.Harness) (string, string) {
+			entryEquivalenceStatusDocument(t, h, "main")
+			base := h.Repo().Head("main")
+			worktree := h.Repo().Worktree("entry-urgent")
+			head := worktree.Commit("train/main/entry-urgent", map[string]string{"entry-urgent.txt": "urgent\n"})
+			worktree.Push("train/main/entry-urgent")
+			return base, head
+		}
+		baseHTTP, headHTTP := setup(hHTTP)
+		baseMCP, headMCP := setup(hMCP)
+		if baseHTTP != baseMCP || headHTTP != headMCP {
+			t.Fatalf("urgent submit fixtures differ: HTTP %s/%s, MCP %s/%s", baseHTTP, headHTTP, baseMCP, headMCP)
+		}
+		bodyHTTP := map[string]any{
+			"target": "main", "branch": "train/main/entry-urgent", "head": headHTTP, "base": baseHTTP,
+			"tag": "entry-equivalence-urgent", "requested_by": "session-a", "mode": "urgent", "reason": "urgent equivalence",
+		}
+		bodyMCP := map[string]any{
+			"target": "main", "branch": "train/main/entry-urgent", "head": headMCP, "base": baseMCP,
+			"tag": "entry-equivalence-urgent", "requested_by": "session-a", "mode": "urgent", "reason": "urgent equivalence",
+		}
+		httpBody := entryEquivalenceWriteHTTP(t, hHTTP, http.MethodPost, "/api/v1/trains/submit", bodyHTTP)
+		result, err := session.Call(ctx, "train.submit", map[string]any{"body": bodyMCP})
+		if err != nil {
+			t.Fatalf("MCP urgent train.submit: %v", err)
+		}
+		entryEquivalenceRequireMCPMatchesHTTP(t, "train.submit urgent", result, httpBody)
+		decoded := entryEquivalenceDecode(t, httpBody, "urgent submit response")
+		if decoded["state"] != "accepted" {
+			t.Errorf("urgent submit state = %v, want accepted", decoded["state"])
+		}
+		if position, _ := decoded["position"].(json.Number); position.String() != "1" {
+			t.Errorf("urgent submit position = %v, want 1", decoded["position"])
+		}
+		if voided, ok := decoded["voided_segments"].([]any); !ok || len(voided) != 0 {
+			t.Errorf("urgent submit voided_segments = %v, want empty array", decoded["voided_segments"])
+		}
+		acceptedAt, ok := decoded["accepted_at"].(string)
+		if !ok || acceptedAt == "" {
+			t.Fatalf("urgent submit accepted_at = %v, want a timestamp", decoded["accepted_at"])
+		}
+		id := frRequireIntField(t, decoded, "segment_id")
+		if statusAccepted := entryEquivalenceStatusSegmentAcceptedAt(t, entryEquivalenceStatusDocument(t, hHTTP, "main"), id); statusAccepted != acceptedAt {
+			t.Errorf("HTTP urgent submit accepted_at = %q, train.status accepted_at = %q", acceptedAt, statusAccepted)
+		}
+		if statusAccepted := entryEquivalenceStatusSegmentAcceptedAt(t, entryEquivalenceStatusDocument(t, hMCP, "main"), id); statusAccepted != acceptedAt {
+			t.Errorf("MCP urgent submit accepted_at = %q, train.status accepted_at = %q", acceptedAt, statusAccepted)
+		}
+
+		hHTTP.Clock().Advance(time.Minute)
+		hMCP.Clock().Advance(time.Minute)
+		replayHTTPBody := entryEquivalenceWriteHTTP(t, hHTTP, http.MethodPost, "/api/v1/trains/submit", bodyHTTP)
+		replayResult, err := session.Call(ctx, "train.submit", map[string]any{"body": bodyMCP})
+		if err != nil {
+			t.Fatalf("MCP urgent train.submit replay: %v", err)
+		}
+		entryEquivalenceRequireMCPMatchesHTTP(t, "train.submit urgent replay", replayResult, replayHTTPBody)
+		replayDecoded := entryEquivalenceDecode(t, replayHTTPBody, "urgent submit replay response")
+		if replayDecoded["accepted_at"] != acceptedAt {
+			t.Errorf("idempotent urgent submit accepted_at = %v, want original %q", replayDecoded["accepted_at"], acceptedAt)
 		}
 	})
 

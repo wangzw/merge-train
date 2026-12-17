@@ -498,6 +498,7 @@ func TestToolsGeneratedSchemasAcceptContractValues(t *testing.T) {
 			"segment_id":      float64(1),
 			"state":           state,
 			"position":        float64(1),
+			"accepted_at":     "2026-12-14T09:00:00Z",
 			"voided_segments": []any{},
 			"cursor":          float64(2),
 		}

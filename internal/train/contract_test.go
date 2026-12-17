@@ -97,9 +97,9 @@ func TestContractNewOperations(t *testing.T) {
 		},
 	}
 	descriptionNeedles := map[string][]string{
-		"train.retry":  {"rerun_failed_jobs", "GitHub"},
-		"train.accept": {"no GitHub action"},
-		"train.report": {"SQLite", "no GitHub call"},
+		"train.retry":  {"rerun_failed_jobs", "GitHub", "rerun passes", "lands as usual", "train.accept is not needed"},
+		"train.accept": {"no GitHub action", "decides to land with this failure", "requiring a passing run", "intermittent failure"},
+		"train.report": {"SQLite", "no GitHub call", "end while their segment is still in checking", "ends after its segment is decided is not counted", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
 		"train.sync":   {"GitHub", "30 seconds"},
 	}
 	for id, want := range expected {
@@ -163,6 +163,34 @@ func TestContractNewOperations(t *testing.T) {
 			if response.Status == http.StatusBadRequest && response.ProblemType != problemTypeInvalidRequest {
 				t.Errorf("%s 400 problem type = %q, want %q", id, response.ProblemType, problemTypeInvalidRequest)
 			}
+		}
+	}
+}
+
+// TestContractStatusObservedAtDescription checks train.status and StatusResponse explain when observed_at is recorded from GitHub and what does not update it.
+func TestContractStatusObservedAtDescription(t *testing.T) {
+	needles := []string{
+		"the target head in the snapshot was last recorded from GitHub",
+		"updated by the periodic tick, sync or landing",
+		"submit validation also reads GitHub but does not update it",
+		"not the time of this query",
+		"earlier than this call",
+		"accepted_at of a segment in the same response",
+	}
+	description := operationDescriptor(t, trainOperations, "train.status").Description
+	for _, needle := range needles {
+		if !strings.Contains(description, needle) {
+			t.Errorf("train.status description lacks %q: %q", needle, description)
+		}
+	}
+	observedAt, ok := reflect.TypeOf(StatusResponse{}).FieldByName("ObservedAt")
+	if !ok {
+		t.Fatal("StatusResponse has no ObservedAt field")
+	}
+	fieldDescription := observedAt.Tag.Get("description")
+	for _, needle := range needles {
+		if !strings.Contains(fieldDescription, needle) {
+			t.Errorf("StatusResponse.ObservedAt description lacks %q: %q", needle, fieldDescription)
 		}
 	}
 }

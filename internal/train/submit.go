@@ -182,6 +182,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				SegmentID:      seg.ID,
 				State:          seg.State,
 				Position:       openPosition(open, seg.ID),
+				AcceptedAt:     seg.AcceptedAt.UTC(),
 				VoidedSegments: []int64{},
 				Cursor:         target.LastCursor,
 			}, nil
@@ -319,6 +320,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				SegmentID:      seg.ID,
 				State:          "accepted",
 				Position:       openPosition(updatedOpen, seg.ID),
+				AcceptedAt:     seg.AcceptedAt.UTC(),
 				VoidedSegments: []int64{},
 			}
 			return nil
@@ -396,6 +398,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			SegmentID:      seg.ID,
 			State:          "accepted",
 			Position:       openPosition(updatedOpen, seg.ID),
+			AcceptedAt:     seg.AcceptedAt.UTC(),
 			VoidedSegments: voided,
 		}
 		return nil

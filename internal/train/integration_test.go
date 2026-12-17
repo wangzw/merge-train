@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -937,6 +938,98 @@ func (w *integrationWatchStream) close() {
 	}
 	if w.transport != nil {
 		w.transport.CloseIdleConnections()
+	}
+}
+
+// TestIntegrationSubmitAcceptedAt checks HTTP submit responses carry accepted_at matching train.status for normal, urgent and idempotent submissions.
+func TestIntegrationSubmitAcceptedAt(t *testing.T) {
+	fixture := newSubmitGitFixture(t)
+	head1 := fixture.CommitBranch(fixture.base, "train/main/1", "seg1")
+	urgentHead := fixture.CommitBranch(fixture.base, "train/main/urgent", "urgent")
+	project := fixture.CloneProject()
+	gh := newFakeGitHub()
+	gh.setBranch("main", fixture.base)
+	gh.setBranch("train/main/1", head1)
+	gh.setBranch("train/main/urgent", urgentHead)
+	cfg := supportTestConfig()
+	cfg.PollInterval = time.Hour
+	clk := newTestClock(time.Date(2026, 12, 14, 9, 0, 0, 123456789, time.UTC))
+	h := newIntegrationHarness(t, cfg, gh, clk, project)
+	h.get(t, "/api/v1/trains/main/status").expectStatus(t, http.StatusOK)
+
+	normalRequest := SubmitRequest{
+		Target:      "main",
+		Branch:      "train/main/1",
+		Head:        head1,
+		Base:        fixture.base,
+		RequestedBy: "dev",
+	}
+	wantNormal := clk.Now().Format(time.RFC3339Nano)
+	normalHTTP := h.postJSON(t, "/api/v1/trains/submit", normalRequest)
+	normalHTTP.expectStatus(t, http.StatusOK)
+	if keys := submitRawJSONKeys(t, normalHTTP.body); !slices.Equal(keys, submitResponseFieldOrder()) {
+		t.Errorf("normal submit response keys = %v, want %v", keys, submitResponseFieldOrder())
+	}
+	normalRaw, normalText := submitRawAcceptedAt(t, normalHTTP.body)
+	if normalText != wantNormal {
+		t.Errorf("normal submit accepted_at = %q, want %q", normalText, wantNormal)
+	}
+	var normalResponse SubmitResponse
+	normalHTTP.decodeJSON(t, &normalResponse)
+	normalStatus := h.get(t, "/api/v1/trains/main/status")
+	normalStatus.expectStatus(t, http.StatusOK)
+	if statusRaw := statusRawSegmentAcceptedAt(t, normalStatus.body, normalResponse.SegmentID); !bytes.Equal(normalRaw, statusRaw) {
+		t.Errorf("normal submit accepted_at = %s, status accepted_at = %s, want byte-for-byte equal", normalRaw, statusRaw)
+	}
+
+	clk.Advance(5 * time.Minute)
+	normalReplayHTTP := h.postJSON(t, "/api/v1/trains/submit", normalRequest)
+	normalReplayHTTP.expectStatus(t, http.StatusOK)
+	if keys := submitRawJSONKeys(t, normalReplayHTTP.body); !slices.Equal(keys, submitResponseFieldOrder()) {
+		t.Errorf("idempotent normal response keys = %v, want %v", keys, submitResponseFieldOrder())
+	}
+	normalReplayRaw, normalReplayText := submitRawAcceptedAt(t, normalReplayHTTP.body)
+	if normalReplayText != normalText || !bytes.Equal(normalReplayRaw, normalRaw) {
+		t.Errorf("idempotent normal accepted_at = %q (%s), want original %q (%s)", normalReplayText, normalReplayRaw, normalText, normalRaw)
+	}
+
+	clk.Advance(time.Minute)
+	urgentRequest := SubmitRequest{
+		Target:      "main",
+		Branch:      "train/main/urgent",
+		Head:        urgentHead,
+		Base:        fixture.base,
+		RequestedBy: "alice",
+		Mode:        "urgent",
+		Reason:      "hotfix must land first",
+	}
+	wantUrgent := clk.Now().Format(time.RFC3339Nano)
+	urgentHTTP := h.postJSON(t, "/api/v1/trains/submit", urgentRequest)
+	urgentHTTP.expectStatus(t, http.StatusOK)
+	if keys := submitRawJSONKeys(t, urgentHTTP.body); !slices.Equal(keys, submitResponseFieldOrder()) {
+		t.Errorf("urgent submit response keys = %v, want %v", keys, submitResponseFieldOrder())
+	}
+	urgentRaw, urgentText := submitRawAcceptedAt(t, urgentHTTP.body)
+	if urgentText != wantUrgent {
+		t.Errorf("urgent submit accepted_at = %q, want %q", urgentText, wantUrgent)
+	}
+	var urgentResponse SubmitResponse
+	urgentHTTP.decodeJSON(t, &urgentResponse)
+	urgentStatus := h.get(t, "/api/v1/trains/main/status")
+	urgentStatus.expectStatus(t, http.StatusOK)
+	if statusRaw := statusRawSegmentAcceptedAt(t, urgentStatus.body, urgentResponse.SegmentID); !bytes.Equal(urgentRaw, statusRaw) {
+		t.Errorf("urgent submit accepted_at = %s, status accepted_at = %s, want byte-for-byte equal", urgentRaw, statusRaw)
+	}
+
+	clk.Advance(time.Minute)
+	urgentReplayHTTP := h.postJSON(t, "/api/v1/trains/submit", urgentRequest)
+	urgentReplayHTTP.expectStatus(t, http.StatusOK)
+	if keys := submitRawJSONKeys(t, urgentReplayHTTP.body); !slices.Equal(keys, submitResponseFieldOrder()) {
+		t.Errorf("idempotent urgent response keys = %v, want %v", keys, submitResponseFieldOrder())
+	}
+	urgentReplayRaw, urgentReplayText := submitRawAcceptedAt(t, urgentReplayHTTP.body)
+	if urgentReplayText != urgentText || !bytes.Equal(urgentReplayRaw, urgentRaw) {
+		t.Errorf("idempotent urgent accepted_at = %q (%s), want original %q (%s)", urgentReplayText, urgentReplayRaw, urgentText, urgentRaw)
 	}
 }
 

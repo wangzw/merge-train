@@ -120,7 +120,7 @@ var (
 		http.MethodGet,
 		pathStatus,
 		"Read a target status snapshot",
-		"Returns the target head, next base, open segments with their blocked reasons, resources, breakage and pause state, observation time and event cursor. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets read only the SQLite snapshot. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error when GitHub fails, 503 rate-limited, or 500 for an unexpected internal error.",
+		"Returns the target head, next base, open segments with their blocked reasons, resources, breakage and pause state, observation time and event cursor. observed_at is the time the target head in the snapshot was last recorded from GitHub, updated by the periodic tick, sync or landing; submit validation also reads GitHub but does not update it. It is not the time of this query; it may be earlier than this call and earlier than accepted_at of a segment in the same response. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets read only the SQLite snapshot. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error when GitHub fails, 503 rate-limited, or 500 for an unexpected internal error.",
 		nil,
 		[]speedhttp.Response{
 			jsonSuccess("The target snapshot"),
@@ -180,7 +180,7 @@ var (
 		http.MethodPost,
 		pathRetry,
 		"Retry failed checks of a failed merge segment",
-		"Accepts a retry for a failed segment: moves it to checking, appends one segment_retry_requested event and queues rerun_failed_jobs pending actions for the affected workflow runs. GitHub rerun calls are performed asynchronously by the action executor. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, and 409 invalid-state when the segment is not failed, the target is paused, a normal segment runs under breakage, or the failure came only from commit statuses, or 500 for an unexpected internal error.",
+		"Accepts a retry for a failed segment: moves it to checking, appends one segment_retry_requested event and queues rerun_failed_jobs pending actions for the affected workflow runs. GitHub rerun calls are performed asynchronously by the action executor. After the rerun passes, the segment moves to passed and lands as usual; train.accept is not needed. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, and 409 invalid-state when the segment is not failed, the target is paused, a normal segment runs under breakage, or the failure came only from commit statuses, or 500 for an unexpected internal error.",
 		jsonBody("The required requested_by identifier."),
 		[]speedhttp.Response{
 			jsonSuccess("The segment state after accepting the retry and the latest cursor"),
@@ -199,7 +199,7 @@ var (
 		http.MethodPost,
 		pathAccept,
 		"Accept a failed merge segment's failure",
-		"Accepts the failure of a failed segment, moves it to passed, records the accepted failure and reason, and appends segment_passed with accepted_failure=true. It updates only SQLite and triggers no GitHub action or rerun. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment is not failed, or 500 for an unexpected internal error.",
+		"Accepts the failure of a failed segment, moves it to passed, records the accepted failure and reason, and appends segment_passed with accepted_failure=true. It updates only SQLite and triggers no GitHub action or rerun. Use it only when the caller decides to land with this failure instead of requiring a passing run, for example a registered intermittent failure. Returns 400 invalid-request for malformed input, 404 not-found when the segment does not exist, 409 invalid-state when the segment is not failed, or 500 for an unexpected internal error.",
 		jsonBody("The acceptance reason and the required requested_by identifier."),
 		[]speedhttp.Response{
 			jsonSuccess("The segment state after accepting the failure and the latest cursor"),
@@ -260,7 +260,7 @@ var (
 		http.MethodGet,
 		pathReport,
 		"Read target history and performance metrics",
-		"Returns landed and voided segment history, check statistics, first-pass and landing rates, breakages, retry and urgent-insert counts, fixed report histograms and per-check job timings for the requested window. The window defaults to the last 30 days; limit caps each list and has_more reports truncation while aggregates cover the full window. Reads only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid since or limit, 404 not-found when the target does not exist, and 500 for an unexpected internal error.",
+		"Returns landed and voided segment history, check statistics, first-pass and landing rates, breakages, retry and urgent-insert counts, fixed report histograms and per-check job timings for the requested window. checks counts workflow runs that end while their segment is still in checking; a run that ends after its segment is decided is not counted. performance.jobs counts each check when it completes, so completed checks in a still-running workflow appear only in performance.jobs. The window defaults to the last 30 days; limit caps each list and has_more reports truncation while aggregates cover the full window. Reads only SQLite and performs no GitHub call. Returns 400 invalid-request for a disallowed target or invalid since or limit, 404 not-found when the target does not exist, and 500 for an unexpected internal error.",
 		nil,
 		[]speedhttp.Response{
 			jsonSuccess("The target report for the window"),

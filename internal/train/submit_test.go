@@ -1,6 +1,7 @@
 package train
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -660,6 +662,244 @@ func TestSubmitBranchValidation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func submitRawJSONKeys(t *testing.T, raw []byte) []string {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		t.Fatalf("decoding JSON object start %s: %v", raw, err)
+	}
+	if delim, ok := token.(json.Delim); !ok || delim != '{' {
+		t.Fatalf("JSON %s starts with %v, want an object", raw, token)
+	}
+	var keys []string
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			t.Fatalf("decoding JSON key in %s: %v", raw, err)
+		}
+		key, ok := token.(string)
+		if !ok {
+			t.Fatalf("JSON key %v in %s is not a string", token, raw)
+		}
+		keys = append(keys, key)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			t.Fatalf("decoding JSON value for %q in %s: %v", key, raw, err)
+		}
+	}
+	return keys
+}
+
+func submitRawAcceptedAt(t *testing.T, raw []byte) (json.RawMessage, string) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("decoding submit response %s: %v", raw, err)
+	}
+	value, ok := fields["accepted_at"]
+	if !ok {
+		t.Fatalf("submit response %s lacks accepted_at", raw)
+	}
+	var text string
+	if err := json.Unmarshal(value, &text); err != nil {
+		t.Fatalf("decoding submit response accepted_at %s: %v", value, err)
+	}
+	return value, text
+}
+
+func statusRawSegmentAcceptedAt(t *testing.T, raw []byte, segmentID int64) json.RawMessage {
+	t.Helper()
+	var document struct {
+		Segments []map[string]json.RawMessage `json:"segments"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("decoding status response %s: %v", raw, err)
+	}
+	for _, segment := range document.Segments {
+		var id int64
+		if err := json.Unmarshal(segment["segment_id"], &id); err != nil {
+			t.Fatalf("decoding status segment_id %s: %v", segment["segment_id"], err)
+		}
+		if id != segmentID {
+			continue
+		}
+		value, ok := segment["accepted_at"]
+		if !ok {
+			t.Fatalf("status segment %d lacks accepted_at: %s", segmentID, raw)
+		}
+		return value
+	}
+	t.Fatalf("status response %s lacks segment %d", raw, segmentID)
+	return nil
+}
+
+func submitResponseFieldOrder() []string {
+	return []string{"segment_id", "state", "position", "accepted_at", "voided_segments", "cursor"}
+}
+
+// TestSubmitResponseAcceptedAt checks normal, urgent and idempotent responses return the acceptance time matching train.status.
+func TestSubmitResponseAcceptedAt(t *testing.T) {
+	t.Run("normal and idempotent", func(t *testing.T) {
+		fixture := newSubmitChainFixture(t)
+		gh := fixture.githubBranches()
+		svc, _, clk := newSubmitTestEnv(t, supportTestConfig(), gh, fixture.project)
+		submitRegisterTarget(t, svc, gh, "main", fixture.base)
+		clk.Advance(123456789 * time.Nanosecond)
+		wantAcceptedAt := clk.Now()
+		req := SubmitRequest{
+			Target:      "main",
+			Branch:      "train/main/1",
+			Head:        fixture.seg1,
+			Base:        fixture.base,
+			RequestedBy: "dev",
+		}
+		resp, err := svc.Submit(context.Background(), req)
+		if err != nil {
+			t.Fatalf("normal submit: %v", err)
+		}
+		rawResponse, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshalling normal submit response: %v", err)
+		}
+		if keys := submitRawJSONKeys(t, rawResponse); !slices.Equal(keys, submitResponseFieldOrder()) {
+			t.Errorf("normal submit response keys = %v, want %v", keys, submitResponseFieldOrder())
+		}
+		acceptedRaw, acceptedText := submitRawAcceptedAt(t, rawResponse)
+		if want := wantAcceptedAt.Format(time.RFC3339Nano); acceptedText != want {
+			t.Errorf("normal submit accepted_at = %q, want %q", acceptedText, want)
+		}
+		status, err := svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("status after normal submit: %v", err)
+		}
+		statusRaw, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshalling status response: %v", err)
+		}
+		if statusAccepted := statusRawSegmentAcceptedAt(t, statusRaw, resp.SegmentID); !bytes.Equal(acceptedRaw, statusAccepted) {
+			t.Errorf("normal submit accepted_at = %s, status accepted_at = %s, want byte-for-byte equal", acceptedRaw, statusAccepted)
+		}
+
+		clk.Advance(5 * time.Minute)
+		replay, err := svc.Submit(context.Background(), req)
+		if err != nil {
+			t.Fatalf("idempotent normal submit: %v", err)
+		}
+		rawReplay, err := json.Marshal(replay)
+		if err != nil {
+			t.Fatalf("marshalling idempotent submit response: %v", err)
+		}
+		if keys := submitRawJSONKeys(t, rawReplay); !slices.Equal(keys, submitResponseFieldOrder()) {
+			t.Errorf("idempotent submit response keys = %v, want %v", keys, submitResponseFieldOrder())
+		}
+		replayRaw, replayText := submitRawAcceptedAt(t, rawReplay)
+		if replayText != acceptedText {
+			t.Errorf("idempotent submit accepted_at = %q, want the original %q", replayText, acceptedText)
+		}
+		if !bytes.Equal(replayRaw, acceptedRaw) {
+			t.Errorf("idempotent submit accepted_at = %s, want %s", replayRaw, acceptedRaw)
+		}
+		status, err = svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("status after idempotent submit: %v", err)
+		}
+		statusRaw, err = json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshalling status after idempotent submit: %v", err)
+		}
+		if statusAccepted := statusRawSegmentAcceptedAt(t, statusRaw, resp.SegmentID); !bytes.Equal(acceptedRaw, statusAccepted) {
+			t.Errorf("idempotent status accepted_at = %s, submit accepted_at = %s, want byte-for-byte equal", statusAccepted, acceptedRaw)
+		}
+	})
+
+	t.Run("urgent and idempotent", func(t *testing.T) {
+		fixture := newSubmitChainFixture(t)
+		urgentHead := fixture.CommitBranch(fixture.seg1, "train/main/urgent", "urgent")
+		gh := fixture.githubBranches()
+		gh.setBranch("train/main/urgent", urgentHead)
+		svc, _, clk := newSubmitTestEnv(t, supportTestConfig(), gh, fixture.project)
+		submitRegisterTarget(t, svc, gh, "main", fixture.base)
+		if _, err := svc.Submit(context.Background(), SubmitRequest{
+			Target:      "main",
+			Branch:      "train/main/1",
+			Head:        fixture.seg1,
+			Base:        fixture.base,
+			RequestedBy: "dev",
+		}); err != nil {
+			t.Fatalf("seeding normal segment: %v", err)
+		}
+		clk.Advance(987654321 * time.Nanosecond)
+		wantAcceptedAt := clk.Now()
+		req := SubmitRequest{
+			Target:      "main",
+			Branch:      "train/main/urgent",
+			Head:        urgentHead,
+			Base:        fixture.base,
+			RequestedBy: "alice",
+			Mode:        "urgent",
+			Reason:      "hotfix must land first",
+		}
+		resp, err := svc.Submit(context.Background(), req)
+		if err != nil {
+			t.Fatalf("urgent submit: %v", err)
+		}
+		rawResponse, err := json.Marshal(resp)
+		if err != nil {
+			t.Fatalf("marshalling urgent submit response: %v", err)
+		}
+		if keys := submitRawJSONKeys(t, rawResponse); !slices.Equal(keys, submitResponseFieldOrder()) {
+			t.Errorf("urgent submit response keys = %v, want %v", keys, submitResponseFieldOrder())
+		}
+		acceptedRaw, acceptedText := submitRawAcceptedAt(t, rawResponse)
+		if want := wantAcceptedAt.Format(time.RFC3339Nano); acceptedText != want {
+			t.Errorf("urgent submit accepted_at = %q, want %q", acceptedText, want)
+		}
+		status, err := svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("status after urgent submit: %v", err)
+		}
+		statusRaw, err := json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshalling status response: %v", err)
+		}
+		if statusAccepted := statusRawSegmentAcceptedAt(t, statusRaw, resp.SegmentID); !bytes.Equal(acceptedRaw, statusAccepted) {
+			t.Errorf("urgent submit accepted_at = %s, status accepted_at = %s, want byte-for-byte equal", acceptedRaw, statusAccepted)
+		}
+
+		clk.Advance(time.Minute)
+		replay, err := svc.Submit(context.Background(), req)
+		if err != nil {
+			t.Fatalf("idempotent urgent submit: %v", err)
+		}
+		rawReplay, err := json.Marshal(replay)
+		if err != nil {
+			t.Fatalf("marshalling idempotent urgent response: %v", err)
+		}
+		if keys := submitRawJSONKeys(t, rawReplay); !slices.Equal(keys, submitResponseFieldOrder()) {
+			t.Errorf("idempotent urgent response keys = %v, want %v", keys, submitResponseFieldOrder())
+		}
+		replayRaw, replayText := submitRawAcceptedAt(t, rawReplay)
+		if replayText != acceptedText {
+			t.Errorf("idempotent urgent accepted_at = %q, want the original %q", replayText, acceptedText)
+		}
+		if !bytes.Equal(replayRaw, acceptedRaw) {
+			t.Errorf("idempotent urgent accepted_at = %s, want %s", replayRaw, acceptedRaw)
+		}
+		status, err = svc.Status(context.Background(), StatusRequest{Target: "main"})
+		if err != nil {
+			t.Fatalf("status after idempotent urgent submit: %v", err)
+		}
+		statusRaw, err = json.Marshal(status)
+		if err != nil {
+			t.Fatalf("marshalling status after idempotent urgent submit: %v", err)
+		}
+		if statusAccepted := statusRawSegmentAcceptedAt(t, statusRaw, resp.SegmentID); !bytes.Equal(acceptedRaw, statusAccepted) {
+			t.Errorf("idempotent urgent status accepted_at = %s, submit accepted_at = %s, want byte-for-byte equal", statusAccepted, acceptedRaw)
+		}
+	})
 }
 
 // TestSubmitNormalAcceptAndIdempotency checks a normal submit writes the segment and event, and an identical replay is idempotent.
