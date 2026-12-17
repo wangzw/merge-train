@@ -513,6 +513,31 @@ func (h *Harness) Service() *train.Service {
 	return h.service
 }
 
+// ServiceDB returns the in-process service database handle for an L1 or L2 harness while it is running.
+func (h *Harness) ServiceDB() *gorm.DB {
+	h.t.Helper()
+	if h.opt.tier == TierL2 {
+		rt := l2RuntimeIfPresent(h)
+		if rt == nil {
+			h.t.Fatal("testkit: L2 harness is not running")
+		}
+		rt.mu.Lock()
+		db := rt.db
+		running := rt.running
+		rt.mu.Unlock()
+		if !running || db == nil {
+			h.t.Fatal("testkit: service database is not available")
+		}
+		return db
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.gormDB == nil {
+		h.t.Fatal("testkit: service database is not available")
+	}
+	return h.gormDB
+}
+
 // BaseURL returns the HTTP base URL of an L2 or L3 harness.
 func (h *Harness) BaseURL() string {
 	h.t.Helper()

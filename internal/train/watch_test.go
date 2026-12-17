@@ -1381,6 +1381,7 @@ func TestWatchSubscribeCancelRaceDoesNotLeakWatcher(t *testing.T) {
 		t.Fatal("subscribeWatch did not start")
 	}
 	cancel()
+	releaseLock()
 	var ok bool
 	select {
 	case ok = <-resultCh:
@@ -1390,7 +1391,6 @@ func TestWatchSubscribeCancelRaceDoesNotLeakWatcher(t *testing.T) {
 	if ok {
 		t.Fatal("subscribeWatch reported success for a canceled context")
 	}
-	releaseLock()
 
 	idleCtx, cancelIdle := context.WithTimeout(context.Background(), time.Second)
 	defer cancelIdle()

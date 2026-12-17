@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	coverageMappingRowCount = 35
-	coveragePRDReqCount     = 60
+	coverageMappingRowCount = 36
+	coveragePRDReqCount     = 61
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
 	coveragePkgL2           = "internal/testkit/suites/l2"
@@ -105,6 +105,10 @@ var coverageCatalog = []coverageCatalogEntry{
 	{
 		UseCase: "落地结果未知",
 		Tests:   coverageTestRefs(coveragePkgL2, "TestUnknownLandingEndToEnd"),
+	},
+	{
+		UseCase: "放弃的请求",
+		Tests:   coverageTestRefs(coveragePkgL2, "TestAbandonedCancelStillVoidsSegmentWithoutCancellationLog"),
 	},
 	{
 		UseCase: "失败后重试",

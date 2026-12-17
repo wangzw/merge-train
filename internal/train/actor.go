@@ -105,9 +105,18 @@ type statusSource interface {
 	TargetRuntime(tx *gorm.DB, target targetRow) (targetRuntimeInfo, error)
 }
 
+type actorTaskState int
+
+const (
+	actorTaskQueued actorTaskState = iota
+	actorTaskRunning
+	actorTaskWithdrawn
+)
+
 type actorTask struct {
-	fn   func() error
-	done chan error
+	fn    func() error
+	done  chan error
+	state actorTaskState
 }
 
 type targetActor struct {
@@ -120,7 +129,7 @@ type targetActor struct {
 	done  chan struct{}
 
 	mu            sync.Mutex
-	queue         []actorTask
+	queue         []*actorTask
 	pending       int
 	activeCommits int
 	stopping      bool
@@ -208,13 +217,14 @@ func (a *targetActor) isStopping() bool {
 	return a.stopping || a.stopped
 }
 
-func (a *targetActor) nextTask() (actorTask, bool) {
+func (a *targetActor) nextTask() (*actorTask, bool) {
 	for {
 		a.mu.Lock()
 		if len(a.queue) > 0 {
 			task := a.queue[0]
-			a.queue[0] = actorTask{}
+			a.queue[0] = nil
 			a.queue = a.queue[1:]
+			task.state = actorTaskRunning
 			a.broadcastChangeLocked()
 			a.mu.Unlock()
 			return task, true
@@ -223,12 +233,37 @@ func (a *targetActor) nextTask() (actorTask, bool) {
 			a.stopped = true
 			a.broadcastChangeLocked()
 			a.mu.Unlock()
-			return actorTask{}, false
+			return nil, false
 		}
 		ch := a.change
 		a.mu.Unlock()
 		<-ch
 	}
+}
+
+func (a *targetActor) withdraw(task *actorTask) bool {
+	if task == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if task.state != actorTaskQueued {
+		return false
+	}
+	for i, queued := range a.queue {
+		if queued != task {
+			continue
+		}
+		copy(a.queue[i:], a.queue[i+1:])
+		a.queue[len(a.queue)-1] = nil
+		a.queue = a.queue[:len(a.queue)-1]
+		task.state = actorTaskWithdrawn
+		a.pending--
+		a.noteActivity()
+		a.broadcastChangeLocked()
+		return true
+	}
+	return false
 }
 
 func (a *targetActor) broadcastChangeLocked() {
@@ -257,7 +292,7 @@ func (a *targetActor) submit(fn func() error) error {
 	if fn == nil {
 		return nil
 	}
-	task := actorTask{fn: fn, done: make(chan error, 1)}
+	task := &actorTask{fn: fn, done: make(chan error, 1), state: actorTaskQueued}
 	a.mu.Lock()
 	if a.stopping || a.stopped {
 		a.mu.Unlock()
@@ -287,7 +322,7 @@ func (a *targetActor) run(ctx context.Context, fn func() error) error {
 	if a.goid != 0 && currentGoroutineID() == a.goid {
 		return fn()
 	}
-	task := actorTask{fn: fn, done: make(chan error, 1)}
+	task := &actorTask{fn: fn, done: make(chan error, 1), state: actorTaskQueued}
 	for {
 		a.mu.Lock()
 		if a.stopping || a.stopped {
@@ -304,7 +339,10 @@ func (a *targetActor) run(ctx context.Context, fn func() error) error {
 			case err := <-task.done:
 				return err
 			case <-ctx.Done():
-				return ctx.Err()
+				if a.withdraw(task) {
+					return ctx.Err()
+				}
+				return <-task.done
 			}
 		}
 		ch := a.change
@@ -407,8 +445,6 @@ func (a *targetActor) deliverEvents(events []Event) {
 	}
 }
 
-// Registration and cancellation are serialized under gate so a canceled
-// subscribeWatch never leaves its watcher registered.
 func (a *targetActor) subscribeWatch(ctx context.Context, w watcher) (watchSubscription, bool) {
 	if w == nil {
 		return watchSubscription{}, false
@@ -422,8 +458,6 @@ func (a *targetActor) subscribeWatch(ctx context.Context, w watcher) (watchSubsc
 	if a.s == nil || a.s.store == nil || a.s.db == nil {
 		return watchSubscription{}, false
 	}
-	var gate sync.Mutex
-	canceled := false
 	var sub watchSubscription
 	registered := false
 	err := a.run(ctx, func() error {
@@ -437,10 +471,8 @@ func (a *targetActor) subscribeWatch(ctx context.Context, w watcher) (watchSubsc
 		if !found || row.InvalidAt != nil {
 			return errTargetUnavailable
 		}
-		gate.Lock()
-		defer gate.Unlock()
-		if canceled {
-			return ctx.Err()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		a.mu.Lock()
 		if a.watchers == nil {
@@ -457,17 +489,7 @@ func (a *targetActor) subscribeWatch(ctx context.Context, w watcher) (watchSubsc
 		registered = true
 		return nil
 	})
-	if err != nil {
-		gate.Lock()
-		canceled = true
-		wasRegistered := registered
-		gate.Unlock()
-		if wasRegistered {
-			a.removeWatcher(w)
-		}
-		return watchSubscription{}, false
-	}
-	if !registered {
+	if err != nil || !registered {
 		return watchSubscription{}, false
 	}
 	return sub, true
