@@ -10,20 +10,31 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 )
 
-var artifactSequences = struct {
-	sync.Mutex
-	next map[string]int
-}{next: map[string]int{}}
-
-func nextArtifactSequence(pkg, test string) int {
-	artifactSequences.Lock()
-	defer artifactSequences.Unlock()
-	key := pkg + "\x00" + test
-	artifactSequences.next[key]++
-	return artifactSequences.next[key]
+func nextArtifactSequence(root, pkg, test string) (int, error) {
+	dir := filepath.Join(root, pkg, test)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 1, nil
+		}
+		return 0, fmt.Errorf("listing artifact directory %s: %w", dir, err)
+	}
+	next := 1
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		sequence, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		if sequence >= next {
+			next = sequence + 1
+		}
+	}
+	return next, nil
 }
 
 func sanitizeArtifactPart(part string) string {
@@ -43,7 +54,10 @@ func (h *Harness) copyArtifacts() error {
 	}
 	packageName := sanitizeArtifactPart(h.packageTag)
 	testName := sanitizeArtifactPart(h.t.Name())
-	sequence := nextArtifactSequence(packageName, testName)
+	sequence, err := nextArtifactSequence(root, packageName, testName)
+	if err != nil {
+		return err
+	}
 	dest := filepath.Join(root, packageName, testName, strconv.Itoa(sequence))
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return fmt.Errorf("creating artifact directory %s: %w", dest, err)
