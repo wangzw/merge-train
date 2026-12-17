@@ -26,7 +26,6 @@ const (
 	l3rpTimeout       = testkit.HangTimeout
 	l3rpGitHubToken   = "l3-report-token"
 	l3rpRequestedBy   = "report-operator"
-	l3rpWatchToken    = "l3-report-watch-token"
 	l3rpReportRunTime = 120 * time.Second
 )
 
@@ -855,36 +854,11 @@ func l3rpAssertMCPReportAndWatch(t *testing.T, h *testkit.Harness, httpBody []by
 	}
 	l3rpCompareReportBodies(t, httpBody, mcpBody, "HTTP report vs MCP report")
 
-	stream, err := session.CallPush(ctx, "train.watch", map[string]any{"target": "main"}, mcp.CallOptions{
-		ProgressToken: l3rpWatchToken,
-	})
-	if err != nil {
-		t.Fatalf("MCP train.watch: %v", err)
-	}
-	progress, err := stream.Recv(ctx)
-	if err != nil {
-		_ = stream.Close()
-		t.Fatalf("receiving train.watch ready progress: %v", err)
-	}
-	if progress.Token != l3rpWatchToken {
-		_ = stream.Close()
-		t.Fatalf("train.watch progress token = %#v, want %q", progress.Token, l3rpWatchToken)
-	}
-	if progress.SSEEvent != "message" {
-		_ = stream.Close()
-		t.Fatalf("train.watch progress SSE event = %q, want message", progress.SSEEvent)
-	}
-	var ready map[string]any
-	if err := json.Unmarshal([]byte(progress.Message), &ready); err != nil {
-		_ = stream.Close()
-		t.Fatalf("decoding train.watch ready frame %q: %v", progress.Message, err)
-	}
-	if ready["type"] != "ready" || ready["target"] != "main" {
-		_ = stream.Close()
-		t.Fatalf("train.watch ready frame = %v, want ready for main", ready)
-	}
-	if err := stream.Close(); err != nil {
-		t.Fatalf("closing train.watch stream: %v", err)
+	watch := l3ptOpenWatch(t, h, "main")
+	ready := l3ptReadReady(t, watch, "main")
+	watch.close()
+	if ready.Type != "ready" || ready.Target != "main" {
+		t.Fatalf("train.watch ready frame = %+v, want ready for main", ready)
 	}
 }
 

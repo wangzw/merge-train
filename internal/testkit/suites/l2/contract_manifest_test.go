@@ -183,13 +183,11 @@ func TestContractManifestMatchesToolsList(t *testing.T) {
 		}
 		manifestOutput := len(bytes.TrimSpace(entry.OutputSchema)) > 0 && !bytes.Equal(bytes.TrimSpace(entry.OutputSchema), []byte("null"))
 		listedOutput := len(bytes.TrimSpace(tool.OutputSchema)) > 0 && !bytes.Equal(bytes.TrimSpace(tool.OutputSchema), []byte("null"))
-		if entry.Name == "train.watch" {
-			if manifestOutput {
-				t.Errorf("train.watch manifest carries an output schema")
-			}
-			if listedOutput {
-				t.Errorf("train.watch tools/list carries an output schema: %s", tool.OutputSchema)
-			}
+		if !manifestOutput {
+			t.Errorf("%s manifest carries no output schema", entry.Name)
+		}
+		if !listedOutput {
+			t.Errorf("%s tools/list carries no output schema", entry.Name)
 		}
 		if manifestOutput != listedOutput {
 			t.Errorf("%s output schema presence = %v in tools/list, %v in manifest", entry.Name, listedOutput, manifestOutput)
@@ -206,15 +204,11 @@ func TestContractManifestMatchesToolsList(t *testing.T) {
 			t.Errorf("tools/list advertises %q, which the manifest does not declare", tool.Name)
 		}
 	}
-	watchTool, ok := listedByName["train.watch"]
-	if !ok {
-		t.Fatal("tools/list lacks train.watch")
+	if _, ok := listedByName["train.watch"]; ok {
+		t.Errorf("tools/list contains train.watch")
 	}
-	if len(bytes.TrimSpace(watchTool.OutputSchema)) > 0 {
-		t.Errorf("train.watch output schema = %s, want none", watchTool.OutputSchema)
-	}
-	if got := contractManifestCanonical(t, watchTool.Annotations, "train.watch annotations"); !strings.Contains(got, `"readOnlyHint":true`) || !strings.Contains(got, `"idempotentHint":true`) || !strings.Contains(got, `"destructiveHint":false`) {
-		t.Errorf("train.watch annotations = %s, want readOnly/in:idempotent true and destructive false", got)
+	if manifestNames["train.watch"] {
+		t.Errorf("tools.json contains train.watch")
 	}
 }
 

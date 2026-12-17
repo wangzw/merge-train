@@ -47,7 +47,7 @@ func l2RequirePlainText(t *testing.T, result *mcp.CallResult, label, want string
 	}
 }
 
-// TestMCPPreReplayRefusalsStayPlainText checks argument and push pre-replay refusals return plain error text without dispatching an HTTP request or wrapping a merge-train problem.
+// TestMCPPreReplayRefusalsStayPlainText checks argument pre-replay refusals return plain error text without dispatching an HTTP request or wrapping a merge-train problem.
 func TestMCPPreReplayRefusalsStayPlainText(t *testing.T) {
 	h := entryEquivalenceHarness(t)
 	session := entryEquivalenceConnect(t, h)
@@ -102,12 +102,6 @@ func TestMCPPreReplayRefusalsStayPlainText(t *testing.T) {
 			args: map[string]any{"target": "main", "body": map[string]any{}},
 			want: `the argument "body" is not declared by the tool`,
 		},
-		{
-			name: "push call without progress token",
-			tool: "train.watch",
-			args: map[string]any{"target": "main"},
-			want: "this is a push tool call, and it requires a progress token in params._meta, as a string or a number",
-		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -146,56 +140,12 @@ func TestMCPPreReplayRefusalsStayPlainText(t *testing.T) {
 	}
 }
 
-func l2MCPPushProblem(t *testing.T, ctx context.Context, session *mcp.Session, args map[string]any, token string) map[string]any {
-	t.Helper()
-	stream, err := session.CallPush(ctx, "train.watch", args, mcp.CallOptions{ProgressToken: token})
-	if err != nil {
-		t.Fatalf("starting train.watch push call: %v", err)
-	}
-	defer func() { _ = stream.Close() }()
-	progress, err := stream.Recv(ctx)
-	if err == nil {
-		t.Fatalf("train.watch returned progress %+v, want a problem error", progress)
-	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		t.Fatalf("train.watch did not return a problem before the deadline: %v", err)
-	}
-	return entryEquivalenceDecode(t, []byte(err.Error()), "train.watch error")
-}
-
 // TestMCPReplayProblemPassThroughAndScalarLiterals checks replayed non-2xx responses pass problem documents through and path/query JSON scalars reach HTTP binding as literals.
 func TestMCPReplayProblemPassThroughAndScalarLiterals(t *testing.T) {
 	h := entryEquivalenceHarness(t, testkit.WithConfigOverride("train.allowed-targets", []string{"main", "integ/*"}))
 	session := entryEquivalenceConnect(t, h)
 	ctx, cancel := context.WithTimeout(context.Background(), entryEquivalenceTimeout)
 	defer cancel()
-
-	t.Run("watch disallowed target problem before stream", func(t *testing.T) {
-		document := l2MCPPushProblem(t, ctx, session, map[string]any{"target": "not-allowed"}, "replay-disallowed")
-		if document["type"] != l2InvalidRequestProblemType {
-			t.Errorf("train.watch disallowed target type = %v, want %q", document["type"], l2InvalidRequestProblemType)
-		}
-		if status := l2ProblemStatus(t, document, "train.watch disallowed target"); status != http.StatusBadRequest {
-			t.Errorf("train.watch disallowed target status = %d, want 400", status)
-		}
-		if document["target"] != "not-allowed" {
-			t.Errorf("train.watch disallowed target field = %v, want not-allowed", document["target"])
-		}
-		allowed, ok := document["allowed_targets"].([]any)
-		if !ok || len(allowed) != 2 || allowed[0] != "main" || allowed[1] != "integ/*" {
-			t.Errorf("train.watch disallowed allowed_targets = %v, want [main integ/*]", document["allowed_targets"])
-		}
-	})
-
-	t.Run("watch missing target problem before stream", func(t *testing.T) {
-		document := l2MCPPushProblem(t, ctx, session, map[string]any{"target": "integ~missing"}, "replay-missing")
-		if document["type"] != "urn:merge-train:not-found" {
-			t.Errorf("train.watch missing target type = %v, want urn:merge-train:not-found", document["type"])
-		}
-		if status := l2ProblemStatus(t, document, "train.watch missing target"); status != http.StatusNotFound {
-			t.Errorf("train.watch missing target status = %d, want 404", status)
-		}
-	})
 
 	t.Run("numeric path scalar reaches HTTP binding", func(t *testing.T) {
 		result := l2MCPErrorResult(t, session, ctx, "train.status", map[string]any{"target": 123})
@@ -360,21 +310,32 @@ func TestMCPUnknownToolIsProtocolError(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), entryEquivalenceTimeout)
 	defer cancel()
 
-	result, err := session.Call(ctx, "train.nope", map[string]any{})
-	if err == nil {
-		t.Fatalf("MCP train.nope returned a tool result, want an SDK protocol error: %+v", result)
+	cases := []struct {
+		name string
+		args map[string]any
+	}{
+		{name: "train.nope", args: map[string]any{}},
+		{name: "train.watch", args: map[string]any{"target": "main"}},
 	}
-	if result != nil {
-		t.Errorf("MCP train.nope returned result with error: %+v, error %v", result, err)
-	}
-	if !strings.Contains(err.Error(), `unknown tool "train.nope"`) {
-		t.Errorf("MCP train.nope error = %v, want the SDK unknown tool protocol error", err)
-	}
-	if strings.Contains(err.Error(), "urn:merge-train:") {
-		t.Errorf("MCP train.nope error carries a merge-train problem URN: %v", err)
-	}
-	if errors.Is(err, io.EOF) {
-		t.Errorf("MCP train.nope error is EOF, want the SDK protocol error")
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			result, err := session.Call(ctx, testCase.name, testCase.args)
+			if err == nil {
+				t.Fatalf("MCP %s returned a tool result, want an SDK protocol error: %+v", testCase.name, result)
+			}
+			if result != nil {
+				t.Errorf("MCP %s returned result with error: %+v, error %v", testCase.name, result, err)
+			}
+			if want := fmt.Sprintf("unknown tool %q", testCase.name); !strings.Contains(err.Error(), want) {
+				t.Errorf("MCP %s error = %v, want the SDK unknown tool protocol error", testCase.name, err)
+			}
+			if strings.Contains(err.Error(), "urn:merge-train:") {
+				t.Errorf("MCP %s error carries a merge-train problem URN: %v", testCase.name, err)
+			}
+			if errors.Is(err, io.EOF) {
+				t.Errorf("MCP %s error is EOF, want the SDK protocol error", testCase.name)
+			}
+		})
 	}
 
 	configResult, err := session.Call(ctx, "train.config", map[string]any{})

@@ -12,10 +12,7 @@ import (
 
 const defaultProtocolVersion = "2026-07-28"
 
-var (
-	errSessionClosed    = errors.New("mcp: session is closed")
-	errPushStreamClosed = errors.New("mcp: push stream is closed")
-)
+var errSessionClosed = errors.New("mcp: session is closed")
 
 // Client connects test sessions to one MCP HTTP endpoint.
 type Client struct {
@@ -50,11 +47,10 @@ type ConnectOptions struct {
 }
 
 // Session is one connected MCP session. Call and ListTools may be used
-// concurrently; Close cancels active push calls and ends the session.
+// concurrently; Close ends the session.
 type Session struct {
-	sdk   *mcpsdk.ClientSession
-	state *sessionState
-	http  *http.Client
+	sdk  *mcpsdk.ClientSession
+	http *http.Client
 }
 
 // Connect opens a session to the endpoint. The context bounds the handshake.
@@ -63,14 +59,13 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (*Session, er
 	if version == "" {
 		version = defaultProtocolVersion
 	}
-	state := newSessionState()
 	sdkClient := mcpsdk.NewClient(
 		&mcpsdk.Implementation{Name: "merge-train-testkit", Version: "0.1.0"},
 		&mcpsdk.ClientOptions{},
 	)
 	transport := &mcpsdk.StreamableClientTransport{
 		Endpoint:             c.endpoint,
-		HTTPClient:           newProgressHTTPClient(c.httpClient, state),
+		HTTPClient:           c.httpClient,
 		DisableStandaloneSSE: true,
 	}
 	sdkSession, err := sdkClient.Connect(ctx, transport,
@@ -78,15 +73,14 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (*Session, er
 	if err != nil {
 		return nil, err
 	}
-	return &Session{sdk: sdkSession, state: state, http: c.httpClient}, nil
+	return &Session{sdk: sdkSession, http: c.httpClient}, nil
 }
 
-// Close cancels unfinished push calls and closes the session. It is idempotent.
+// Close closes the session and idle connections. It is idempotent.
 func (s *Session) Close() error {
 	if s == nil || s.sdk == nil {
 		return nil
 	}
-	s.state.closeAll()
 	err := s.sdk.Close()
 	if s.http != nil {
 		s.http.CloseIdleConnections()

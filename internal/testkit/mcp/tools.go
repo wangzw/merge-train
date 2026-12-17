@@ -26,7 +26,7 @@ type Tool struct {
 	Annotations map[string]any
 	// InputSchema is the tool input schema JSON.
 	InputSchema json.RawMessage
-	// OutputSchema is the tool output schema JSON, or nil for a push tool.
+	// OutputSchema is the tool output schema JSON, or nil when the tool declares none.
 	OutputSchema json.RawMessage
 }
 
@@ -50,7 +50,7 @@ func (s *Session) Call(ctx context.Context, name string, args map[string]any) (*
 // CallRaw calls a tool with call options. A server error result is returned
 // with IsError set on a nil error; transport and protocol failures are errors.
 func (s *Session) CallRaw(ctx context.Context, name string, args map[string]any, opts CallOptions) (*CallResult, error) {
-	if s == nil || s.sdk == nil || s.state == nil {
+	if s == nil || s.sdk == nil {
 		return nil, errSessionClosed
 	}
 	params := &mcpsdk.CallToolParams{
@@ -67,7 +67,7 @@ func (s *Session) CallRaw(ctx context.Context, name string, args map[string]any,
 
 // ListTools returns every tool offered by the server, following pages.
 func (s *Session) ListTools(ctx context.Context) ([]Tool, error) {
-	if s == nil || s.sdk == nil || s.state == nil {
+	if s == nil || s.sdk == nil {
 		return nil, errSessionClosed
 	}
 	tools := make([]Tool, 0)

@@ -1,28 +1,35 @@
 package l3
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit"
-	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
 var l3ptHTTPClient = &http.Client{
 	Timeout:   testkit.HangTimeout,
 	Transport: &http.Transport{Proxy: nil},
+}
+
+var l3ptWatchHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:                 nil,
+		ResponseHeaderTimeout: testkit.HangTimeout,
+	},
 }
 
 type l3ptResult struct {
@@ -148,8 +155,15 @@ type l3ptStoredEvent struct {
 }
 
 type l3ptWatch struct {
-	session *mcp.Session
-	stream  *mcp.PushStream
+	cancel    context.CancelFunc
+	response  *http.Response
+	frames    chan l3ptWatchRead
+	closeOnce sync.Once
+}
+
+type l3ptWatchRead struct {
+	frame mcpWatchSSEFrame
+	err   error
 }
 
 func l3ptStart(t *testing.T, opts ...testkit.Option) *testkit.Harness {
@@ -540,69 +554,152 @@ func l3ptContainsIntField(t *testing.T, payload map[string]any, key string, want
 	return false
 }
 
-func l3ptOpenWatch(t *testing.T, h *testkit.Harness, target string, token any) *l3ptWatch {
+func l3ptOpenWatch(t *testing.T, h *testkit.Harness, target string) *l3ptWatch {
 	t.Helper()
-	connectCtx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
-	defer cancel()
-	session, err := h.MCP().Connect(connectCtx, mcp.ConnectOptions{})
+	ctx, cancel := context.WithCancel(context.Background())
+	path := "/api/v1/trains/" + l3ptTargetPath(target) + "/watch"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, h.BaseURL()+path, nil)
 	if err != nil {
-		t.Fatalf("MCP connect: %v", err)
+		cancel()
+		t.Fatalf("building watch GET %s: %v", path, err)
 	}
-	stream, err := session.CallPush(context.Background(), "train.watch", map[string]any{"target": l3ptTargetPath(target)}, mcp.CallOptions{ProgressToken: token})
+	response, err := l3ptWatchHTTPClient.Do(request)
 	if err != nil {
-		_ = session.Close()
-		t.Fatalf("CallPush train.watch: %v", err)
+		cancel()
+		t.Fatalf("watch GET %s: %v", path, err)
 	}
-	return &l3ptWatch{session: session, stream: stream}
+	if response.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(response.Body)
+		_ = response.Body.Close()
+		cancel()
+		t.Fatalf("watch GET %s status = %d, want 200: %s", path, response.StatusCode, data)
+	}
+	if contentType := response.Header.Get("Content-Type"); contentType != "text/event-stream" {
+		_ = response.Body.Close()
+		cancel()
+		t.Fatalf("watch GET %s Content-Type = %q, want text/event-stream", path, contentType)
+	}
+	if cacheControl := response.Header.Get("Cache-Control"); cacheControl != "no-store" {
+		_ = response.Body.Close()
+		cancel()
+		t.Fatalf("watch GET %s Cache-Control = %q, want no-store", path, cacheControl)
+	}
+	watch := &l3ptWatch{
+		cancel:   cancel,
+		response: response,
+		frames:   make(chan l3ptWatchRead, 16),
+	}
+	t.Cleanup(watch.close)
+	go func() {
+		reader := bufio.NewReader(response.Body)
+		for {
+			frame, err := mcpWatchReadSSEFrame(reader)
+			select {
+			case watch.frames <- l3ptWatchRead{frame: frame, err: err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return watch
 }
 
 func (w *l3ptWatch) close() {
 	if w == nil {
 		return
 	}
-	if w.stream != nil {
-		_ = w.stream.Close()
-	}
-	if w.session != nil {
-		_ = w.session.Close()
+	w.closeOnce.Do(func() {
+		if w.cancel != nil {
+			w.cancel()
+		}
+		if w.response != nil && w.response.Body != nil {
+			_ = w.response.Body.Close()
+		}
+	})
+}
+
+func (w *l3ptWatch) read(t *testing.T, timeout time.Duration) (mcpWatchSSEFrame, error) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case item := <-w.frames:
+		return item.frame, item.err
+	case <-timer.C:
+		w.close()
+		t.Fatalf("timed out after %s waiting for the watch stream", timeout)
+		return mcpWatchSSEFrame{}, nil
 	}
 }
 
-func l3ptReadReady(t *testing.T, watch *l3ptWatch, target string, token any) l3ptReadyFrame {
+func l3ptReadReady(t *testing.T, watch *l3ptWatch, target string) l3ptReadyFrame {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
-	defer cancel()
-	progress, err := watch.stream.Recv(ctx)
+	frame, err := watch.read(t, testkit.HangTimeout)
 	if err != nil {
 		t.Fatalf("reading watch ready frame: %v", err)
 	}
-	if token != nil && fmt.Sprint(progress.Token) != fmt.Sprint(token) {
-		t.Fatalf("progress token = %v, want %v", progress.Token, token)
+	if frame.Event != "message" {
+		t.Fatalf("ready frame event = %q, want message", frame.Event)
+	}
+	if frame.ID != "" {
+		t.Fatalf("ready frame id = %q, want empty", frame.ID)
 	}
 	var ready l3ptReadyFrame
-	if err := json.Unmarshal([]byte(progress.Message), &ready); err != nil {
-		t.Fatalf("decoding ready frame %q: %v", progress.Message, err)
+	if err := json.Unmarshal([]byte(frame.Data), &ready); err != nil {
+		t.Fatalf("decoding ready frame %q: %v", frame.Data, err)
 	}
 	if ready.Type != "ready" || ready.Target != target {
 		t.Fatalf("ready frame = %+v, want ready for %q", ready, target)
 	}
+	if ready.Cursor < 0 {
+		t.Fatalf("ready cursor = %d, want non-negative", ready.Cursor)
+	}
 	return ready
 }
 
-func l3ptWatchUntilEnd(t *testing.T, watch *l3ptWatch, timeout time.Duration) []mcp.Progress {
+func (w *l3ptWatch) waitEvent(t *testing.T, wantType string) testkit.Event {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	var progress []mcp.Progress
 	for {
-		item, err := watch.stream.Recv(ctx)
-		if errors.Is(err, io.EOF) {
-			return progress
-		}
+		frame, err := w.read(t, testkit.HangTimeout)
 		if err != nil {
-			t.Fatalf("watch stream ended with %v after %d progress frames", err, len(progress))
+			t.Fatalf("waiting for watch event %q: %v", wantType, err)
 		}
-		progress = append(progress, item)
+		if frame.Event != "message" {
+			t.Fatalf("watch frame event = %q, want message", frame.Event)
+		}
+		if frame.ID != "" {
+			t.Fatalf("watch frame id = %q, want empty", frame.ID)
+		}
+		var event testkit.Event
+		if err := json.Unmarshal([]byte(frame.Data), &event); err != nil {
+			t.Fatalf("decoding watch event %q: %v", frame.Data, err)
+		}
+		if event.Type == wantType {
+			return event
+		}
+	}
+}
+
+func l3ptWatchUntilEnd(t *testing.T, watch *l3ptWatch, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			watch.close()
+			t.Fatalf("watch stream did not end within %s", timeout)
+		}
+		_, err := watch.read(t, remaining)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		t.Fatalf("watch stream ended with %v, want io.EOF", err)
 	}
 }
 
