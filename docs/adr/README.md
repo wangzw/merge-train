@@ -15,4 +15,4 @@
 
 ## 事件交付
 
-- [会话事件经 MCP 推送，保留按位置回读](adr-mcp-push-events.md)
+- [会话事件经 MCP events 订阅，保留按位置回读](adr-mcp-push-events.md)

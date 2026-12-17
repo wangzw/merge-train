@@ -41,9 +41,9 @@ target 通常是默认分支，但集成分支会临时出现、用完即删。�
 
 ### REQ-targets-003
 
-匹配允许模式且远端存在的 target 必须能在第一次查询、提交或订阅推送时自动纳入，不需要修改配置。
+匹配允许模式且远端存在的 target 必须能在第一次查询、提交或事件订阅时自动纳入，不需要修改配置。
 
-- **验收**：新建一个匹配模式的集成分支后，第一次查询、提交或订阅推送即可使用该 target，配置文件不变。
+- **验收**：新建一个匹配模式的集成分支后，第一次查询、提交或事件订阅即可使用该 target，配置文件不变；首次订阅由 Guard 重放 `train.status` 自动注册 target。
 - **状态**：已实现
 - **端到端测试**：`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsDefaultTargetValidation`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsAutoRegistrationAndSource`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsRejectDisallowed`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsMaxTargets`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsBranchRemovalLifecycle`
 
@@ -59,7 +59,7 @@ target 通常是默认分支，但集成分支会临时出现、用完即删。�
 
 target 记录必须在临时分支删除后保留。
 
-- **验收**：临时分支删除后，target 记录仍在，不再参与调度，已建立的推送订阅结束，未落地合并段作废并释放资源，再次查询或提交返回不存在；分支重新出现后，第一次查询、提交或订阅重新纳入。
+- **验收**：临时分支删除后，target 记录仍在，不再参与调度，已建立的事件订阅在读出 `target_missing` 后结束，未落地合并段作废并释放资源，再次查询或提交返回不存在；分支重新出现后，第一次查询、提交或订阅重新纳入。
 - **状态**：已实现
 - **端到端测试**：`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsDefaultTargetValidation`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsAutoRegistrationAndSource`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsRejectDisallowed`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsMaxTargets`、`internal/testkit/suites/l3/dynamic_targets_test.go` `TestDynamicTargetsBranchRemovalLifecycle`
 

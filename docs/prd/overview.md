@@ -19,7 +19,7 @@ merge-train 是一个本机常驻服务，为一个 git 项目的 target 分支�
 - 工作分支的 rebase 与冲突解决；这些由工程师会话完成。
 - CI 的构建、测试与 runner 管理。
 - 多租户、公网部署与远程共享服务。
-- 与外部 skill、ledger 或 dashboard 的集成和界面实现；系统只提供 HTTP operation 与 MCP 工具，由消费方自行接入。
+- 与外部 skill、ledger 或 dashboard 的集成和界面实现；系统只提供 HTTP operation、MCP 工具与 MCP events 事件订阅入口，由消费方自行接入。
 
 ## 参与者
 

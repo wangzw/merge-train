@@ -6,7 +6,7 @@
 
 ## 前置条件
 
-target 已配置且可达、未手动暂停；工作分支已验收；项目 CI 已配置；target 当前没有阻塞的断枝；会话使用支持 MCP 2026-07-28 与进度通知的客户端，并保持 `train.watch` 推送工具调用打开。检查资源不足或 target 在步骤 5 前被暂停时，检查开始提示延后到资源放行或恢复之后。
+target 已配置且可达、未手动暂停；工作分支已验收；项目 CI 已配置；target 当前没有阻塞的断枝；会话使用支持 MCP 2026-07-28 与 MCP events 扩展的客户端，并订阅 `train.event`。检查资源不足或 target 在步骤 5 前被暂停时，检查开始提示延后到资源放行或恢复之后。
 
 ## 步骤
 
@@ -14,11 +14,11 @@ target 已配置且可达、未手动暂停；工作分支已验收；项目 CI 
 2. 基于落点构建合并段，解决 rebase 冲突，推送到远端。
 3. 提交合并段，记录关联标识。
 4. 系统校验并接收，返回排队位置。
-5. 系统触发 CI，会话在打开的推送工具调用上收到检查开始提示。
+5. 系统触发 CI，会话在 `train.event` 事件订阅上收到检查开始提示。
 6. 检查失败，工程师读取失败 job、测试与日志。
 7. 工程师选择重试、接受或取消。
 8. 重试通过或接受后，系统按接收顺序快进落地。
-9. 会话在推送工具调用上收到落地提示，并读取落地提交范围。
+9. 会话在 `train.event` 事件订阅上收到落地提示，并读取落地提交范围。
 
 ```mermaid
 flowchart TD
@@ -42,7 +42,7 @@ target 上出现该合并段的提交，工程师收到落地提交范围。若�
 
 - 断枝期间提交紧急修复，插队后落地。
 - 检查失败后取消，重新构建并再次提交。
-- 推送连接断开或丢帧，会话重新调用推送工具，并按事件位置回读补齐；状态不受影响。
+- 订阅连接断开或漏事件，会话带最后游标重连 `train.event`，并用 `train.events` 按位置回读补齐；状态不受影响。
 
 ## 覆盖的需求
 
@@ -65,4 +65,4 @@ target 上出现该合并段的提交，工程师收到落地提交范围。若�
 
 ## 端到端测试
 
-`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`
+`internal/testkit/suites/l3/normal_journey_test.go` `TestNormalJourney`、`internal/testkit/suites/l3/mcp_watch_test.go` `TestMCPEventStreamIdleWakesOnSubmitCancelLand`

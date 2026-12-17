@@ -20,13 +20,13 @@
 
 ### 默认 target 加模式白名单
 
-配置声明默认 target 与允许的名称模式，匹配模式的 target 首次 `train.status`、`train.submit` 或 `train.watch` 时自动注册。
+配置声明默认 target 与允许的名称模式，匹配模式的 target 首次查询、提交或订阅（Guard 重放 `train.status`）时自动注册。
 
 **采纳**，见决策。
 
 ## 决策
 
-配置声明 `default-target` 与 `allowed-targets` 模式列表。target 匹配 `allowed-targets` 时，首次 `train.status`、`train.submit` 或 `train.watch` 自动创建记录；不匹配的 target 拒绝。target 级 CI 由项目的分支保护与 workflow 决定，火车不保存 target 覆盖。
+配置声明 `default-target` 与 `allowed-targets` 模式列表。target 匹配 `allowed-targets` 时，首次查询、提交或订阅（Guard 重放 `train.status`）自动创建记录；不匹配的 target 拒绝。target 级 CI 由项目的分支保护与 workflow 决定，火车不保存 target 覆盖。
 
 ## 后果
 

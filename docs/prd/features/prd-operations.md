@@ -51,11 +51,11 @@
 
 ### REQ-operations-004
 
-调用方必须能通过 MCP 工具与 HTTP 接口访问系统能力。
+调用方必须能通过 HTTP 接口、MCP 工具与 MCP events 事件订阅入口访问系统能力。
 
-- **验收**：同一项能力通过两种入口都能调用，结果一致。
+- **验收**：普通能力通过 HTTP 与 MCP 工具两种入口调用结果一致；事件订阅入口提供 `events/list` 与 `events/stream`，事件模型与 `train.events` 一致。
 - **状态**：已实现
-- **端到端测试**：`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestMatchesToolsList`、`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestOpenAPIMergesObserveFragment`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceOperationsMatch`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceProblemDocuments`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceWatchStream`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceWatchEndsWithEmptyResult`
+- **端到端测试**：`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestMatchesToolsList`、`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestOpenAPIMergesObserveFragment`、`internal/testkit/suites/l2/contract_manifest_test.go` `TestContractManifestEventsList`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceOperationsMatch`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceProblemDocuments`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceWatchStream`、`internal/testkit/suites/l2/entry_equivalence_test.go` `TestEntryEquivalenceEmptyResultsAcrossSubscriptions`
 
 ### REQ-operations-005
 
