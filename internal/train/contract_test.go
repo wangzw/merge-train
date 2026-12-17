@@ -99,7 +99,7 @@ func TestContractNewOperations(t *testing.T) {
 	descriptionNeedles := map[string][]string{
 		"train.retry":  {"rerun_failed_jobs", "GitHub", "rerun passes", "lands as usual", "train.accept is not needed"},
 		"train.accept": {"no GitHub action", "decides to land with this failure", "requiring a passing run", "intermittent failure"},
-		"train.report": {"SQLite", "no GitHub call", "end while their segment is still in checking", "ends after its segment is decided is not counted", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
+		"train.report": {"SQLite", "no GitHub call", "end after their segment is decided", "excludes runs the service itself stopped", "cancel_run action", "conclusion cancelled", "24 hours after it started", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
 		"train.sync":   {"GitHub", "30 seconds"},
 	}
 	for id, want := range expected {

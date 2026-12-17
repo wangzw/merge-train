@@ -153,7 +153,7 @@ func TestSpecOperationDescriptions(t *testing.T) {
 		"train.status": {"the target head in the snapshot was last recorded from GitHub", "updated by the periodic tick, sync or landing", "submit validation also reads GitHub but does not update it", "not the time of this query", "earlier than this call", "accepted_at of a segment in the same response"},
 		"train.retry":  {"rerun passes", "lands as usual", "train.accept is not needed"},
 		"train.accept": {"decides to land with this failure", "requiring a passing run", "intermittent failure"},
-		"train.report": {"end while their segment is still in checking", "ends after its segment is decided is not counted", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
+		"train.report": {"end after their segment is decided", "excludes runs the service itself stopped", "cancel_run action", "conclusion cancelled", "24 hours after it started", "each check when it completes", "still-running workflow", "appear only in performance.jobs"},
 	}
 	for id, needles := range descriptionNeedles {
 		description := operationDescriptor(t, trainOperations, id).Description

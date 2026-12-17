@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -170,5 +171,22 @@ func (s *Service) loadReportData(tx *gorm.DB, repo, target string) (reportData, 
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+	var actionRows []actionRow
+	if err := tx.Table("actions").
+		Where("repo = ? AND target = ? AND kind = ?", repo, target, actionKindCancelRun).
+		Order("id ASC").
+		Find(&actionRows).Error; err != nil {
+		return data, err
+	}
+	data.cancelRunID = make(map[int64]bool)
+	for _, row := range actionRows {
+		var intent struct {
+			RunID int64 `json:"run_id"`
+		}
+		if err := json.Unmarshal([]byte(row.Intent), &intent); err != nil || intent.RunID <= 0 {
+			continue
+		}
+		data.cancelRunID[intent.RunID] = true
+	}
 	return data, nil
 }

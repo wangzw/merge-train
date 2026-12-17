@@ -52,10 +52,11 @@ type reportCheckRunRow struct {
 }
 
 type reportData struct {
-	segments  []segmentRow
-	runs      []runRow
-	checkRuns []reportCheckRunRow
-	events    []reportEvent
+	segments    []segmentRow
+	runs        []runRow
+	checkRuns   []reportCheckRunRow
+	events      []reportEvent
+	cancelRunID map[int64]bool
 }
 
 type reportEvent struct {
@@ -385,6 +386,9 @@ func buildReportResponse(target string, targetRow targetRow, from, to time.Time,
 		if !inWindow(ended) {
 			continue
 		}
+		if reportServiceCancelledRun(run, data.cancelRunID) {
+			continue
+		}
 		result := reportRunResult(run)
 		checks.Runs++
 		switch result {
@@ -469,10 +473,34 @@ func buildReportResponse(target string, targetRow targetRow, from, to time.Time,
 			firstStarts[run.SegmentID] = started
 		}
 	}
+	firstRunStartedID := make(map[int64]int64)
+	segmentVoidedID := make(map[int64]int64)
+	for _, ev := range data.events {
+		if ev.SegmentID == 0 {
+			continue
+		}
+		switch ev.Type {
+		case "run_started":
+			if current, ok := firstRunStartedID[ev.SegmentID]; !ok || ev.ID < current {
+				firstRunStartedID[ev.SegmentID] = ev.ID
+			}
+		case "segment_voided":
+			if current, ok := segmentVoidedID[ev.SegmentID]; !ok || ev.ID > current {
+				segmentVoidedID[ev.SegmentID] = ev.ID
+			}
+		}
+	}
 	for _, seg := range data.segments {
 		started, ok := firstStarts[seg.ID]
 		if !ok || !inWindow(started) {
 			continue
+		}
+		if seg.State == "voided" {
+			runStartedID, hasRunStarted := firstRunStartedID[seg.ID]
+			voidedID, hasVoided := segmentVoidedID[seg.ID]
+			if hasRunStarted && hasVoided && runStartedID > voidedID {
+				continue
+			}
 		}
 		duration := reportNonNegativeDuration(started.Sub(seg.AcceptedAt.UTC()))
 		histograms.add("merge_train_check_wait_seconds", map[string]string{"kind": reportSegmentKind(seg.Kind)}, duration.Seconds())
@@ -703,6 +731,13 @@ func reportFailureWaitAction(reason string) string {
 	default:
 		return ""
 	}
+}
+
+func reportServiceCancelledRun(run runRow, cancelRunID map[int64]bool) bool {
+	if run.GitHubRunID <= 0 || !cancelRunID[run.GitHubRunID] {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(run.Conclusion), "cancelled")
 }
 
 func reportSegmentFirstPass(seg segmentRow, runs []runRow, retried, accepted bool) bool {

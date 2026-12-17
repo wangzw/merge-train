@@ -1558,6 +1558,233 @@ func TestReportReadOnly(t *testing.T) {
 	}
 }
 
+func reportTestInsertCancelAction(t *testing.T, svc *Service, db *gorm.DB, target string, runID, segmentID int64, status string, fullIntent bool) {
+	t.Helper()
+	now := reportTestNow
+	intent := fmt.Sprintf(`{"run_id":%d,"segment_id":%d}`, runID, segmentID)
+	if fullIntent {
+		intent = fmt.Sprintf(`{"target":%q,"segment_id":%d,"run_id":%d}`, target, segmentID, runID)
+	}
+	if _, err := svc.store.insertAction(db, actionRow{
+		Repo:     svc.repoKey(),
+		Target:   target,
+		Kind:     actionKindCancelRun,
+		Intent:   intent,
+		Status:   status,
+		Created:  now.Add(-10 * time.Minute),
+		Finished: reportTestTimePtr(now.Add(-9 * time.Minute)),
+	}); err != nil {
+		t.Fatalf("inserting cancel_run action: %v", err)
+	}
+}
+
+func reportTestCheckRunDuration(r *ReportResponse) float64 {
+	var seconds float64
+	for _, histogram := range r.Performance.Histograms {
+		if histogram.Name == "merge_train_check_run_duration_seconds" {
+			seconds += histogram.SumSeconds
+		}
+	}
+	return seconds
+}
+
+// TestReportChecksExcludeServiceCancelledRuns checks runs the service cancelled are left out of check counts and durations while other cancelled, successful and post-decision runs remain counted.
+func TestReportChecksExcludeServiceCancelledRuns(t *testing.T) {
+	t.Run("voided segment with cancel_run action and cancelled run is excluded", func(t *testing.T) {
+		svc, db, _ := newReportTestService(t)
+		reportTestCreateTarget(t, svc, db, "main", nil, "")
+		from := reportTestNow.Add(-time.Hour)
+		seg := reportTestInsertSegment(t, svc, db, segmentRow{
+			State:      "voided",
+			AcceptedAt: from,
+			Ended:      reportTestTimePtr(reportTestNow.Add(-10 * time.Minute)),
+		})
+		run := reportTestCreateRun(t, svc, db, seg.ID, runRow{
+			Verdict:    "failed",
+			Conclusion: "cancelled",
+			Started:    reportTestTimePtr(from.Add(time.Minute)),
+			Ended:      reportTestTimePtr(reportTestNow.Add(-9 * time.Minute)),
+		})
+		reportTestInsertCancelAction(t, svc, db, "main", run.GitHubRunID, seg.ID, "pending", false)
+		response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if response.Checks != (ReportChecks{}) {
+			t.Fatalf("checks = %+v, want zero", response.Checks)
+		}
+		for _, result := range []string{"passed", "failed", "other"} {
+			histogram := reportFindHistogram(t, response.Performance.Histograms, "merge_train_check_run_duration_seconds", map[string]string{"result": result})
+			if histogram.Count != 0 || histogram.SumSeconds != 0 {
+				t.Fatalf("duration histogram %s = count %d sum %v, want zero", result, histogram.Count, histogram.SumSeconds)
+			}
+		}
+	})
+
+	t.Run("run ending before void timestamp still excluded", func(t *testing.T) {
+		svc, db, clk := newReportTestService(t)
+		clk.Advance(time.Second)
+		reportNow := reportTestNow.Add(time.Second)
+		reportTestCreateTarget(t, svc, db, "main", nil, "")
+		from := reportNow.Add(-time.Hour)
+		segEnd := time.Date(2026, 12, 15, 12, 0, 0, 400_000_000, time.UTC)
+		runEnd := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+		seg := reportTestInsertSegment(t, svc, db, segmentRow{
+			State:      "voided",
+			AcceptedAt: from,
+			Ended:      &segEnd,
+		})
+		run := reportTestCreateRun(t, svc, db, seg.ID, runRow{
+			Verdict:    "failed",
+			Conclusion: "cancelled",
+			Started:    reportTestTimePtr(from.Add(time.Minute)),
+			Ended:      &runEnd,
+		})
+		reportTestInsertCancelAction(t, svc, db, "main", run.GitHubRunID, seg.ID, "done", true)
+		response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if response.Checks != (ReportChecks{}) || reportTestCheckRunDuration(&response) != 0 {
+			t.Fatalf("checks=%+v duration sum=%v, want zero", response.Checks, reportTestCheckRunDuration(&response))
+		}
+	})
+
+	t.Run("cancelled run without action is counted failed", func(t *testing.T) {
+		svc, db, _ := newReportTestService(t)
+		reportTestCreateTarget(t, svc, db, "main", nil, "")
+		from := reportTestNow.Add(-time.Hour)
+		seg := reportTestInsertSegment(t, svc, db, segmentRow{
+			State:      "voided",
+			AcceptedAt: from.Add(5 * time.Minute),
+			Ended:      reportTestTimePtr(from.Add(10 * time.Minute)),
+		})
+		reportTestCreateRun(t, svc, db, seg.ID, runRow{
+			Verdict:    "failed",
+			Conclusion: "cancelled",
+			Started:    reportTestTimePtr(from.Add(6 * time.Minute)),
+			Ended:      reportTestTimePtr(from.Add(8 * time.Minute)),
+		})
+		response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if response.Checks.Runs != 1 || response.Checks.Failed != 1 || response.Checks.Passed != 0 {
+			t.Fatalf("checks = %+v, want 1 run and 1 failed", response.Checks)
+		}
+	})
+
+	t.Run("successful run with cancel_run action is counted passed", func(t *testing.T) {
+		svc, db, _ := newReportTestService(t)
+		reportTestCreateTarget(t, svc, db, "main", nil, "")
+		from := reportTestNow.Add(-time.Hour)
+		seg := reportTestInsertSegment(t, svc, db, segmentRow{
+			State:      "voided",
+			AcceptedAt: from.Add(5 * time.Minute),
+			Ended:      reportTestTimePtr(from.Add(10 * time.Minute)),
+		})
+		run := reportTestCreateRun(t, svc, db, seg.ID, runRow{
+			Verdict:    "passed",
+			Conclusion: "success",
+			Started:    reportTestTimePtr(from.Add(6 * time.Minute)),
+			Ended:      reportTestTimePtr(from.Add(8 * time.Minute)),
+		})
+		reportTestInsertCancelAction(t, svc, db, "main", run.GitHubRunID, seg.ID, "done", false)
+		response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if response.Checks.Runs != 1 || response.Checks.Passed != 1 || response.Checks.Failed != 0 {
+			t.Fatalf("checks = %+v, want 1 run and 1 passed", response.Checks)
+		}
+	})
+
+	t.Run("landed segment counts run ending after decision as first pass", func(t *testing.T) {
+		svc, db, _ := newReportTestService(t)
+		reportTestCreateTarget(t, svc, db, "main", nil, "")
+		from := reportTestNow.Add(-time.Hour)
+		seg := reportTestInsertSegment(t, svc, db, segmentRow{
+			State:      "landed",
+			AcceptedAt: from.Add(time.Minute),
+			Ended:      reportTestTimePtr(from.Add(5 * time.Minute)),
+		})
+		reportTestCreateRun(t, svc, db, seg.ID, runRow{
+			Verdict:    "passed",
+			Conclusion: "success",
+			Started:    reportTestTimePtr(from.Add(2 * time.Minute)),
+			Ended:      reportTestTimePtr(from.Add(8 * time.Minute)),
+		})
+		response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+		if err != nil {
+			t.Fatalf("Report: %v", err)
+		}
+		if response.Checks.Runs != 1 || response.Checks.Passed != 1 {
+			t.Fatalf("checks = %+v, want 1 run and 1 passed", response.Checks)
+		}
+		if response.Rates.FirstPassNumerator != 1 || response.Rates.FirstPassDenominator != 1 || response.Rates.FirstPass == nil {
+			t.Fatalf("rates = %+v, want first pass 1/1", response.Rates)
+		}
+	})
+}
+
+// TestReportCheckWaitSkipsRunStartedAfterVoid checks check wait samples are skipped only when both the void and first run_started exist and run_started follows the void by event id.
+func TestReportCheckWaitSkipsRunStartedAfterVoid(t *testing.T) {
+	cases := []struct {
+		name       string
+		runStarted bool
+		voided     bool
+		runAfter   bool
+		wantCount  int64
+	}{
+		{name: "run started after segment voided", runStarted: true, voided: true, runAfter: true, wantCount: 0},
+		{name: "run started before segment voided", runStarted: true, voided: true, runAfter: false, wantCount: 1},
+		{name: "run_started event missing", runStarted: false, voided: true, runAfter: true, wantCount: 1},
+		{name: "segment_voided event missing", runStarted: true, voided: false, runAfter: true, wantCount: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, db, _ := newReportTestService(t)
+			reportTestCreateTarget(t, svc, db, "main", nil, "")
+			from := reportTestNow.Add(-time.Hour)
+			started := from.Add(3 * time.Minute)
+			voidedAt := from.Add(5 * time.Minute)
+			seg := reportTestInsertSegment(t, svc, db, segmentRow{
+				State:      "voided",
+				AcceptedAt: from.Add(time.Minute),
+				Ended:      reportTestTimePtr(voidedAt),
+			})
+			reportTestCreateRun(t, svc, db, seg.ID, runRow{
+				Verdict: "other",
+				Started: reportTestTimePtr(started),
+			})
+			runStartedDraft := EventDraft{Type: "run_started", At: started, Payload: map[string]any{"segment_id": seg.ID}}
+			voidedDraft := EventDraft{Type: "segment_voided", At: voidedAt, Payload: map[string]any{"segment_id": seg.ID, "reason": "cancelled"}}
+			var drafts []EventDraft
+			switch {
+			case tc.runStarted && tc.voided && tc.runAfter:
+				drafts = []EventDraft{voidedDraft, runStartedDraft}
+			case tc.runStarted && tc.voided:
+				drafts = []EventDraft{runStartedDraft, voidedDraft}
+			case tc.voided:
+				drafts = []EventDraft{voidedDraft}
+			case tc.runStarted:
+				drafts = []EventDraft{runStartedDraft}
+			}
+			if len(drafts) > 0 {
+				reportTestAppendEvents(t, svc, db, "main", drafts...)
+			}
+			response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+			if err != nil {
+				t.Fatalf("Report: %v", err)
+			}
+			histogram := reportFindHistogram(t, response.Performance.Histograms, "merge_train_check_wait_seconds", map[string]string{"kind": "segment"})
+			if histogram.Count != tc.wantCount {
+				t.Fatalf("check wait count = %d, want %d", histogram.Count, tc.wantCount)
+			}
+		})
+	}
+}
+
 // TestReportNonActionsCheckRunLifecyclePersistence checks a required non-Actions check run is persisted and reported.
 func TestReportNonActionsCheckRunLifecyclePersistence(t *testing.T) {
 	env := newCheckLifecycleEnv(t, nil)
