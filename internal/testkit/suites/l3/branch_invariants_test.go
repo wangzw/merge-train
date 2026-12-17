@@ -513,7 +513,7 @@ func branchInvariantsOtherTargetNoShortcut(t *testing.T) {
 	if !strings.Contains(strings.ToLower(problem.Title+" "+problem.Detail), "branch") {
 		t.Fatalf("other target problem = title %q detail %q, want branch prefix detail", problem.Title, problem.Detail)
 	}
-	problem.requireNoExtensions(t)
+	problem.requireInt(t, "branch_in_flight", firstResp.SegmentID)
 	branchInvariantsRequireStatusUnchanged(t, mainStatusBefore, api.status("main"))
 	branchInvariantsRequireEventsUnchanged(t, mainEventsBefore, api.events("main"))
 	branchInvariantsRequireStatusUnchanged(t, releaseStatusBefore, api.status("release"))
