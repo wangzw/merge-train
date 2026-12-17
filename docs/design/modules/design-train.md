@@ -43,7 +43,7 @@
 | operationId | 方法与路径 | 请求 | 成功应答 |
 |---|---|---|---|
 | `train.status` | `GET /api/v1/trains/{target}/status` | 路径参数 `target` | `target`、`target_head`、`next_base`、`segments`、`resources`、`broken`、`paused`、`observed_at`、`cursor`；`segments` 含每个未落地合并段的完整状态 |
-| `train.submit` | `POST /api/v1/trains/submit` | `target`、`branch`、`head`、`base`、`tag`、`requested_by`、可选 `mode`、条件 `reason` | `segment_id`、`state`、`position`、`voided_segments`、`cursor` |
+| `train.submit` | `POST /api/v1/trains/submit` | `target`、`branch`、`head`、`base`、`tag`、`requested_by`、可选 `mode`、条件 `reason` | `segment_id`、`state`、`position`、`accepted_at`、`voided_segments`、`cursor` |
 | `train.cancel` | `POST /api/v1/trains/segments/{id}/cancel` | 路径参数 `id`；`reason`、`requested_by` | `voided_segments`、`next_base`、`cursor` |
 | `train.retry` | `POST /api/v1/trains/segments/{id}/retry` | 路径参数 `id`；`requested_by` | `state`、`cursor` |
 | `train.accept` | `POST /api/v1/trains/segments/{id}/accept` | 路径参数 `id`；`reason`、`requested_by` | `state`、`cursor` |
@@ -98,7 +98,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 | `resources` | object | 资源可用量。self-hosted 按 label 给出 `online`、`busy`、`pending`、`available`；hosted 给出 `max_concurrent_jobs`、`in_progress`、`pending`、`available`，未设上限时 `available` 为 `null`。`busy` 与 `in_progress` 包含仓库内全部在跑的检查；`pending` 是本服务已放行但 GitHub 快照尚未反映的预约，`available` 已扣除它 |
 | `broken` | null 或 object | `null` 表示正常；对象含 `since`、`failing`、`last_passed` |
 | `paused` | false 或 object | `false` 表示未暂停；对象含 `since`、`reason` |
-| `observed_at` | time | 快照时间 |
+| `observed_at` | time | 快照里的 target head 最近一次从 GitHub 记录下来的时间，由周期 tick、sync 与落地更新；提交校验也会读 GitHub，但不更新它。不是本次查询的时间；可能早于本次调用，也可能早于同一应答里合并段的 `accepted_at` |
 | `cursor` | integer | 该 target 的事件游标，取 `targets.last_cursor`，供 `train.events` 与 `train.watch` 使用 |
 
 `blocked_by` 的取值为 `failure_pending`、`branch_protected`、`breakage`、`paused`、`resources`、`predecessor_not_landed`、`waiting_for_check`、`none`。它按这个顺序取第一个成立的阻塞原因；`blocked_detail` 给出具体数值、规则名或关联 id。每个未落地合并段的阻塞原因直接在该段上，服务不提供单独的单段查询。
@@ -197,7 +197,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 
 `next_base` 是会话构建下一个合并段时使用的 `base`。`segments` 只列未落地的合并段，已落地与已作废的记录用 `train.report` 查询。合并段是 `base..head` 的线性区间，可以包含多个提交和多个工作分支；具体提交不展开，需要时用 `git log base..head` 查看。`resources` 是调度参考，不是提交许可；提交时服务按当时的资源与容量重新判定。`failure` 给出失败证据，调用方据此选择 `train.retry`、`train.accept` 或 `train.cancel`。
 
-快照来自 SQLite，不是实时的 GitHub 查询。GitHub 不可达时仍返回上次轮询的结果，`observed_at` 说明它的时间。查询不锁下一基点，提交时服务会再次校验；下一基点在查询后前进是正常情况，提交返回 409 并给出新的 `next_base`。
+快照来自 SQLite，不是实时的 GitHub 查询。GitHub 不可达时仍返回上次轮询的结果。`observed_at` 是快照里的 target head 最近一次从 GitHub 记录下来的时间，由周期 tick、sync 与落地更新，提交校验也会读 GitHub，但不更新它；它不是本次查询的时间，可能早于本次调用，也可能早于同一应答里合并段的 `accepted_at`。查询不锁下一基点，提交时服务会再次校验；下一基点在查询后前进是正常情况，提交返回 409 并给出新的 `next_base`。
 
 ### `train.submit`
 
@@ -234,7 +234,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 1. `target` 匹配 `allowed-targets`，否则 `invalid-request`；target 不以 `train/` 开头；target 分支在远端存在，否则 `not-found`。
 2. `branch` 在远端存在，且当前 head 等于请求的 `head`。分支不存在为 `not-found`；head 不同为 `conflict`，应答带 `actual_head`。
 3. `branch` 以 `train/<target>/` 开头且不等于 target，否则 `invalid-request`。
-4. 幂等短路：同一 `target`、`branch` 与 `head` 的未落地合并段已存在时，若请求 `mode` 与该段 `kind` 一致，返回该段的 `segment_id`、原 `state`、`position`、`cursor` 与空 `voided_segments`，不再执行后面的校验，也不重复取消后续合并段；`mode` 与已有段 `kind` 不一致时返回 `conflict`，带 `branch_in_flight`。
+4. 幂等短路：同一 `target`、`branch` 与 `head` 的未落地合并段已存在时，若请求 `mode` 与该段 `kind` 一致，返回该段的 `segment_id`、原 `state`、`position`、`accepted_at`、`cursor` 与空 `voided_segments`，不再执行后面的校验，也不重复取消后续合并段；`mode` 与已有段 `kind` 不一致时返回 `conflict`，带 `branch_in_flight`。
 5. 同一 `branch`（不分 target）且 head 不同的未落地合并段存在时返回 `conflict`，应答带 `branch_in_flight`；调用方先用 `train.cancel` 取消旧合并段。
 6. 普通模式：`base` 等于下一基点，否则 `conflict`，带 `next_base` 与 `current_target_head`；target 处于断枝或暂停时返回 `invalid-state`；未落地合并段数达到 `train-capacity` 时返回 `conflict`，带 `capacity`。
 7. urgent 模式：`reason` 非空，否则 `invalid-request`；target 暂停时返回 `invalid-state`，断枝不阻止 urgent；`base` 是有效插入点，即 target head 或某个未落地合并段的 head，否则 `conflict`，应答带 `next_base` 与 `insert_points`；计算插入点之后将被作废的段集合后，若 `未落地段数 - 被作废段数 + 1 > train-capacity`，返回 `conflict`，带 `capacity`。
@@ -264,6 +264,7 @@ urgent 模式：
 | `segment_id` | 合并段 id，也是接收顺序 |
 | `state` | `accepted`；幂等命中时为原记录的状态 |
 | `position` | 在未落地合并段中的位置，从 1 开始 |
+| `accepted_at` | 合并段的接收时间，UTC；幂等命中时为原记录的时间 |
 | `voided_segments` | urgent 插入时一并作废的合并段 id；普通模式为空数组 |
 | `cursor` | 事件游标 |
 
@@ -274,6 +275,7 @@ urgent 模式：
   "segment_id": 43,
   "state": "accepted",
   "position": 3,
+  "accepted_at": "2026-12-14T09:39:12Z",
   "voided_segments": [],
   "cursor": 1843
 }
@@ -301,6 +303,7 @@ urgent 成功示例：
   "segment_id": 44,
   "state": "accepted",
   "position": 2,
+  "accepted_at": "2026-12-14T10:00:08Z",
   "voided_segments": [42, 43],
   "cursor": 1861
 }
@@ -409,7 +412,7 @@ Content-Type: application/json
 
 重跑一个失败合并段的检查。请求只有路径参数 `segment_id` 与必填的 `requested_by`。服务只接受 `state=failed` 的合并段，否则 `invalid-state`；target 处于暂停，或 target 断枝且该段是普通段时，也返回 `invalid-state`。urgent 合并段不受断枝限制。
 
-服务在一个事务里完成接受边界：找出所有包含失败 required check 的 workflow run；若没有关联 workflow run（失败只来自 commit status），返回 `invalid-state`，合并段保持 `failed`，调用方只能 accept 或 cancel。否则把合并段改为 `checking`，追加一条 `segment_retry_requested` 事件（payload 含 `segment_id`、`requested_by` 与本次重跑的 `run_ids`），并为每个 run 写入一条 `actions.kind=rerun_failed_jobs` 的 pending 意图，记录重跑前的 `run_attempt`。事务提交后返回 `state=checking` 与 cursor；各 run 的 `RerunFailedJobs` 由动作执行器逐个调用，作为独立 actions 记录对账。部分 run 调用失败时动作保持 pending，由下一 tick 按 `WorkflowRun(runID)` 的 attempt 与 `MayHaveSucceeded` 对账后补发，不重复调用已生效的 run，也不产生第二条 `segment_retry_requested`。同 run 内其他失败 job 随 GitHub 的 run 粒度一并重跑，但不进入失败证据。重跑启动后追加 `run_started` 事件，`trigger=retry`。重跑后再次失败时，合并段回到 `failed`，失败证据更新。返回 `state`、`cursor`。
+服务在一个事务里完成接受边界：找出所有包含失败 required check 的 workflow run；若没有关联 workflow run（失败只来自 commit status），返回 `invalid-state`，合并段保持 `failed`，调用方只能 accept 或 cancel。否则把合并段改为 `checking`，追加一条 `segment_retry_requested` 事件（payload 含 `segment_id`、`requested_by` 与本次重跑的 `run_ids`），并为每个 run 写入一条 `actions.kind=rerun_failed_jobs` 的 pending 意图，记录重跑前的 `run_attempt`。事务提交后返回 `state=checking` 与 cursor；各 run 的 `RerunFailedJobs` 由动作执行器逐个调用，作为独立 actions 记录对账。部分 run 调用失败时动作保持 pending，由下一 tick 按 `WorkflowRun(runID)` 的 attempt 与 `MayHaveSucceeded` 对账后补发，不重复调用已生效的 run，也不产生第二条 `segment_retry_requested`。同 run 内其他失败 job 随 GitHub 的 run 粒度一并重跑，但不进入失败证据。重跑启动后追加 `run_started` 事件，`trigger=retry`。重跑后再次失败时，合并段回到 `failed`，失败证据更新。重跑通过后，合并段照常进入 `passed` 并按顺序落地，不需要再调用 `train.accept`。返回 `state`、`cursor`。
 
 ```json
 {
@@ -444,7 +447,7 @@ Content-Type: application/json
 }
 ```
 
-`accept` 是调用方对失败的显式接受。服务不判断测试是否间歇，也不要求 issue 号；调用方把理由写进 `reason`，由 workflow 自己维护关联记录。
+`accept` 是调用方对失败的显式接受。`train.accept` 只用于调用方决定带着这次失败落地、不要求一次通过的运行，例如已登记的间歇性失败。服务不判断测试是否间歇，也不要求 issue 号；调用方把理由写进 `reason`，由 workflow 自己维护关联记录。
 
 `train.cancel` 也可以用于失败合并段：作废该段与所有后续合并段，返回 `voided_segments` 与 `next_base`。
 
@@ -510,7 +513,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 字段包括 `target`、`from`、`to`、`landed`、`voided`、`checks`、`rates`、`breakages`、`retries`、`urgent_inserts`、`performance` 与 `has_more`。`landed` 每项含 `segment_id`、`tag`、`base`、`head`、`landed_at`、`duration_seconds`，`base..head` 是落地提交范围；`voided` 每项含 `segment_id`、`tag`、`reason`（枚举）、`reason_detail`（自由文本）、`voided_at`；`breakages` 每项含 `since`、`failing`，已关闭时含 `closed_at`。`tag` 取提交时传给 `train.submit` 的 `tag` 原值，不截断也不转换，长度不设上限，很长的 `tag` 会让应答变大；MCP 调用超过 `mcp.max-result-bytes` 时，用 `limit` 或 `since` 缩小范围。提交时未提供 `tag`，或已作废的合并段记录已按 `train.history-retention` 清理时，`tag` 为空字符串，字段不省略，也不返回 `null`；记录已清理只在保留期边界上出现：`train.history-retention` 最短 30 天，与报告窗口相同。已作废的合并段记录缺失时，该作废条目仍照常返回。
 
-统计口径：`checks.runs` 是窗口内结束的检查运行数；`checks.passed` 与 `checks.failed` 按首次判定结果计数；`checks.median_run_seconds` 是这些运行 `ended_at - started_at` 的中位数。`landed[].duration_seconds = landed_at - accepted_at`，向下取整到秒。`rates.first_pass = first_pass_numerator / first_pass_denominator`，其中分母是窗口内已落地的合并段数，分子是其中第一次检查运行即通过、未发生 retry 或 accept 的合并段数；没有已落地段时两个字段为 0，`first_pass` 省略。`rates.median_time_to_land_seconds` 是已落地 `duration_seconds` 的中位数，偶数取中间两值平均并向下取整。`retries` 是窗口内 `train.retry` 操作接受的次数，按 `segment_retry_requested` 事件计数；一次操作重跑多个 run 仍计一次。`urgent_inserts` 是窗口内 `kind=urgent` 合并段的接收数，按 `segment_accepted` 事件计数。计数与直方图按事件发生时间或检查完成时间落在 `[from, to]` 统计。
+统计口径：`checks.runs` 是窗口内、在所属合并段仍处于检查中时结束的工作流运行数，合并段判定后才结束的运行不计入；`checks.passed` 与 `checks.failed` 按首次判定结果计数；`checks.median_run_seconds` 是这些运行 `ended_at - started_at` 的中位数。`checks` 只计入合并段仍处于检查中时结束的工作流运行，`performance.jobs` 在每个检查完成时计数，因此仍在运行的工作流里已完成的检查只出现在后者。`landed[].duration_seconds = landed_at - accepted_at`，向下取整到秒。`rates.first_pass = first_pass_numerator / first_pass_denominator`，其中分母是窗口内已落地的合并段数，分子是其中第一次检查运行即通过、未发生 retry 或 accept 的合并段数；没有已落地段时两个字段为 0，`first_pass` 省略。`rates.median_time_to_land_seconds` 是已落地 `duration_seconds` 的中位数，偶数取中间两值平均并向下取整。`retries` 是窗口内 `train.retry` 操作接受的次数，按 `segment_retry_requested` 事件计数；一次操作重跑多个 run 仍计一次。`urgent_inserts` 是窗口内 `kind=urgent` 合并段的接收数，按 `segment_accepted` 事件计数。计数与直方图按事件发生时间或检查完成时间落在 `[from, to]` 统计。
 
 `performance` 供优化 CI 使用，包含 `histograms` 与 `jobs`：
 
