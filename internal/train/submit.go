@@ -147,16 +147,12 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		return SubmitResponse{}, submitBranchHeadProblem(s, err, "target not found", "target branch does not exist")
 	}
 
-	target, found, err := s.store.targetByKey(s.db, a.repo, req.Target)
+	facts, err := s.loadSubmitFacts(s.db, req.Target, req.Branch)
 	if err != nil {
-		return SubmitResponse{}, newStoreProblem(s, "loading target", err)
+		return SubmitResponse{}, newStoreProblem(s, "loading submit facts", err)
 	}
-	if !found || target.InvalidAt != nil {
+	if !facts.Found {
 		return SubmitResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
-	}
-	open, err := s.store.openSegments(s.db, a.repo, req.Target)
-	if err != nil {
-		return SubmitResponse{}, newStoreProblem(s, "listing open segments", err)
 	}
 
 	actualHead, err := gh.BranchHead(ctx, req.Branch)
@@ -164,7 +160,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		return SubmitResponse{}, submitBranchHeadProblem(s, err, "branch not found", "segment branch does not exist")
 	}
 	if actualHead != req.Head {
-		ext := submitConflictFields(mode, target, open, problem.Extensions{"actual_head": actualHead})
+		ext := submitConflictFields(mode, facts.Target, facts.Open, problem.Extensions{"actual_head": actualHead})
 		return SubmitResponse{}, newConflictProblem("head mismatch", "submitted head does not match the remote branch head", ext)
 	}
 
@@ -172,115 +168,19 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		return SubmitResponse{}, newInvalidRequestProblem("branch must start with train/<target>/ and must not be the target", nil)
 	}
 
-	wantKind := submitKindForMode(mode)
-	for _, seg := range open {
-		if seg.Branch != req.Branch || seg.Head != req.Head {
-			continue
-		}
-		if seg.Kind == wantKind {
-			return SubmitResponse{
-				SegmentID:      seg.ID,
-				State:          seg.State,
-				Position:       openPosition(open, seg.ID),
-				AcceptedAt:     seg.AcceptedAt.UTC(),
-				VoidedSegments: []int64{},
-				Cursor:         target.LastCursor,
-			}, nil
-		}
-		ext := submitConflictFields(mode, target, open, problem.Extensions{"branch_in_flight": seg.ID})
-		return SubmitResponse{}, newConflictProblem("branch is already in flight", "branch already has an open segment with a different mode", ext)
+	plan, perr := decideSubmit(facts.Target, facts.Open, facts.SameBranch, facts.Undecided, req, mode, s.cfg.TrainCapacity)
+	if perr != nil {
+		return SubmitResponse{}, perr
 	}
-
-	existing, ok, err := submitOpenSegmentByBranch(s.db, a.repo, req.Branch)
-	if err != nil {
-		return SubmitResponse{}, newStoreProblem(s, "checking branch in flight", err)
-	}
-	if ok {
-		ext := submitConflictFields(mode, target, open, problem.Extensions{"branch_in_flight": existing.ID})
-		return SubmitResponse{}, newConflictProblem("branch is already in flight", "branch already has an open segment", ext)
-	}
-
-	nextBase := nextBaseFor(target, open)
-	insertPoints := submitInsertPoints(target, open)
-	var remaining []segmentRow
-	var toVoidStart int
-
-	if mode == submitModeNormal {
-		if req.Base != nextBase {
-			ext := submitConflictFields(mode, target, open, problem.Extensions{
-				"next_base":           nextBase,
-				"current_target_head": target.TargetHead,
-			})
-			return SubmitResponse{}, newConflictProblem("base is stale", "base must equal next_base", ext)
-		}
-		if submitTargetBroken(target) {
-			return SubmitResponse{}, newInvalidStateProblem("target is broken", "target is broken and does not accept normal submissions", nil)
-		}
-		if target.Paused {
-			return SubmitResponse{}, newInvalidStateProblem("target is paused", "target is paused", nil)
-		}
-		if len(open) >= s.cfg.TrainCapacity {
-			ext := submitConflictFields(mode, target, open, problem.Extensions{"capacity": s.cfg.TrainCapacity})
-			return SubmitResponse{}, newConflictProblem("train capacity reached", "open segments have reached train_capacity", ext)
-		}
-		remaining = open
-	} else {
-		if strings.TrimSpace(req.Reason) == "" {
-			return SubmitResponse{}, newInvalidRequestProblem("reason is required for urgent mode", nil)
-		}
-		if len(req.Reason) > submitMaxReasonBytes {
-			return SubmitResponse{}, newInvalidRequestProblem("reason must be at most 1024 bytes", nil)
-		}
-		if target.Paused {
-			return SubmitResponse{}, newInvalidStateProblem("target is paused", "target is paused", nil)
-		}
-		insertionIdx := -1
-		if req.Base != target.TargetHead {
-			insertionIdx = -2
-			for i, seg := range open {
-				if seg.Head == req.Base {
-					insertionIdx = i
-					break
-				}
-			}
-			if insertionIdx == -2 {
-				ext := submitConflictFields(mode, target, open, problem.Extensions{
-					"next_base":     nextBase,
-					"insert_points": insertPoints,
-				})
-				return SubmitResponse{}, newConflictProblem("base is not an insert point", "urgent base must be the target head or the head of an open segment", ext)
-			}
-		}
-		remaining = open[:insertionIdx+1]
-		toVoidStart = insertionIdx + 1
-		voidedCount := len(open) - len(remaining)
-		if len(open)-voidedCount+1 > s.cfg.TrainCapacity {
-			ext := submitConflictFields(mode, target, open, problem.Extensions{"capacity": s.cfg.TrainCapacity})
-			return SubmitResponse{}, newConflictProblem("train capacity reached", "urgent insert would exceed train_capacity", ext)
-		}
-		unknownSeg, _, err := findUnknownLandingSegment(s, s.db, a.repo, req.Target)
-		if err != nil {
-			return SubmitResponse{}, newStoreProblem(s, "checking unknown landing", err)
-		}
-		if unknownSeg != nil {
-			unknownIdx := -1
-			for i, seg := range open {
-				if seg.ID == unknownSeg.ID {
-					unknownIdx = i
-					break
-				}
-			}
-			if unknownIdx > insertionIdx {
-				return SubmitResponse{}, urgentLandingUnknownProblem(unknownSeg.ID)
-			}
-		}
+	if plan.Replay != nil {
+		return submitReplayResponse(facts.Target, facts.Open, *plan.Replay), nil
 	}
 
 	if err := s.gitRepo().validateLinear(ctx, req.Base, req.Head); err != nil {
 		if isContextError(err) {
 			return SubmitResponse{}, contextProblem(s, err)
 		}
-		ext := submitConflictFields(mode, target, open, nil)
+		ext := submitConflictFields(mode, facts.Target, facts.Open, nil)
 		switch {
 		case errors.Is(err, errNotDescendant):
 			return SubmitResponse{}, newConflictProblem("head is not a linear descendant of base", "base must be an ancestor of head", ext)
@@ -312,7 +212,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				return submitInsertError(tx, a.repo, req.Branch, err)
 			}
 			inserted = true
-			updated := target
+			updated := facts.Target
 			updated.NextBase = req.Head
 			updated.Updated = now
 			if err := s.store.updateTarget(tx, updated); err != nil {
@@ -333,7 +233,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 					RequestedBy:   req.RequestedBy,
 				},
 			})
-			updatedOpen := append(append([]segmentRow(nil), open...), seg)
+			updatedOpen := append(append([]segmentRow(nil), facts.Open...), seg)
 			resp = SubmitResponse{
 				SegmentID:      seg.ID,
 				State:          "accepted",
@@ -349,21 +249,22 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			return nil
 		})
 		if err != nil {
-			return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, target, open, req, err)
+			return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, facts.Target, facts.Open, req, err)
 		}
 		resp.Cursor = result.Cursor
 		return resp, nil
 	}
 
+	remaining := submitRemainingAfterVoid(facts.Open, plan.VoidFromID)
 	var voidedOutcome voidOutcome
 	inserted := false
 	result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
 		now := s.clockNow()
 		voided := []int64{}
-		if toVoidStart < len(open) {
+		if plan.VoidFromID > 0 {
 			outcome, err := voidSegmentsTx(ctx, tx, s.store, a.repo, b, voidRequest{
-				Target:        target,
-				FromID:        open[toVoidStart].ID,
+				Target:        facts.Target,
+				FromID:        plan.VoidFromID,
 				VoidedAt:      now,
 				TargetReason:  "urgent_insert",
 				NextReason:    "urgent_insert",
@@ -396,7 +297,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			return submitInsertError(tx, a.repo, req.Branch, err)
 		}
 		inserted = true
-		updated := target
+		updated := facts.Target
 		updated.NextBase = req.Head
 		updated.Updated = now
 		if err := s.store.updateTarget(tx, updated); err != nil {
@@ -436,10 +337,167 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		return nil
 	})
 	if err != nil {
-		return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, target, open, req, err)
+		return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, facts.Target, facts.Open, req, err)
 	}
 	resp.Cursor = result.Cursor
 	return resp, nil
+}
+
+type submitPlan struct {
+	Replay     *segmentRow
+	VoidFromID int64
+}
+
+type submitFacts struct {
+	Target     targetRow
+	Found      bool
+	Open       []segmentRow
+	SameBranch *segmentRow
+	Undecided  *segmentRow
+}
+
+func (s *Service) loadSubmitFacts(tx *gorm.DB, target, branch string) (submitFacts, error) {
+	repo := s.repoKey()
+	var facts submitFacts
+	row, found, err := s.store.targetByKey(tx, repo, target)
+	if err != nil {
+		return submitFacts{}, err
+	}
+	facts.Target = row
+	facts.Found = found && row.InvalidAt == nil
+	open, err := s.store.openSegments(tx, repo, target)
+	if err != nil {
+		return submitFacts{}, err
+	}
+	facts.Open = open
+	sameBranch, ok, err := submitOpenSegmentByBranch(tx, repo, branch)
+	if err != nil {
+		return submitFacts{}, err
+	}
+	if ok {
+		same := sameBranch
+		facts.SameBranch = &same
+	}
+	undecided, _, err := findUnknownLandingSegment(s, tx, repo, target)
+	if err != nil {
+		return submitFacts{}, err
+	}
+	if undecided != nil {
+		facts.Undecided = undecided
+	}
+	return facts, nil
+}
+
+func decideSubmit(target targetRow, open []segmentRow, sameBranch *segmentRow, undecided *segmentRow, req SubmitRequest, mode string, capacity int) (submitPlan, *problem.Error) {
+	wantKind := submitKindForMode(mode)
+	if sameBranch != nil {
+		inTarget := sameBranch.Repo == target.Repo && sameBranch.Target == target.Target
+		if inTarget && sameBranch.Head == req.Head {
+			if sameBranch.Kind == wantKind {
+				replay := *sameBranch
+				return submitPlan{Replay: &replay}, nil
+			}
+			ext := submitConflictFields(mode, target, open, problem.Extensions{"branch_in_flight": sameBranch.ID})
+			return submitPlan{}, newConflictProblem("branch is already in flight", "branch already has an open segment with a different mode", ext)
+		}
+		ext := submitConflictFields(mode, target, open, problem.Extensions{"branch_in_flight": sameBranch.ID})
+		return submitPlan{}, newConflictProblem("branch is already in flight", "branch already has an open segment", ext)
+	}
+
+	nextBase := nextBaseFor(target, open)
+	if mode == submitModeNormal {
+		if req.Base != nextBase {
+			ext := submitConflictFields(mode, target, open, problem.Extensions{
+				"next_base":           nextBase,
+				"current_target_head": target.TargetHead,
+			})
+			return submitPlan{}, newConflictProblem("base is stale", "base must equal next_base", ext)
+		}
+		if submitTargetBroken(target) {
+			return submitPlan{}, newInvalidStateProblem("target is broken", "target is broken and does not accept normal submissions", nil)
+		}
+		if target.Paused {
+			return submitPlan{}, newInvalidStateProblem("target is paused", "target is paused", nil)
+		}
+		if len(open) >= capacity {
+			ext := submitConflictFields(mode, target, open, problem.Extensions{"capacity": capacity})
+			return submitPlan{}, newConflictProblem("train capacity reached", "open segments have reached train_capacity", ext)
+		}
+		return submitPlan{}, nil
+	}
+
+	if strings.TrimSpace(req.Reason) == "" {
+		return submitPlan{}, newInvalidRequestProblem("reason is required for urgent mode", nil)
+	}
+	if len(req.Reason) > submitMaxReasonBytes {
+		return submitPlan{}, newInvalidRequestProblem("reason must be at most 1024 bytes", nil)
+	}
+	if target.Paused {
+		return submitPlan{}, newInvalidStateProblem("target is paused", "target is paused", nil)
+	}
+	insertionIdx := -1
+	if req.Base != target.TargetHead {
+		insertionIdx = -2
+		for i, seg := range open {
+			if seg.Head == req.Base {
+				insertionIdx = i
+				break
+			}
+		}
+		if insertionIdx == -2 {
+			ext := submitConflictFields(mode, target, open, problem.Extensions{
+				"next_base":     nextBase,
+				"insert_points": submitInsertPoints(target, open),
+			})
+			return submitPlan{}, newConflictProblem("base is not an insert point", "urgent base must be the target head or the head of an open segment", ext)
+		}
+	}
+	remaining := open[:insertionIdx+1]
+	if len(remaining)+1 > capacity {
+		ext := submitConflictFields(mode, target, open, problem.Extensions{"capacity": capacity})
+		return submitPlan{}, newConflictProblem("train capacity reached", "urgent insert would exceed train_capacity", ext)
+	}
+	if undecided != nil {
+		unknownIdx := -1
+		for i, seg := range open {
+			if seg.ID == undecided.ID {
+				unknownIdx = i
+				break
+			}
+		}
+		if unknownIdx > insertionIdx {
+			return submitPlan{}, urgentLandingUnknownProblem(undecided.ID)
+		}
+	}
+	voidFromID := int64(0)
+	if insertionIdx+1 < len(open) {
+		voidFromID = open[insertionIdx+1].ID
+	}
+	return submitPlan{VoidFromID: voidFromID}, nil
+}
+
+func submitRemainingAfterVoid(open []segmentRow, voidFromID int64) []segmentRow {
+	if voidFromID == 0 {
+		return open
+	}
+	remaining := make([]segmentRow, 0, len(open))
+	for _, seg := range open {
+		if seg.ID < voidFromID {
+			remaining = append(remaining, seg)
+		}
+	}
+	return remaining
+}
+
+func submitReplayResponse(target targetRow, open []segmentRow, seg segmentRow) SubmitResponse {
+	return SubmitResponse{
+		SegmentID:      seg.ID,
+		State:          seg.State,
+		Position:       openPosition(open, seg.ID),
+		AcceptedAt:     seg.AcceptedAt.UTC(),
+		VoidedSegments: []int64{},
+		Cursor:         target.LastCursor,
+	}
 }
 
 func submitKindForMode(mode string) string {
