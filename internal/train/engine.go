@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"reflect"
 	"sort"
-	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -17,7 +16,7 @@ import (
 )
 
 type targetRegistrationLock struct {
-	mu   sync.Mutex
+	lock cancelableLock
 	refs int
 }
 
@@ -584,7 +583,10 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		return a, nil
 	}
 
-	unlock := s.lockTargetRegistration(target)
+	unlock, lockErr := s.lockTargetRegistration(ctx, target)
+	if lockErr != nil {
+		return nil, contextProblem(s, lockErr)
+	}
 	defer unlock()
 	row, found, err = s.store.targetByKey(s.db, repo, target)
 	if err != nil {
@@ -787,21 +789,26 @@ func (s *Service) registrationTargetMissing(ctx context.Context, target string, 
 	return nil, newNotFoundProblem("target not found", "target branch does not exist")
 }
 
-func (s *Service) lockTargetRegistration(target string) func() {
+func (s *Service) lockTargetRegistration(ctx context.Context, target string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.regMu.Lock()
 	if s.regLocks == nil {
 		s.regLocks = make(map[string]*targetRegistrationLock)
 	}
 	lock := s.regLocks[target]
 	if lock == nil {
-		lock = &targetRegistrationLock{}
+		lock = &targetRegistrationLock{lock: newCancelableLock()}
 		s.regLocks[target] = lock
 	}
 	lock.refs++
 	s.regMu.Unlock()
-	lock.mu.Lock()
-	return func() {
-		lock.mu.Unlock()
+
+	releaseRef := func() {
 		s.regMu.Lock()
 		lock.refs--
 		if lock.refs == 0 && s.regLocks[target] == lock {
@@ -809,6 +816,15 @@ func (s *Service) lockTargetRegistration(target string) func() {
 		}
 		s.regMu.Unlock()
 	}
+	unlock, err := lock.lock.lock(ctx)
+	if err != nil {
+		releaseRef()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		releaseRef()
+	}, nil
 }
 
 func (s *Service) reserveTargetSlot(target string) (bool, error) {

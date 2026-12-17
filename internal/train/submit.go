@@ -276,7 +276,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		}
 	}
 
-	if err := newGitRepo(s.repoRoot).validateLinear(ctx, req.Base, req.Head); err != nil {
+	if err := s.gitRepo().validateLinear(ctx, req.Base, req.Head); err != nil {
 		if isContextError(err) {
 			return SubmitResponse{}, contextProblem(s, err)
 		}

@@ -18,11 +18,12 @@ var (
 )
 
 type gitRepo struct {
-	root string
+	root      string
+	fetchLock cancelableLock
 }
 
 func newGitRepo(root string) *gitRepo {
-	return &gitRepo{root: root}
+	return &gitRepo{root: root, fetchLock: newCancelableLock()}
 }
 
 func (g *gitRepo) validateLinear(ctx context.Context, base, head string) error {
@@ -53,6 +54,17 @@ func (g *gitRepo) validateLinear(ctx context.Context, base, head string) error {
 }
 
 func (g *gitRepo) ensureCommits(ctx context.Context, base, head string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if g.hasCommit(ctx, base) && g.hasCommit(ctx, head) {
+		return nil
+	}
+	unlock, err := g.fetchLock.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if g.hasCommit(ctx, base) && g.hasCommit(ctx, head) {
 		return nil
 	}

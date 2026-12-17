@@ -40,6 +40,7 @@ type Options struct {
 type Service struct {
 	cfg           Config
 	repoRoot      string
+	fetchLock     cancelableLock
 	db            *gorm.DB
 	store         *store
 	logger        *slog.Logger
@@ -104,6 +105,7 @@ func New(opts Options) (*Service, error) {
 	svc := &Service{
 		cfg:             cfg,
 		repoRoot:        opts.RepoRoot,
+		fetchLock:       newCancelableLock(),
 		db:              opts.DB,
 		logger:          logger,
 		clock:           clk,
@@ -250,6 +252,16 @@ func (s *Service) repoKey() string {
 		return ""
 	}
 	return s.cfg.GitHub.Owner + "/" + s.cfg.GitHub.Repo
+}
+
+func (s *Service) gitRepo() *gitRepo {
+	if s == nil {
+		return newGitRepo("")
+	}
+	if s.fetchLock == nil {
+		return newGitRepo(s.repoRoot)
+	}
+	return &gitRepo{root: s.repoRoot, fetchLock: s.fetchLock}
 }
 
 func githubBackoffMax(pollInterval time.Duration) time.Duration {
