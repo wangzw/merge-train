@@ -2,6 +2,8 @@ package observe
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -96,6 +98,20 @@ func projectTrainView(status trainStatus, now time.Time) TrainView {
 		Paused:     projectPaused(status.Paused),
 		Resources:  projectResources(status.Resources),
 	}
+}
+
+// trainViewETag hashes the JSON content of view with every age_seconds zeroed, because that field
+// advances with call time while the snapshot the client already holds is unchanged.
+func trainViewETag(view TrainView) string {
+	content := view
+	content.Segments = make([]SegmentView, len(view.Segments))
+	for index, segment := range view.Segments {
+		segment.AgeSeconds = 0
+		content.Segments[index] = segment
+	}
+	encoded, _ := json.Marshal(content)
+	digest := sha256.Sum256(encoded)
+	return `W/"` + hex.EncodeToString(digest[:]) + `"`
 }
 
 func segmentPhase(segment trainSegment) string {
@@ -263,11 +279,7 @@ func (s *viewsService) handleTrain(ctx context.Context, in TrainRequest, meta *s
 		return nil, viewsDependencyFailure(err)
 	}
 	view := projectTrainView(status, s.now())
-	etagTarget := view.Target
-	if etagTarget == "" {
-		etagTarget = target
-	}
-	etag := etagFor(etagTarget, view.Cursor, view.ObservedAt)
+	etag := trainViewETag(view)
 	if etagMatches(in.IfNoneMatch, etag) {
 		reply := speedhttp.EmptyReply(nethttp.StatusNotModified)
 		return withObserveTrainHeaders(reply, etag, view.Cursor), nil

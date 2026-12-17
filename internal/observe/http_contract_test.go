@@ -6,7 +6,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wangzw/merge-train/internal/problem"
 )
@@ -216,21 +215,9 @@ func TestCauseText(t *testing.T) {
 	}
 }
 
-// TestETagFormatAndMatch checks the quoted ETag format, target escaping, and
-// weak comparison across single tags, lists, weak tags and the wildcard.
-func TestETagFormatAndMatch(t *testing.T) {
-	observed := time.Unix(1000, 0).UTC()
-	if got := etagFor("main", 1842, observed); got != `"main-1842-1000"` {
-		t.Errorf("etagFor(main) = %q, want %q", got, `"main-1842-1000"`)
-	}
-	if got := etagFor(`br"anch\1`, 7, observed); got != `"br\"anch\\1-7-1000"` {
-		t.Errorf("etagFor(escaped) = %q, want %q", got, `"br\"anch\\1-7-1000"`)
-	}
-	if got := etagFor("integ/release-1", 3, observed); got != `"integ/release-1-3-1000"` {
-		t.Errorf("etagFor(slash) = %q", got)
-	}
-
-	etag := etagFor("main", 1842, observed)
+// TestETagMatch checks weak comparison across single tags, lists, weak tags and the wildcard.
+func TestETagMatch(t *testing.T) {
+	etag := `"main-1842-1000"`
 	weak := "W/" + etag
 	cases := []struct {
 		name        string
@@ -245,6 +232,7 @@ func TestETagFormatAndMatch(t *testing.T) {
 		{name: "wildcard", ifNoneMatch: "*", want: true},
 		{name: "mismatch", ifNoneMatch: `"other-1-2"`, want: false},
 		{name: "prefix is not equal", ifNoneMatch: `"main-1842"`, want: false},
+		{name: "malformed list", ifNoneMatch: `"unterminated`, want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -254,7 +242,17 @@ func TestETagFormatAndMatch(t *testing.T) {
 		})
 	}
 
-	commaETag := etagFor("a,b", 1, observed)
+	if !etagMatches(etag, weak) {
+		t.Errorf("etagMatches(%q, %q) = false, want true", etag, weak)
+	}
+	if !etagMatches(weak, etag) {
+		t.Errorf("etagMatches(%q, %q) = false, want true", weak, etag)
+	}
+	if !etagMatches(weak, weak) {
+		t.Errorf("etagMatches(%q, %q) = false, want true", weak, weak)
+	}
+
+	commaETag := `"a,b-1-1000"`
 	if !etagMatches(commaETag, commaETag) {
 		t.Errorf("etagMatches(%q, %q) = false, want true", commaETag, commaETag)
 	}

@@ -11,7 +11,7 @@ import (
 	nethttp "net/http"
 	"net/http/httptest"
 	"reflect"
-	"strconv"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +60,8 @@ func (f *viewsFakeTrain) Report(context.Context, string, *time.Time, int) (train
 func viewsIntPtr(value int) *int {
 	return &value
 }
+
+var viewsWeakETag = regexp.MustCompile(`^W/"[0-9a-f]{64}"$`)
 
 func viewsNewEngine(t *testing.T, service *viewsService) *gin.Engine {
 	t.Helper()
@@ -761,44 +763,10 @@ func TestProjectTrainViewResources(t *testing.T) {
 	})
 }
 
-// TestETagFormatAndMatching checks ETag escaping and weak, wildcard and list matching.
-func TestETagFormatAndMatching(t *testing.T) {
-	observed := time.Date(2026, 12, 14, 9, 40, 5, 0, time.UTC)
-	unix := strconv.FormatInt(observed.Unix(), 10)
-	cases := []struct {
-		name   string
-		target string
-		cursor int64
-		want   string
-	}{
-		{
-			name:   "simple",
-			target: "main",
-			cursor: 1842,
-			want:   `"main-1842-` + unix + `"`,
-		},
-		{
-			name:   "slash target",
-			target: "integ/release-1",
-			cursor: 7,
-			want:   `"integ/release-1-7-` + unix + `"`,
-		},
-		{
-			name:   "quoted string escaping",
-			target: `a"b\c`,
-			cursor: 1,
-			want:   `"a\"b\\c-1-` + unix + `"`,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := etagFor(tc.target, tc.cursor, observed); got != tc.want {
-				t.Errorf("etagFor(%q, %d) = %s, want %s", tc.target, tc.cursor, got, tc.want)
-			}
-		})
-	}
-
-	etag := etagFor("main", 1842, observed)
+// TestETagMatching checks weak, wildcard and list matching for a weak ETag value.
+func TestETagMatching(t *testing.T) {
+	etag := `"main-1842-1000"`
+	weak := "W/" + etag
 	matchCases := []struct {
 		name        string
 		ifNoneMatch string
@@ -806,21 +774,21 @@ func TestETagFormatAndMatching(t *testing.T) {
 	}{
 		{name: "empty", ifNoneMatch: "", want: false},
 		{name: "whitespace", ifNoneMatch: "   ", want: false},
-		{name: "exact", ifNoneMatch: etag, want: true},
-		{name: "weak candidate", ifNoneMatch: "W/" + etag, want: true},
+		{name: "weak exact", ifNoneMatch: weak, want: true},
+		{name: "strong equivalent", ifNoneMatch: etag, want: true},
 		{name: "lowercase weak candidate", ifNoneMatch: "w/" + etag, want: true},
 		{name: "weak candidate with spaces", ifNoneMatch: "  W/" + etag + "  ", want: true},
 		{name: "list", ifNoneMatch: `"other", W/` + etag + `, "another"`, want: true},
 		{name: "wildcard", ifNoneMatch: "*", want: true},
-		{name: "different cursor", ifNoneMatch: etagFor("main", 1843, observed), want: false},
-		{name: "different target", ifNoneMatch: etagFor("other", 1842, observed), want: false},
-		{name: "different time", ifNoneMatch: etagFor("main", 1842, observed.Add(time.Second)), want: false},
+		{name: "different cursor", ifNoneMatch: `"main-1843-1000"`, want: false},
+		{name: "different target", ifNoneMatch: `"other-1842-1000"`, want: false},
+		{name: "different time", ifNoneMatch: `"main-1842-1001"`, want: false},
 		{name: "malformed list", ifNoneMatch: `"unterminated`, want: false},
 	}
 	for _, tc := range matchCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := etagMatches(tc.ifNoneMatch, etag); got != tc.want {
-				t.Errorf("etagMatches(%q, %s) = %v, want %v", tc.ifNoneMatch, etag, got, tc.want)
+			if got := etagMatches(tc.ifNoneMatch, weak); got != tc.want {
+				t.Errorf("etagMatches(%q, %s) = %v, want %v", tc.ifNoneMatch, weak, got, tc.want)
 			}
 		})
 	}
@@ -1314,18 +1282,19 @@ func TestTrainViewSuccessAndHeaders(t *testing.T) {
 	if recorder.Code != nethttp.StatusOK {
 		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
 	}
-	wantETag := fmt.Sprintf(`"integ/release-1-1842-%d"`, observed.Unix())
 	headers := map[string]string{
 		"Content-Type":            observeJSONMediaType,
 		observeHeaderSchema:       observeSchema,
 		observeHeaderCacheControl: observeCacheControlValue,
-		observeHeaderETag:         wantETag,
 		observeHeaderCursor:       "1842",
 	}
 	for name, want := range headers {
 		if got := recorder.Header().Get(name); got != want {
 			t.Errorf("%s = %q, want %q", name, got, want)
 		}
+	}
+	if etag := recorder.Header().Get(observeHeaderETag); !viewsWeakETag.MatchString(etag) {
+		t.Errorf("ETag = %q, want a weak quoted 64-hex digest", etag)
 	}
 	if !reflect.DeepEqual(fake.statusCalls, []string{"integ/release-1"}) {
 		t.Errorf("train.status calls = %v, want decoded target", fake.statusCalls)
@@ -1378,27 +1347,28 @@ func TestTrainViewNotModified(t *testing.T) {
 	}
 	service := newViewsService(fake, slog.New(slog.DiscardHandler), func() time.Time { return now })
 	engine := viewsNewEngine(t, service)
-	etag := fmt.Sprintf(`"main-1842-%d"`, observed.Unix())
 
 	initial := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", nil)
 	if initial.Code != nethttp.StatusOK {
 		t.Fatalf("initial status = %d, want 200: %s", initial.Code, initial.Body.String())
 	}
-	if got := initial.Header().Get(observeHeaderETag); got != etag {
-		t.Fatalf("initial ETag = %q, want %q", got, etag)
+	etag := initial.Header().Get(observeHeaderETag)
+	if !viewsWeakETag.MatchString(etag) {
+		t.Fatalf("initial ETag = %q, want a weak quoted 64-hex digest", etag)
 	}
 	if initial.Body.Len() == 0 {
 		t.Fatal("initial response body is empty")
 	}
+	strongETag := strings.TrimPrefix(etag, "W/")
 
 	notModified := []struct {
 		name        string
 		ifNoneMatch string
 	}{
 		{name: "exact", ifNoneMatch: etag},
-		{name: "weak", ifNoneMatch: "W/" + etag},
-		{name: "lowercase weak", ifNoneMatch: "w/" + etag},
-		{name: "list with weak", ifNoneMatch: `"other", W/` + etag},
+		{name: "strong equivalent", ifNoneMatch: strongETag},
+		{name: "lowercase weak", ifNoneMatch: "w" + strings.TrimPrefix(etag, "W")},
+		{name: "list with weak", ifNoneMatch: `"other", ` + etag},
 		{name: "wildcard", ifNoneMatch: "*"},
 	}
 	for _, tc := range notModified {
@@ -1439,7 +1409,8 @@ func TestTrainViewNotModified(t *testing.T) {
 	}{
 		{name: "other etag", ifNoneMatch: `"other"`},
 		{name: "weak other", ifNoneMatch: `W/"other"`},
-		{name: "different cursor", ifNoneMatch: fmt.Sprintf(`"main-1843-%d"`, observed.Unix())},
+		{name: "different hash", ifNoneMatch: `"` + strings.Repeat("0", 64) + `"`},
+		{name: "weak different hash", ifNoneMatch: `W/"` + strings.Repeat("0", 64) + `"`},
 	}
 	for _, tc := range modified {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1452,6 +1423,216 @@ func TestTrainViewNotModified(t *testing.T) {
 			if recorder.Body.Len() == 0 {
 				t.Error("200 response body is empty")
 			}
+		})
+	}
+}
+
+// TestTrainViewETagContentChanges checks the ETag follows response content rather than call time.
+func TestTrainViewETagContentChanges(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	observed := time.Date(2026, 12, 14, 9, 40, 5, 0, time.UTC)
+	newStatus := func(state string) trainStatus {
+		return trainStatus{
+			Target:     "main",
+			TargetHead: "head-main",
+			NextBase:   "base-main",
+			Cursor:     1842,
+			ObservedAt: observed,
+			Segments: []trainSegment{{
+				SegmentID:  41,
+				Kind:       "segment",
+				Branch:     "train/main/1",
+				Base:       "b1",
+				Head:       "h1",
+				State:      state,
+				AcceptedAt: now.Add(-10 * time.Second),
+				BlockedBy:  "resources",
+			}},
+		}
+	}
+
+	t.Run("unchanged content returns same etag and 304", func(t *testing.T) {
+		status := newStatus("accepted")
+		fake := &viewsFakeTrain{
+			statusFn: func(context.Context, string) (trainStatus, *problem.Error, error) {
+				return status, nil, nil
+			},
+		}
+		service := newViewsService(fake, slog.New(slog.DiscardHandler), func() time.Time { return now })
+		engine := viewsNewEngine(t, service)
+
+		first := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", nil)
+		if first.Code != nethttp.StatusOK {
+			t.Fatalf("first status = %d, want 200: %s", first.Code, first.Body.String())
+		}
+		etag := first.Header().Get(observeHeaderETag)
+		second := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", map[string]string{
+			"If-None-Match": etag,
+		})
+		if second.Code != nethttp.StatusNotModified {
+			t.Fatalf("second status = %d, want 304: %s", second.Code, second.Body.String())
+		}
+		if got := second.Header().Get(observeHeaderETag); got != etag {
+			t.Errorf("second ETag = %q, want %q", got, etag)
+		}
+	})
+
+	t.Run("state change with same cursor and observed_at returns new etag and 200", func(t *testing.T) {
+		status := newStatus("accepted")
+		fake := &viewsFakeTrain{
+			statusFn: func(context.Context, string) (trainStatus, *problem.Error, error) {
+				return status, nil, nil
+			},
+		}
+		service := newViewsService(fake, slog.New(slog.DiscardHandler), func() time.Time { return now })
+		engine := viewsNewEngine(t, service)
+
+		first := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", nil)
+		if first.Code != nethttp.StatusOK {
+			t.Fatalf("first status = %d, want 200: %s", first.Code, first.Body.String())
+		}
+		firstETag := first.Header().Get(observeHeaderETag)
+
+		status.Segments[0].State = "checking"
+		second := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", map[string]string{
+			"If-None-Match": firstETag,
+		})
+		if second.Code != nethttp.StatusOK {
+			t.Fatalf("state change status = %d, want 200: %s", second.Code, second.Body.String())
+		}
+		if secondETag := second.Header().Get(observeHeaderETag); secondETag == firstETag {
+			t.Errorf("ETag = %q, want a different tag after segment state change", secondETag)
+		}
+		if reflect.DeepEqual(first.Body.Bytes(), second.Body.Bytes()) {
+			t.Error("response body did not change with segment state")
+		}
+	})
+
+	t.Run("age_seconds does not change etag", func(t *testing.T) {
+		status := newStatus("accepted")
+		clock := now
+		fake := &viewsFakeTrain{
+			statusFn: func(context.Context, string) (trainStatus, *problem.Error, error) {
+				return status, nil, nil
+			},
+		}
+		service := newViewsService(fake, slog.New(slog.DiscardHandler), func() time.Time { return clock })
+		engine := viewsNewEngine(t, service)
+
+		first := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", nil)
+		if first.Code != nethttp.StatusOK {
+			t.Fatalf("first status = %d, want 200: %s", first.Code, first.Body.String())
+		}
+		etag := first.Header().Get(observeHeaderETag)
+
+		clock = now.Add(30 * time.Second)
+		second := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", nil)
+		if second.Code != nethttp.StatusOK {
+			t.Fatalf("second status = %d, want 200: %s", second.Code, second.Body.String())
+		}
+		if got := second.Header().Get(observeHeaderETag); got != etag {
+			t.Errorf("ETag after clock advance = %q, want %q", got, etag)
+		}
+		firstView := viewsDecodeJSON[TrainView](t, first.Body.Bytes())
+		secondView := viewsDecodeJSON[TrainView](t, second.Body.Bytes())
+		if firstView.Segments[0].AgeSeconds == secondView.Segments[0].AgeSeconds {
+			t.Fatalf("age_seconds did not advance: %d then %d",
+				firstView.Segments[0].AgeSeconds, secondView.Segments[0].AgeSeconds)
+		}
+		third := viewsRequest(engine, nethttp.MethodGet, "/api/v1/observe/trains/main", map[string]string{
+			"If-None-Match": etag,
+		})
+		if third.Code != nethttp.StatusNotModified {
+			t.Fatalf("conditional status = %d, want 304: %s", third.Code, third.Body.String())
+		}
+	})
+}
+
+// TestTrainViewETagFieldChanges checks that changing any projected train view field changes the ETag.
+func TestTrainViewETagFieldChanges(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	observed := time.Date(2026, 12, 14, 9, 40, 5, 0, time.UTC)
+	baseStatus := func() trainStatus {
+		return trainStatus{
+			Target:     "main",
+			TargetHead: "head-main",
+			NextBase:   "base-main",
+			Cursor:     1842,
+			ObservedAt: observed,
+			Segments: []trainSegment{{
+				SegmentID:     41,
+				Kind:          "segment",
+				Branch:        "train/main/1",
+				Base:          "b1",
+				Head:          "h1",
+				State:         "accepted",
+				Tag:           "tag-1",
+				RequestedBy:   "session-a",
+				AcceptedAt:    now.Add(-10 * time.Second),
+				BlockedBy:     "resources",
+				BlockedDetail: json.RawMessage(`"pool=hosted"`),
+				Failure:       json.RawMessage(`null`),
+			}},
+			Resources: map[string]trainResource{
+				"hosted": {MaxConcurrentJobs: viewsIntPtr(4), InProgress: 1, Pending: 0, Available: viewsIntPtr(3)},
+			},
+			Broken: &trainBreakage{
+				Since:      now.Add(-2 * time.Hour),
+				Failing:    json.RawMessage(`{"checks":[{"check":"unit"}]}`),
+				LastPassed: "head-passed",
+			},
+			Paused: &trainPaused{Since: now.Add(-time.Hour), Reason: "maintenance"},
+		}
+	}
+	baseETag := trainViewETag(projectTrainView(baseStatus(), now))
+	if !viewsWeakETag.MatchString(baseETag) {
+		t.Fatalf("base ETag = %q, want a weak quoted 64-hex digest", baseETag)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*trainStatus)
+	}{
+		{name: "target", mutate: func(s *trainStatus) { s.Target = "other" }},
+		{name: "cursor", mutate: func(s *trainStatus) { s.Cursor++ }},
+		{name: "observed_at", mutate: func(s *trainStatus) { s.ObservedAt = s.ObservedAt.Add(time.Second) }},
+		{name: "head", mutate: func(s *trainStatus) { s.TargetHead = "head-other" }},
+		{name: "next_base", mutate: func(s *trainStatus) { s.NextBase = "base-other" }},
+		{name: "resources", mutate: func(s *trainStatus) {
+			s.Resources["hosted"] = trainResource{MaxConcurrentJobs: viewsIntPtr(4), InProgress: 1, Pending: 1, Available: viewsIntPtr(2)}
+		}},
+		{name: "paused", mutate: func(s *trainStatus) {
+			s.Paused = &trainPaused{Since: s.Paused.Since, Reason: "other"}
+		}},
+		{name: "broken", mutate: func(s *trainStatus) {
+			s.Broken = &trainBreakage{Since: s.Broken.Since, Failing: s.Broken.Failing, LastPassed: "other-passed"}
+		}},
+		{name: "blocked_by", mutate: func(s *trainStatus) { s.Segments[0].BlockedBy = "paused" }},
+		{name: "blocked_detail", mutate: func(s *trainStatus) {
+			s.Segments[0].BlockedDetail = json.RawMessage(`"pool=linux"`)
+		}},
+		{name: "failure", mutate: func(s *trainStatus) {
+			s.Segments[0].Failure = json.RawMessage(`{"checks":[],"diff_files":[],"diff_file_count":0,"attempts":1}`)
+		}},
+		{name: "tag", mutate: func(s *trainStatus) { s.Segments[0].Tag = "tag-2" }},
+	}
+	seen := map[string]string{baseETag: "base"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := baseStatus()
+			tc.mutate(&status)
+			etag := trainViewETag(projectTrainView(status, now))
+			if !viewsWeakETag.MatchString(etag) {
+				t.Errorf("ETag = %q, want a weak quoted 64-hex digest", etag)
+			}
+			if etag == baseETag {
+				t.Errorf("ETag for changed %s = %q, want different from base", tc.name, etag)
+				return
+			}
+			if other, ok := seen[etag]; ok {
+				t.Errorf("ETag for changed %s collides with %s: %q", tc.name, other, etag)
+				return
+			}
+			seen[etag] = tc.name
 		})
 	}
 }

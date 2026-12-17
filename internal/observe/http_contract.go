@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	speedhttp "github.com/vislake/speed/pkg/http"
 	"github.com/wangzw/merge-train/internal/problem"
@@ -157,11 +156,6 @@ func causeText(err error) string {
 	message = causeBearerPattern.ReplaceAllString(message, "Bearer [redacted]")
 	message = causeCredentialPattern.ReplaceAllString(message, "$1=[redacted]")
 	return strings.Join(strings.Fields(message), " ")
-}
-
-func etagFor(target string, cursor int64, observedAt time.Time) string {
-	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(target)
-	return `"` + escaped + "-" + strconv.FormatInt(cursor, 10) + "-" + strconv.FormatInt(observedAt.Unix(), 10) + `"`
 }
 
 func etagMatches(ifNoneMatch, etag string) bool {

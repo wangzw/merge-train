@@ -3,6 +3,7 @@ package l2
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -493,9 +494,11 @@ func TestObserveTrainsAndTrainContract(t *testing.T) {
 		observeTestRequireStatus(t, trainResponse, http.StatusOK)
 		observeTestRequireJSONHeaders(t, trainResponse, "application/json; charset=utf-8")
 		etag := trainResponse.header.Get("ETag")
-		wantETag := fmt.Sprintf(`"main-0-%d"`, observeTestClockStart.Unix())
-		if etag != wantETag {
-			t.Errorf("ETag = %q, want %q", etag, wantETag)
+		if len(etag) != 68 || !strings.HasPrefix(etag, `W/"`) || etag[67] != '"' {
+			t.Fatalf("ETag = %q, want a weak quoted 64-hex digest", etag)
+		}
+		if _, err := hex.DecodeString(etag[3:67]); err != nil {
+			t.Fatalf("ETag = %q, want a hex digest: %v", etag, err)
 		}
 		if got := trainResponse.header.Get("X-Observe-Cursor"); got != "0" {
 			t.Errorf("X-Observe-Cursor = %q, want 0", got)
