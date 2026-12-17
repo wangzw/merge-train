@@ -121,6 +121,14 @@ systemd 托管的服务因配置错误退出后，不得被反复重启。
 - **状态**：已实现
 - **端到端测试**：`internal/host/managed_test.go` `TestManagedSystemdGolden`、`internal/host/setup_test.go` `TestSetupDaemonWritesManagedConfigAndPrintsCommands`、`internal/host/managed_test.go` `TestManagedSystemdPanicTerminatesBySIGABRT`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`
 
+### REQ-operations-013
+
+调用方放弃请求时，系统不得在之后执行它，也不得把已执行的操作报告为失败。`train.sync` 是例外：到期或断开时立即应答，撤回排队中的 tick，已经开始的 tick 可能已经写入部分结果，调用方用 `train.status` 确认。
+
+- **验收**：放弃时尚未执行的操作不再执行；已经开始的操作返回真实结果；`train.sync` 按上述例外处理。
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l2/given_up_actions_test.go` `TestAbandonedCancelStillVoidsSegmentWithoutCancellationLog`、`internal/train/given_up_actions_test.go` `TestActorAbandonedQueuedCancelDoesNotVoid`
+
 ## 数据需求
 
 项目数据包括合并段、检查结果、失败证据、事件、配置与运行日志。这些数据保存在项目目录内，不含 GitHub 凭据。临时 target 的记录在分支删除后保留，但不再参与调度。

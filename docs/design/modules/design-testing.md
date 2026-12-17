@@ -70,6 +70,7 @@ func (h *Harness) Clock() *Clock
 func (h *Harness) BaseURL() string
 func (h *Harness) MCP() *mcp.Client
 func (h *Harness) ReadOnlyDB() *sql.DB
+func (h *Harness) ServiceDB() *gorm.DB
 
 type FakeGitHub struct{ /* ... */ }
 
@@ -115,7 +116,7 @@ func RequireEvent(t *testing.T, events []Event, typ string, match func(Event) bo
 func RequireRequests(t *testing.T, f *FakeGitHub, want []Request)
 ```
 
-`Harness` 拥有一个测试的全部可变状态。`Start` 创建项目目录、运行 `train` 的迁移、启动 target actor 与 HTTP/MCP 监听；`Stop` 关闭监听、actor 与 fake GitHub；`Kill` 只停止运行中的服务进程与 actor，保留项目目录，不关闭 fake GitHub 与 sandbox 仓库；`Restart` 重新打开同一目录并复用同一替身，供崩溃恢复用例比较崩溃前后的远端状态。`WaitIdle` 等待 actor 邮箱、资源仲裁者队列、正在执行的 tick、pending 外部动作（不含 `land`）与 watcher 退出都为空；`WaitCleanup` 等待当前保留期清理周期完成，断言不靠真实睡眠。MCP 推送用例使用支持进度通知的客户端夹具：`tools/call` 带进度令牌与 2026-07-28 协议，按顺序收集 `notifications/progress`，关闭请求即取消订阅。MCP 工具调用结果按来源断言：重放非 2xx 的 `isError` 结果文本是目标应答体，重放前拒绝与结果上限是纯文本，未知工具由客户端返回传输/协议错误而不是 `CallResult`。`BaseURL()` 返回 L2 的 httptest 地址或 L3 真实进程的监听地址，测试使用同一 HTTP client，不依赖具体服务器类型。L1 与 L2 注入可控 `Clock`；L3 运行真实进程，不控制时间，需要推进时钟的用例在 L2 运行。`ReadOnlyDB()` 打开项目 `state.db` 的只读连接，只供测试断言失败证据、表行与清理结果，不写入也不作为公开 operation 的结果。
+`Harness` 拥有一个测试的全部可变状态。`Start` 创建项目目录、运行 `train` 的迁移、启动 target actor 与 HTTP/MCP 监听；`Stop` 关闭监听、actor 与 fake GitHub；`Kill` 只停止运行中的服务进程与 actor，保留项目目录，不关闭 fake GitHub 与 sandbox 仓库；`Restart` 重新打开同一目录并复用同一替身，供崩溃恢复用例比较崩溃前后的远端状态。`WaitIdle` 等待 actor 邮箱、资源仲裁者队列、正在执行的 tick、pending 外部动作（不含 `land`）与 watcher 退出都为空；`WaitCleanup` 等待当前保留期清理周期完成，断言不靠真实睡眠。MCP 推送用例使用支持进度通知的客户端夹具：`tools/call` 带进度令牌与 2026-07-28 协议，按顺序收集 `notifications/progress`，关闭请求即取消订阅。MCP 工具调用结果按来源断言：重放非 2xx 的 `isError` 结果文本是目标应答体，重放前拒绝与结果上限是纯文本，未知工具由客户端返回传输/协议错误而不是 `CallResult`。`BaseURL()` 返回 L2 的 httptest 地址或 L3 真实进程的监听地址，测试使用同一 HTTP client，不依赖具体服务器类型。L1 与 L2 注入可控 `Clock`；L3 运行真实进程，不控制时间，需要推进时钟的用例在 L2 运行。`ReadOnlyDB()` 打开项目 `state.db` 的只读连接，只供测试断言失败证据、表行与清理结果，不写入也不作为公开 operation 的结果。 `ServiceDB()` 返回 L1 与 L2 服务进程内使用的数据库句柄，只供测试注册 gorm 回调观察事务时机，不写表。
 
 `Kill` 的注入由 fake GitHub 的请求边界触发，生产包不导入 `internal/testkit`，也不含测试钩子：`KillOn` 在 fake 收到匹配端点请求时调用 hook，hook 通过 `Harness.Kill` 杀掉进程；fake 可在响应前或应用副作用后调用。典型注入点：
 
@@ -330,6 +331,7 @@ fake GitHub 的 check-run 只有五个状态。`failed` 合并 `failure`、`time
 | 无关 workflow 过滤 | L3 | REQ-checking-002、REQ-checking-005、REQ-checking-006、REQ-landing-006 | 声明 required checks 时，检查请求上的无关 workflow 失败不阻断合并段、不写入运行记录或失败证据；声明 required checks 时，target 上名称不匹配的无关 workflow 失败不触发断枝；没有保护规则时，target 上 schedule 与 workflow_dispatch 触发的失败不触发断枝，全部 push 检查参与判定；无关 run 中的同名 job 不当作证据或重跑对象 | 已实现 |
 | 接受失败 | L3 | REQ-checking-007 | accept 后段变 passed，理由入事件，随后按序落地 | 已实现 |
 | 取消与级联作废 | L3 | REQ-queue-005、REQ-queue-006、REQ-checking-008、REQ-landing-003 | 分别取消中间段与失败段：失败段先进入 failed，取消后该段及后续段一并 voided，next_base 回退到前一个未落地段或 target head；前序作废后后续不落地；服务取消作废段的检查运行并关闭其 check request | 已实现 |
+| 放弃的请求 | L2 | REQ-operations-013 | 排队中的取消被撤回，不执行也不改变段状态；已经开始的取消由 gorm 回调停在段更新处，越过最后一次上下文检查后断开 HTTP 客户端，放行后事务仍完成并作废合并段，`daemon.log` 没有 `train request canceled by caller` | 已实现 |
 | 并发提交与过期下一基点 | L3 | REQ-queue-003、REQ-queue-004、REQ-queue-009 | 两个会话基于同一 next_base 提交，服务只接收一个，另一个收到 409 并带 next_base；服务拒绝非线性历史与 merge commit；同分支不同 head 返回 409 | 已实现 |
 | 紧急插入与断枝 | L3 | REQ-queue-007、REQ-queue-008、REQ-landing-006、REQ-landing-007、REQ-landing-008 | 以非插入点提交 urgent 返回 409 并带 insert_points；target 检查失败开断枝；普通提交与普通检查暂停；urgent 提交接收并检查；插入点之后作废；修复落地且 target 检查重新全部通过后断枝关闭 | 已实现 |
 | target 外部改动 | L3 | REQ-landing-005 | 直接 push target 后，所有未落地段作废，next_base 等于新 head，事件记录旧 head 与新 head | 已实现 |
