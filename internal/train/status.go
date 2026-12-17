@@ -2,11 +2,14 @@ package train
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/problem"
 )
@@ -59,13 +62,13 @@ func (d defaultStatusSource) Resources(string) map[string]ResourceStatus {
 }
 
 // SegmentRuntime returns zero runtime information for a segment.
-func (d defaultStatusSource) SegmentRuntime(segmentRow) segmentRuntimeInfo {
-	return segmentRuntimeInfo{}
+func (d defaultStatusSource) SegmentRuntime(*gorm.DB, segmentRow) (segmentRuntimeInfo, error) {
+	return segmentRuntimeInfo{}, nil
 }
 
 // TargetRuntime returns zero runtime information for a target.
-func (d defaultStatusSource) TargetRuntime(targetRow) targetRuntimeInfo {
-	return targetRuntimeInfo{}
+func (d defaultStatusSource) TargetRuntime(*gorm.DB, targetRow) (targetRuntimeInfo, error) {
+	return targetRuntimeInfo{}, nil
 }
 
 // Status returns the persisted snapshot of one target, registering or
@@ -77,23 +80,17 @@ func (s *Service) Status(ctx context.Context, in StatusRequest) (StatusResponse,
 	if s == nil {
 		return StatusResponse{}, newInternalProblem(nil, errors.New("train: service is nil"))
 	}
-	actor, perr := s.actorFor(ctx, in.Target, targetAutoRegister)
-	if perr != nil {
+	if _, perr := s.actorFor(ctx, in.Target, targetAutoRegister); perr != nil {
 		return StatusResponse{}, perr
 	}
-	var response StatusResponse
-	err := actor.run(ctx, func() error {
-		snapshot, err := s.statusSnapshot(in.Target)
-		if err != nil {
-			return err
-		}
-		response = snapshot
-		return nil
-	})
+	response, err := s.statusSnapshotContext(ctx, in.Target)
 	if err != nil {
 		var pe *problem.Error
 		if errors.As(err, &pe) && pe != nil {
 			return StatusResponse{}, pe
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return StatusResponse{}, contextProblem(s, ctxErr)
 		}
 		if isContextError(err) {
 			return StatusResponse{}, contextProblem(s, err)
@@ -103,22 +100,62 @@ func (s *Service) Status(ctx context.Context, in StatusRequest) (StatusResponse,
 	return response, nil
 }
 
-func (s *Service) statusSnapshot(target string) (StatusResponse, error) {
+func (s *Service) statusSnapshotContext(ctx context.Context, target string) (StatusResponse, error) {
 	if s.store == nil || s.db == nil {
 		return StatusResponse{}, errors.New("train: database is not configured")
 	}
 	repo := s.repoKey()
-	row, found, err := s.store.targetByKey(s.db, repo, target)
+	src := s.resolveStatusSource()
+
+	var (
+		row        targetRow
+		open       []segmentRow
+		targetInfo targetRuntimeInfo
+		segInfos   []segmentRuntimeInfo
+	)
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var found bool
+		var err error
+		row, found, err = s.store.targetByKey(tx, repo, target)
+		if err != nil {
+			return err
+		}
+		if !found || row.InvalidAt != nil {
+			return newNotFoundProblem("target not found", "target is not registered or is invalid")
+		}
+		targetInfo, err = src.TargetRuntime(tx, row)
+		if err != nil {
+			return err
+		}
+		open, err = s.store.openSegments(tx, repo, target)
+		if err != nil {
+			return err
+		}
+		segInfos = make([]segmentRuntimeInfo, len(open))
+		for index, seg := range open {
+			segInfos[index], err = src.SegmentRuntime(tx, seg)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return StatusResponse{}, err
 	}
-	if !found || row.InvalidAt != nil {
-		return StatusResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
+
+	blockedSource, _ := src.(resourceBlockedStatusSource)
+	for index, seg := range open {
+		if seg.State != "accepted" || segInfos[index].ResourceBlocked || blockedSource == nil {
+			continue
+		}
+		segInfos[index].ResourceBlocked, segInfos[index].ResourceBlockedDetail = blockedSource.resourceBlocked(seg)
 	}
-	open, err := s.store.openSegments(s.db, repo, target)
-	if err != nil {
-		return StatusResponse{}, err
+	resources := src.Resources(target)
+	if resources == nil {
+		resources = defaultStatusSource{cfg: s.cfg}.Resources(target)
 	}
+
 	nextBase := row.NextBase
 	if nextBase == "" {
 		if len(open) > 0 {
@@ -130,16 +167,9 @@ func (s *Service) statusSnapshot(target string) (StatusResponse, error) {
 		}
 	}
 
-	src := s.resolveStatusSource()
-	targetInfo := src.TargetRuntime(row)
-	resources := src.Resources(target)
-	if resources == nil {
-		resources = defaultStatusSource{cfg: s.cfg}.Resources(target)
-	}
-
 	segments := make([]SegmentStatus, 0, len(open))
 	for index, seg := range open {
-		info := src.SegmentRuntime(seg)
+		info := segInfos[index]
 		blockedBy, blockedDetail := statusBlockedBy(seg, index, open, row, targetInfo, info)
 		var failure *FailureEvidence
 		if seg.State == "failed" {

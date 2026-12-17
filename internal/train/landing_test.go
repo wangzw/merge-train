@@ -1700,7 +1700,7 @@ func TestBreakageCloseConditions(t *testing.T) {
 		normal := env.seedSegment(t, "main", "train/main/1", "head-1", "head-2", "accepted", "segment", nil, env.now)
 		urgent := env.seedSegment(t, "main", "train/main/2", "head-2", "head-3", "accepted", "urgent", nil, env.now)
 
-		response, err := env.svc.statusSnapshot("main")
+		response, err := env.svc.statusSnapshotContext(context.Background(), "main")
 		if err != nil {
 			t.Fatalf("statusSnapshot: %v", err)
 		}

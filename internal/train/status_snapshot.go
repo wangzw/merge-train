@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 type serviceStatusSource struct {
@@ -12,6 +14,12 @@ type serviceStatusSource struct {
 }
 
 var _ statusSource = (*serviceStatusSource)(nil)
+
+type resourceBlockedStatusSource interface {
+	resourceBlocked(seg segmentRow) (bool, string)
+}
+
+var _ resourceBlockedStatusSource = (*serviceStatusSource)(nil)
 
 // Resources returns the arbiter resource view translated to status resources.
 func (q *serviceStatusSource) Resources(string) map[string]ResourceStatus {
@@ -57,40 +65,47 @@ func copyIntPtr(value *int) *int {
 	return &copied
 }
 
-// SegmentRuntime derives persisted failure, resource, protection and pending-check runtime data for one segment.
-func (q *serviceStatusSource) SegmentRuntime(seg segmentRow) segmentRuntimeInfo {
+// SegmentRuntime derives persisted failure, protection and pending-check runtime data for one segment from tx.
+func (q *serviceStatusSource) SegmentRuntime(tx *gorm.DB, seg segmentRow) (segmentRuntimeInfo, error) {
 	if q == nil || q.svc == nil {
-		return segmentRuntimeInfo{}
+		return segmentRuntimeInfo{}, nil
 	}
 	info := segmentRuntimeInfo{}
+	var err error
 	if seg.State == "failed" {
-		info.Failure = q.segmentFailure(seg)
+		info.Failure, err = q.segmentFailure(tx, seg)
+		if err != nil {
+			return segmentRuntimeInfo{}, err
+		}
 	}
 	if seg.State == "checking" {
-		info.WaitingForCheck = q.waitingForCheck(seg)
-	}
-	if seg.State == "accepted" {
-		info.ResourceBlocked, info.ResourceBlockedDetail = q.resourceBlocked(seg)
+		info.WaitingForCheck, err = q.waitingForCheck(tx, seg)
+		if err != nil {
+			return segmentRuntimeInfo{}, err
+		}
 	}
 	if seg.State == "passed" {
-		info.BranchProtectedDetail = q.branchProtectedDetail(seg)
+		info.BranchProtectedDetail, err = q.branchProtectedDetail(tx, seg)
+		if err != nil {
+			return segmentRuntimeInfo{}, err
+		}
 	}
-	return info
+	return info, nil
 }
 
 // TargetRuntime derives breakage failure details from the persisted target row.
-func (q *serviceStatusSource) TargetRuntime(target targetRow) targetRuntimeInfo {
+func (q *serviceStatusSource) TargetRuntime(_ *gorm.DB, target targetRow) (targetRuntimeInfo, error) {
 	info := targetRuntimeInfo{}
 	if target.BrokenAt == nil {
-		return info
+		return info, nil
 	}
 	raw := strings.TrimSpace(target.BrokenDetail)
 	if raw == "" {
-		return info
+		return info, nil
 	}
 	var checks []FailureCheck
 	if err := json.Unmarshal([]byte(raw), &checks); err != nil {
-		return info
+		return info, nil
 	}
 	if checks == nil {
 		checks = []FailureCheck{}
@@ -104,20 +119,23 @@ func (q *serviceStatusSource) TargetRuntime(target targetRow) targetRuntimeInfo 
 	if len(checks) == 0 {
 		info.BreakageDetail = "broken since " + target.BrokenAt.UTC().Format(time.RFC3339)
 	}
-	return info
+	return info, nil
 }
 
-func (q *serviceStatusSource) segmentFailure(seg segmentRow) *FailureEvidence {
-	if q.svc.store == nil || q.svc.db == nil || seg.ID <= 0 {
-		return nil
+func (q *serviceStatusSource) segmentFailure(tx *gorm.DB, seg segmentRow) (*FailureEvidence, error) {
+	if q.svc.store == nil || q.svc.db == nil || tx == nil || seg.ID <= 0 {
+		return nil, nil
 	}
-	rows, err := q.svc.store.failuresForSegment(q.svc.db, seg.ID)
-	if err != nil || len(rows) == 0 {
-		return nil
-	}
-	runs, err := q.svc.store.runsForSegment(q.svc.db, seg.ID)
+	rows, err := q.svc.store.failuresForSegment(tx, seg.ID)
 	if err != nil {
-		runs = nil
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	runs, err := q.svc.store.runsForSegment(tx, seg.ID)
+	if err != nil {
+		return nil, err
 	}
 	runByID := make(map[int64]runRow, len(runs))
 	attempts := 1
@@ -217,7 +235,7 @@ func (q *serviceStatusSource) segmentFailure(seg segmentRow) *FailureEvidence {
 		DiffFiles:     diffFiles,
 		DiffFileCount: diffCount,
 		Attempts:      attempts,
-	}
+	}, nil
 }
 
 func parseFailureDiffFiles(raw string) []string {
@@ -274,7 +292,7 @@ func failureCheckFromRecord(row failureRecord, runs map[int64]runRow) FailureChe
 	return check
 }
 
-func (q *serviceStatusSource) waitingForCheck(seg segmentRow) string {
+func (q *serviceStatusSource) waitingForCheck(tx *gorm.DB, seg segmentRow) (string, error) {
 	var names []string
 	if raw := strings.TrimSpace(seg.CheckWaitNames); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &names); err != nil {
@@ -288,16 +306,19 @@ func (q *serviceStatusSource) waitingForCheck(seg segmentRow) string {
 			count = len(names)
 		}
 		if len(names) > 0 {
-			return fmt.Sprintf("%d required checks pending: %s", count, strings.Join(names, ", "))
+			return fmt.Sprintf("%d required checks pending: %s", count, strings.Join(names, ", ")), nil
 		}
-		return fmt.Sprintf("%d required checks pending", count)
+		return fmt.Sprintf("%d required checks pending", count), nil
 	}
-	if q.svc.store == nil || q.svc.db == nil || seg.ID <= 0 {
-		return ""
+	if q.svc.store == nil || q.svc.db == nil || tx == nil || seg.ID <= 0 {
+		return "", nil
 	}
-	runs, err := q.svc.store.runsForSegment(q.svc.db, seg.ID)
-	if err != nil || len(runs) == 0 {
-		return ""
+	runs, err := q.svc.store.runsForSegment(tx, seg.ID)
+	if err != nil {
+		return "", err
+	}
+	if len(runs) == 0 {
+		return "", nil
 	}
 	maxAttempt := 0
 	for _, run := range runs {
@@ -312,9 +333,9 @@ func (q *serviceStatusSource) waitingForCheck(seg segmentRow) string {
 		if maxAttempt > 0 && run.RunAttempt != maxAttempt {
 			continue
 		}
-		checkRuns, err := q.svc.store.checkRunsForRun(q.svc.db, run.ID)
+		checkRuns, err := q.svc.store.checkRunsForRun(tx, run.ID)
 		if err != nil {
-			continue
+			return "", err
 		}
 		foundPendingCheck := false
 		for _, check := range checkRuns {
@@ -332,12 +353,12 @@ func (q *serviceStatusSource) waitingForCheck(seg segmentRow) string {
 		}
 	}
 	if len(pendingNames) > 0 {
-		return fmt.Sprintf("%d required checks pending: %s", len(pendingNames), strings.Join(pendingNames, ", "))
+		return fmt.Sprintf("%d required checks pending: %s", len(pendingNames), strings.Join(pendingNames, ", ")), nil
 	}
 	if pendingRuns > 0 {
-		return fmt.Sprintf("%d required checks pending", pendingRuns)
+		return fmt.Sprintf("%d required checks pending", pendingRuns), nil
 	}
-	return ""
+	return "", nil
 }
 
 func (q *serviceStatusSource) resourceBlocked(seg segmentRow) (bool, string) {
@@ -369,17 +390,17 @@ func (q *serviceStatusSource) resourceBlocked(seg segmentRow) (bool, string) {
 	return false, ""
 }
 
-func (q *serviceStatusSource) branchProtectedDetail(seg segmentRow) string {
-	if q.svc.store == nil || q.svc.db == nil || seg.ID <= 0 {
-		return ""
+func (q *serviceStatusSource) branchProtectedDetail(tx *gorm.DB, seg segmentRow) (string, error) {
+	if q.svc.store == nil || q.svc.db == nil || tx == nil || seg.ID <= 0 {
+		return "", nil
 	}
 	repo := seg.Repo
 	if repo == "" {
 		repo = q.svc.repoKey()
 	}
-	rows, err := listLandActions(q.svc, q.svc.db, repo, seg.Target)
+	rows, err := listLandActions(q.svc, tx, repo, seg.Target)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := rows[i]
@@ -391,18 +412,18 @@ func (q *serviceStatusSource) branchProtectedDetail(seg segmentRow) string {
 			continue
 		}
 		if row.Status != string(actionFailed) {
-			return ""
+			return "", nil
 		}
 		result := storedActionResult(row.Result)
 		if result.ErrorKind != "branch-protected" {
-			return ""
+			return "", nil
 		}
 		if detail := strings.TrimSpace(result.Error); detail != "" {
-			return detail
+			return detail, nil
 		}
-		return "branch protection rejected the update"
+		return "branch protection rejected the update", nil
 	}
-	return ""
+	return "", nil
 }
 
 func (s *Service) resolveStatusSource() statusSource {

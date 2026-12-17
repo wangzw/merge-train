@@ -41,6 +41,33 @@ func newStoreTestDB(t *testing.T) *gorm.DB {
 	return handle
 }
 
+func newWALStoreTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := filepath.Join(t.TempDir(), "train-wal.db") + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	runSpeedMigrations(t, dsn)
+	handle, err := gorm.Open(sqlite.Dialector(dsn), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("opening the test WAL SQLite database: %v", err)
+	}
+	pool, err := handle.DB()
+	if err != nil {
+		t.Fatalf("reaching the test WAL connection pool: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Errorf("closing the test WAL connection pool: %v", err)
+		}
+	})
+	var mode string
+	if err := handle.Raw("PRAGMA journal_mode").Scan(&mode).Error; err != nil {
+		t.Fatalf("reading test database journal_mode: %v", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("test database journal_mode = %q, want wal", mode)
+	}
+	return handle
+}
+
 func storeTestCreateRun(db *gorm.DB, row *runRow) error {
 	return db.Create(row).Error
 }

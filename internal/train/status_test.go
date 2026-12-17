@@ -11,14 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"gorm.io/gorm"
+
 	"github.com/wangzw/merge-train/internal/problem"
 )
 
 type statusTestSource struct {
 	resources    map[string]ResourceStatus
 	resourcesFor func(target string) map[string]ResourceStatus
-	segment      func(segmentRow) segmentRuntimeInfo
-	target       func(targetRow) targetRuntimeInfo
+	segment      func(segmentRow) (segmentRuntimeInfo, error)
+	target       func(targetRow) (targetRuntimeInfo, error)
 }
 
 func (s statusTestSource) Resources(target string) map[string]ResourceStatus {
@@ -28,18 +30,18 @@ func (s statusTestSource) Resources(target string) map[string]ResourceStatus {
 	return s.resources
 }
 
-func (s statusTestSource) SegmentRuntime(seg segmentRow) segmentRuntimeInfo {
+func (s statusTestSource) SegmentRuntime(_ *gorm.DB, seg segmentRow) (segmentRuntimeInfo, error) {
 	if s.segment != nil {
 		return s.segment(seg)
 	}
-	return segmentRuntimeInfo{}
+	return segmentRuntimeInfo{}, nil
 }
 
-func (s statusTestSource) TargetRuntime(row targetRow) targetRuntimeInfo {
+func (s statusTestSource) TargetRuntime(_ *gorm.DB, row targetRow) (targetRuntimeInfo, error) {
 	if s.target != nil {
 		return s.target(row)
 	}
-	return targetRuntimeInfo{}
+	return targetRuntimeInfo{}, nil
 }
 
 func statusTestIntPtr(v int) *int {
@@ -179,12 +181,12 @@ func TestStatusSnapshotShapeAndFields(t *testing.T) {
 		Attempts:      1,
 	}
 	env.svc.statusSource = statusTestSource{
-		segment: func(seg segmentRow) segmentRuntimeInfo {
+		segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 			info := segmentRuntimeInfo{Failure: failure}
 			if seg.ID == seg3.ID {
 				info.WaitingForCheck = "2 required checks pending"
 			}
-			return info
+			return info, nil
 		},
 	}
 
@@ -541,8 +543,8 @@ func TestStatusPausedAndBrokenShapes(t *testing.T) {
 			{Check: "lint", Source: "check_run"},
 		}
 		env.svc.statusSource = statusTestSource{
-			target: func(targetRow) targetRuntimeInfo {
-				return targetRuntimeInfo{Failing: failing}
+			target: func(targetRow) (targetRuntimeInfo, error) {
+				return targetRuntimeInfo{Failing: failing}, nil
 			},
 		}
 
@@ -597,8 +599,8 @@ func TestStatusPausedAndBrokenShapes(t *testing.T) {
 			row.State = "accepted"
 		})
 		env.svc.statusSource = statusTestSource{
-			target: func(targetRow) targetRuntimeInfo {
-				return targetRuntimeInfo{BreakageDetail: "protected branch rule main rejected the update"}
+			target: func(targetRow) (targetRuntimeInfo, error) {
+				return targetRuntimeInfo{BreakageDetail: "protected branch rule main rejected the update"}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -619,8 +621,8 @@ func TestStatusPausedAndBrokenShapes(t *testing.T) {
 		statusTestSeedTarget(t, env, nil)
 		statusTestSeedSegment(t, env, "train/main/seg-normal", nil)
 		env.svc.statusSource = statusTestSource{
-			target: func(targetRow) targetRuntimeInfo {
-				return targetRuntimeInfo{Failing: []FailureCheck{{Check: "unit"}}, BreakageDetail: "should not appear"}
+			target: func(targetRow) (targetRuntimeInfo, error) {
+				return targetRuntimeInfo{Failing: []FailureCheck{{Check: "unit"}}, BreakageDetail: "should not appear"}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -855,20 +857,20 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			Attempts:      1,
 		}
 		env.svc.statusSource = statusTestSource{
-			segment: func(segmentRow) segmentRuntimeInfo {
+			segment: func(segmentRow) (segmentRuntimeInfo, error) {
 				return segmentRuntimeInfo{
 					Failure:               failure,
 					WaitingForCheck:       "1 required check pending",
 					ResourceBlocked:       true,
 					ResourceBlockedDetail: "pool=hosted demand=1 available=0",
 					BranchProtectedDetail: "required status checks",
-				}
+				}, nil
 			},
-			target: func(targetRow) targetRuntimeInfo {
+			target: func(targetRow) (targetRuntimeInfo, error) {
 				return targetRuntimeInfo{
 					Failing:        []FailureCheck{{Check: "unit", Source: "check_run"}},
 					BreakageDetail: "broken detail",
-				}
+				}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -899,11 +901,11 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.Base = seg1.Head
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(seg segmentRow) segmentRuntimeInfo {
+			segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 				if seg.State == "passed" {
-					return segmentRuntimeInfo{BranchProtectedDetail: "required status checks must pass"}
+					return segmentRuntimeInfo{BranchProtectedDetail: "required status checks must pass"}, nil
 				}
-				return segmentRuntimeInfo{BranchProtectedDetail: "ignored for accepted"}
+				return segmentRuntimeInfo{BranchProtectedDetail: "ignored for accepted"}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -937,14 +939,14 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.State = "accepted"
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(segmentRow) segmentRuntimeInfo {
+			segment: func(segmentRow) (segmentRuntimeInfo, error) {
 				return segmentRuntimeInfo{
 					ResourceBlocked:       true,
 					ResourceBlockedDetail: "pool=hosted demand=1 available=0",
-				}
+				}, nil
 			},
-			target: func(targetRow) targetRuntimeInfo {
-				return targetRuntimeInfo{BreakageDetail: "target head failed: unit"}
+			target: func(targetRow) (targetRuntimeInfo, error) {
+				return targetRuntimeInfo{BreakageDetail: "target head failed: unit"}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -976,14 +978,14 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.State = "accepted"
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(seg segmentRow) segmentRuntimeInfo {
+			segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 				if seg.ID == blocked.ID {
-					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "pool=self-hosted-linux demand=1 available=0"}
+					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "pool=self-hosted-linux demand=1 available=0"}, nil
 				}
-				return segmentRuntimeInfo{}
+				return segmentRuntimeInfo{}, nil
 			},
-			target: func(targetRow) targetRuntimeInfo {
-				return targetRuntimeInfo{BreakageDetail: "must not apply to urgent"}
+			target: func(targetRow) (targetRuntimeInfo, error) {
+				return targetRuntimeInfo{BreakageDetail: "must not apply to urgent"}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -1018,12 +1020,12 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.State = "failed"
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(segmentRow) segmentRuntimeInfo {
+			segment: func(segmentRow) (segmentRuntimeInfo, error) {
 				return segmentRuntimeInfo{
 					WaitingForCheck:       "1 required check pending",
 					ResourceBlocked:       true,
 					ResourceBlockedDetail: "pool=hosted demand=1 available=0",
-				}
+				}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -1059,16 +1061,16 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.State = "accepted"
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(seg segmentRow) segmentRuntimeInfo {
+			segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 				switch seg.ID {
 				case blocked.ID:
-					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "pool=hosted demand=2 available=1"}
+					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "pool=hosted demand=2 available=1"}, nil
 				case fallback.ID:
-					return segmentRuntimeInfo{ResourceBlocked: true}
+					return segmentRuntimeInfo{ResourceBlocked: true}, nil
 				case checking.ID:
-					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "ignored", WaitingForCheck: "unit pending"}
+					return segmentRuntimeInfo{ResourceBlocked: true, ResourceBlockedDetail: "ignored", WaitingForCheck: "unit pending"}, nil
 				default:
-					return segmentRuntimeInfo{}
+					return segmentRuntimeInfo{}, nil
 				}
 			},
 		}
@@ -1129,11 +1131,11 @@ func TestBlockedByAllValuesAndPriority(t *testing.T) {
 			row.State = "accepted"
 		})
 		env.svc.statusSource = statusTestSource{
-			segment: func(seg segmentRow) segmentRuntimeInfo {
+			segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 				if seg.ID == detailSeg.ID {
-					return segmentRuntimeInfo{WaitingForCheck: "2 required checks pending"}
+					return segmentRuntimeInfo{WaitingForCheck: "2 required checks pending"}, nil
 				}
-				return segmentRuntimeInfo{}
+				return segmentRuntimeInfo{}, nil
 			},
 		}
 		resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
@@ -1176,11 +1178,11 @@ func TestBlockedByDetailJSON(t *testing.T) {
 		row.State = "checking"
 	})
 	env.svc.statusSource = statusTestSource{
-		segment: func(seg segmentRow) segmentRuntimeInfo {
+		segment: func(seg segmentRow) (segmentRuntimeInfo, error) {
 			if seg.State == "checking" {
-				return segmentRuntimeInfo{WaitingForCheck: "unit pending"}
+				return segmentRuntimeInfo{WaitingForCheck: "unit pending"}, nil
 			}
-			return segmentRuntimeInfo{}
+			return segmentRuntimeInfo{}, nil
 		},
 	}
 	resp, err := env.svc.Status(context.Background(), StatusRequest{Target: "main"})

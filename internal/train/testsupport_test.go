@@ -35,7 +35,11 @@ func supportTestConfig() Config {
 
 func newSupportTestService(t *testing.T, cfg Config, gh github.Client, clk clock.Clock) (*Service, *gorm.DB) {
 	t.Helper()
-	db := newStoreTestDB(t)
+	return newSupportTestServiceWithDB(t, cfg, gh, clk, newStoreTestDB(t))
+}
+
+func newSupportTestServiceWithDB(t *testing.T, cfg Config, gh github.Client, clk clock.Clock, db *gorm.DB) (*Service, *gorm.DB) {
+	t.Helper()
 	if clk == nil {
 		clk = newTestClock(supportTestTime)
 	}

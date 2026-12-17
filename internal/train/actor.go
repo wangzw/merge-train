@@ -88,8 +88,8 @@ type targetRuntimeInfo struct {
 
 type statusSource interface {
 	Resources(target string) map[string]ResourceStatus
-	SegmentRuntime(seg segmentRow) segmentRuntimeInfo
-	TargetRuntime(target targetRow) targetRuntimeInfo
+	SegmentRuntime(tx *gorm.DB, seg segmentRow) (segmentRuntimeInfo, error)
+	TargetRuntime(tx *gorm.DB, target targetRow) (targetRuntimeInfo, error)
 }
 
 type actorTask struct {
