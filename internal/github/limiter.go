@@ -2,12 +2,22 @@ package github
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+type rateLimitDeadlineError struct {
+	retryAfter time.Duration
+	resetAt    time.Time
+}
+
+func (e *rateLimitDeadlineError) Error() string { return context.DeadlineExceeded.Error() }
+
+func (e *rateLimitDeadlineError) Unwrap() error { return context.DeadlineExceeded }
 
 type gate struct {
 	mu sync.Mutex
@@ -141,9 +151,10 @@ func (g *gate) waitFor(ctx context.Context, w *waiter) error {
 		if err := ctx.Err(); err != nil {
 			g.removeWaiterLocked(w)
 			w.decided = true
-			w.err = err
+			waitErr := g.deadlineWaitErrorLocked(err)
+			w.err = waitErr
 			g.mu.Unlock()
-			return err
+			return waitErr
 		}
 		now := g.now()
 		g.refreshLocked(now)
@@ -194,9 +205,10 @@ func (g *gate) waitFor(ctx context.Context, w *waiter) error {
 			}
 			g.removeWaiterLocked(w)
 			w.decided = true
-			w.err = err
+			waitErr := g.deadlineWaitErrorLocked(err)
+			w.err = waitErr
 			g.mu.Unlock()
-			return err
+			return waitErr
 		case <-notify:
 		case <-timer:
 		}
@@ -387,6 +399,35 @@ func (g *gate) blockedDurationLocked(now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	return 0, false
+}
+
+func (g *gate) deadlineWaitErrorLocked(err error) error {
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	now := g.now()
+	g.refreshLocked(now)
+	primary := g.resetPending && now.Before(g.resetAt)
+	secondary := !g.secondaryUntil.IsZero() && now.Before(g.secondaryUntil)
+	if !primary && !secondary {
+		return err
+	}
+	var until time.Time
+	if primary {
+		until = g.resetAt
+	}
+	if secondary && g.secondaryUntil.After(until) {
+		until = g.secondaryUntil
+	}
+	retryAfter := until.Sub(now)
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	var resetAt time.Time
+	if primary {
+		resetAt = g.resetAt
+	}
+	return &rateLimitDeadlineError{retryAfter: retryAfter, resetAt: resetAt}
 }
 
 func (g *gate) isBlockedLocked(now time.Time) bool {

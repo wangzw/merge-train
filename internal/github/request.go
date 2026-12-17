@@ -52,6 +52,16 @@ func (v *clientView) acquire(ctx context.Context, method string) (*waiter, error
 	if errors.Is(err, errBudgetExhausted) {
 		return nil, &Error{Kind: RateLimited, Message: "request budget exhausted"}
 	}
+	var waitErr *rateLimitDeadlineError
+	if errors.As(err, &waitErr) && waitErr != nil {
+		return nil, &Error{
+			Kind:       RateLimited,
+			Status:     0,
+			Message:    "GitHub rate limit exceeded",
+			RetryAfter: waitErr.retryAfter,
+			ResetAt:    waitErr.resetAt,
+		}
+	}
 	if errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		return nil, &Error{Kind: GitHub, Status: 0, Message: "GitHub request timed out"}
 	}

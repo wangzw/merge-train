@@ -304,9 +304,9 @@ type Error struct {
 	Message string
 	// CurrentHead is the observed branch head for conflicts that report one.
 	CurrentHead string
-	// RetryAfter is the secondary rate-limit wait; non-zero only for RateLimited.
+	// RetryAfter is the rate-limit wait: the secondary retry-after, or for a primary limit the time until ResetAt; non-zero only for RateLimited.
 	RetryAfter time.Duration
-	// ResetAt is the primary rate-limit reset time; non-zero only for RateLimited.
+	// ResetAt is the primary rate-limit reset time; zero when only a secondary limit applies.
 	ResetAt time.Time
 	// MayHaveSucceeded is true when a write request's outcome is unknown, as for
 	// RerunFailedJobs and UpdateRef.
