@@ -519,10 +519,14 @@ func TestUpdateRef(t *testing.T) {
 		}
 	})
 
-	t.Run("three 5xx attempts return github error", func(t *testing.T) {
+	t.Run("three 5xx attempts return github error with unknown outcome", func(t *testing.T) {
 		var rec refsTestRecorder
 		h := newRefsTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
-			rec.capture(r)
+			seen := rec.capture(r)
+			if seen.method == http.MethodGet && seen.path == headPath {
+				refsTestWriteJSON(w, http.StatusOK, `{"object":{"sha":"`+otherSHA+`"}}`)
+				return
+			}
 			refsTestWriteJSON(w, http.StatusInternalServerError, `{"message":"Server Error"}`)
 		}, nil)
 		err := h.view.UpdateRef(context.Background(), branch, targetSHA)
@@ -530,11 +534,14 @@ func TestUpdateRef(t *testing.T) {
 		if ghErr.Kind != GitHub || ghErr.Status != http.StatusInternalServerError {
 			t.Errorf("error = %+v, want github-error with 500", ghErr)
 		}
-		if ghErr.MayHaveSucceeded {
-			t.Error("MayHaveSucceeded = true, want false")
+		if !ghErr.MayHaveSucceeded {
+			t.Error("MayHaveSucceeded = false, want true")
 		}
 		if got := len(rec.matching(http.MethodPatch, refPath)); got != 3 {
 			t.Errorf("PATCH requests = %d, want 3", got)
+		}
+		if got := len(rec.matching(http.MethodGet, headPath)); got != 1 {
+			t.Errorf("GET requests = %d, want 1", got)
 		}
 	})
 

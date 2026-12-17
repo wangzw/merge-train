@@ -161,18 +161,25 @@ func (v *clientView) getJSONToken(ctx context.Context, method, path string, quer
 	return page.token, nil
 }
 
-func (v *clientView) doWrite(ctx context.Context, method, httpMethod, path string, query url.Values, body any, retry bool) (httpResponse, error) {
+func (v *clientView) buildWriteRequest(path string, query url.Values, body any) (string, []byte, error) {
 	requestURL, err := v.factory.buildURL(path, query)
 	if err != nil {
-		return httpResponse{}, err
+		return "", nil, err
 	}
-	rawURL := requestURL.String()
 	var bodyBytes []byte
 	if body != nil {
 		bodyBytes, err = json.Marshal(body)
 		if err != nil {
-			return httpResponse{}, &Error{Kind: GitHub, Message: "encode request body: " + err.Error()}
+			return "", nil, &Error{Kind: GitHub, Message: "encode request body: " + err.Error()}
 		}
+	}
+	return requestURL.String(), bodyBytes, nil
+}
+
+func (v *clientView) doWrite(ctx context.Context, method, httpMethod, path string, query url.Values, body any, retry bool) (httpResponse, error) {
+	rawURL, bodyBytes, err := v.buildWriteRequest(path, query, body)
+	if err != nil {
+		return httpResponse{}, err
 	}
 	attempts := 1
 	if retry {

@@ -157,6 +157,34 @@ func TestMetricsRequestDurationAndOutcomes(t *testing.T) {
 		}
 		metricsTestAssertSample(t, samples[0], "BranchHead", "ok", 0)
 	})
+
+	t.Run("CompareCommits success records ok outcome", func(t *testing.T) {
+		clock := newPipeTestClock()
+		after := newPipeTestAfter(clock)
+		rec := &pipeTestRecorder{}
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			clock.Advance(50 * time.Millisecond)
+			pipeTestWriteJSON(w, http.StatusOK, `{"status":"ahead","commits":[],"files":[]}`)
+		}, func(cfg *Config) {
+			cfg.Now = clock.Now
+			cfg.After = after.After
+			cfg.Recorder = rec
+		})
+		relation, err := h.view.CompareCommits(context.Background(),
+			"1111111111111111111111111111111111111111",
+			"2222222222222222222222222222222222222222")
+		if err != nil {
+			t.Fatalf("CompareCommits() error = %v, want nil", err)
+		}
+		if relation != CommitAhead {
+			t.Fatalf("CompareCommits() = %q, want %q", relation, CommitAhead)
+		}
+		samples := rec.snapshot()
+		if len(samples) != 1 {
+			t.Fatalf("samples = %d, want 1", len(samples))
+		}
+		metricsTestAssertSample(t, samples[0], "CompareCommits", "ok", 0.05)
+	})
 }
 
 // TestMetricsRetriesPagesAndWrite checks every retry, page, and write request is

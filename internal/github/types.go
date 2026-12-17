@@ -35,7 +35,12 @@ type Client interface {
 	CloseCheckRequest(ctx context.Context, number int) error
 	// DeleteBranch deletes the remote branch; a missing branch succeeds.
 	DeleteBranch(ctx context.Context, branch string) error
-	// UpdateRef fast-forwards branch to sha without force; a non-fast-forward fails with Conflict.
+	// CompareCommits returns how head relates to base.
+	CompareCommits(ctx context.Context, base, head string) (CommitRelation, error)
+	// UpdateRef fast-forwards branch to sha without force; a non-fast-forward
+	// fails with Conflict. Errors after an unknown attempt carry
+	// MayHaveSucceeded; context errors are returned as-is and must be treated as
+	// an unknown outcome.
 	UpdateRef(ctx context.Context, branch, sha string) error
 	// RerunFailedJobs reruns the failed jobs of runID.
 	RerunFailedJobs(ctx context.Context, runID int64) (Rerun, error)
@@ -251,6 +256,20 @@ type CheckRequestRef struct {
 	HeadSHA string
 }
 
+// CommitRelation describes where head sits relative to base.
+type CommitRelation string
+
+const (
+	// CommitIdentical reports that base and head name the same commit.
+	CommitIdentical CommitRelation = "identical"
+	// CommitAhead reports that head contains base.
+	CommitAhead CommitRelation = "ahead"
+	// CommitBehind reports that base contains head.
+	CommitBehind CommitRelation = "behind"
+	// CommitDiverged reports that neither commit contains the other.
+	CommitDiverged CommitRelation = "diverged"
+)
+
 // Rerun identifies a workflow run whose failed jobs were requested to rerun.
 type Rerun struct {
 	// RunID is the workflow run identifier.
@@ -289,6 +308,7 @@ type Error struct {
 	RetryAfter time.Duration
 	// ResetAt is the primary rate-limit reset time; non-zero only for RateLimited.
 	ResetAt time.Time
-	// MayHaveSucceeded is true when a non-idempotent write's outcome is unknown.
+	// MayHaveSucceeded is true when a write request's outcome is unknown, as for
+	// RerunFailedJobs and UpdateRef.
 	MayHaveSucceeded bool
 }

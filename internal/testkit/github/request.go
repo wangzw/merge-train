@@ -84,10 +84,103 @@ func matchSegments(pattern, path []string, pi, si int, params map[string]string)
 		delete(params, name)
 		return false
 	}
+	if strings.ContainsAny(segment, "{}") {
+		if si < len(path) && matchMixedSegment(segment, path[si], params) {
+			if matchSegments(pattern, path, pi+1, si+1, params) {
+				return true
+			}
+		}
+		return false
+	}
 	if si >= len(path) || segment != path[si] {
 		return false
 	}
 	return matchSegments(pattern, path, pi+1, si+1, params)
+}
+
+type segmentToken struct {
+	literal string
+	name    string
+}
+
+func parseSegmentTokens(pattern string) ([]segmentToken, bool) {
+	var tokens []segmentToken
+	for i := 0; i < len(pattern); {
+		if pattern[i] == '{' {
+			rel := strings.IndexByte(pattern[i+1:], '}')
+			if rel <= 0 {
+				return nil, false
+			}
+			name := pattern[i+1 : i+1+rel]
+			if strings.ContainsAny(name, "{}") {
+				return nil, false
+			}
+			tokens = append(tokens, segmentToken{name: name})
+			i += rel + 2
+			continue
+		}
+		next := strings.IndexByte(pattern[i:], '{')
+		if next < 0 {
+			tokens = append(tokens, segmentToken{literal: pattern[i:]})
+			break
+		}
+		if next == 0 {
+			return nil, false
+		}
+		tokens = append(tokens, segmentToken{literal: pattern[i : i+next]})
+		i += next
+	}
+	return tokens, len(tokens) > 0
+}
+
+func matchMixedSegment(pattern, path string, params map[string]string) bool {
+	tokens, ok := parseSegmentTokens(pattern)
+	if !ok {
+		return false
+	}
+	hasPlaceholder := false
+	for _, tok := range tokens {
+		if tok.name != "" {
+			hasPlaceholder = true
+			break
+		}
+	}
+	if !hasPlaceholder {
+		return pattern == path
+	}
+	return matchSegmentTokens(tokens, 0, path, params)
+}
+
+func matchSegmentTokens(tokens []segmentToken, index int, rest string, params map[string]string) bool {
+	if index == len(tokens) {
+		return rest == ""
+	}
+	tok := tokens[index]
+	if tok.name == "" {
+		if !strings.HasPrefix(rest, tok.literal) {
+			return false
+		}
+		return matchSegmentTokens(tokens, index+1, rest[len(tok.literal):], params)
+	}
+	if index == len(tokens)-1 {
+		if rest == "" {
+			return false
+		}
+		params[tok.name] = rest
+		if matchSegmentTokens(tokens, index+1, "", params) {
+			return true
+		}
+		delete(params, tok.name)
+		return false
+	}
+	for cut := 1; cut <= len(rest); cut++ {
+		params[tok.name] = rest[:cut]
+		if matchSegmentTokens(tokens, index+1, rest[cut:], params) {
+			return true
+		}
+		delete(params, tok.name)
+	}
+	return false
 }
 
 func placeholderName(segment string) (string, bool) {

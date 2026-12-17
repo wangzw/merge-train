@@ -36,7 +36,7 @@ func expectedCatalog() []wantMetric {
 	methods := []string{
 		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun",
 		"RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners",
-		"EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef",
+		"CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef",
 		"RerunFailedJobs", "CancelRun",
 	}
 	return []wantMetric{

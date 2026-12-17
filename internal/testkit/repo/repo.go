@@ -388,6 +388,54 @@ func (r *Repo) UpdateRemoteRef(ref, sha string) error {
 	return nil
 }
 
+// CompareRemoteCommits reports how head relates to base in the bare remote
+// repository: identical, ahead, behind or diverged. It returns found false
+// when either commit is missing from the remote.
+func (r *Repo) CompareRemoteCommits(base, head string) (string, bool, error) {
+	baseSHA, ok, err := r.remoteCommit(base)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	headSHA, ok, err := r.remoteCommit(head)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	if baseSHA == headSHA {
+		return "identical", true, nil
+	}
+	ahead, err := r.isAncestorRemote(baseSHA, headSHA)
+	if err != nil {
+		return "", false, err
+	}
+	if ahead {
+		return "ahead", true, nil
+	}
+	behind, err := r.isAncestorRemote(headSHA, baseSHA)
+	if err != nil {
+		return "", false, err
+	}
+	if behind {
+		return "behind", true, nil
+	}
+	return "diverged", true, nil
+}
+
+func (r *Repo) remoteCommit(sha string) (string, bool, error) {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return "", false, nil
+	}
+	stdout, stderr, err := r.runGit(r.remoteDir, "rev-parse", "--verify", "--quiet", sha+"^{commit}")
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("git rev-parse %s: %v: %s", sha, err, strings.TrimSpace(stderr))
+	}
+	return strings.TrimSpace(stdout), true, nil
+}
+
 // DeleteRemoteRef deletes the remote branch ref.
 // It returns a *RefUpdateError when the branch does not exist or git cannot delete it.
 func (r *Repo) DeleteRemoteRef(ref string) error {

@@ -18,6 +18,13 @@ type Remote interface {
 	DeleteRemoteRef(ref string) error
 }
 
+// RemoteComparer computes commit ancestry over the fake remote repository.
+// It returns the relation of head to base, whether both commits exist, and
+// any repository error.
+type RemoteComparer interface {
+	CompareRemoteCommits(base, head string) (relation string, found bool, err error)
+}
+
 // RefUpdateFailure classifies a failed remote ref update.
 type RefUpdateFailure interface {
 	error
