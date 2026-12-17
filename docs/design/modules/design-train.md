@@ -706,7 +706,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 段级事件的 payload 带 `segment_id`、`branch`、`head` 等定位字段，调用方据此更新自己的记录。每条事件的 payload 另带整数 `schema_version`，当前为 1；同一主版本只追加字段与事件类型，删除、改名或改变语义进入新的主版本。断枝事件与 `target_changed_externally` 是 target 级事件，用 `target` 与相关 commit 定位，不带 `segment_id`。
 
-同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.watch` 在事件提交后推送给订阅者，`train.events` 按 cursor 回读增量。
+同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.watch` 在事件提交后推送给订阅者，`train.events` 按 cursor 回读增量。每条事件的 `at` 取写入该事件的事务时间，按 `id` 顺序不倒退。tick 记录的 `observed_at` 是这一轮开始的时间，可能早于同一轮写入的事件；落地写入的 `observed_at` 取该提交的事务时间。
 
 事件负载预算：`reason` 与 `reason_detail` 最大 1024 字节，超过的请求返回 `invalid-request`；`failure.diff_files` 最多 100 条并附 `diff_file_count`，完整列表留在 `failures` 表；单条事件 JSON 控制在 256 KiB 以内，低于 `mcp.max-event-bytes`。
 
@@ -946,7 +946,7 @@ target head 的检查采用相同的身份规则与过滤。声明了 required c
 
 容量快照由轮询器每个轮询周期读取一次，所有 target 共用。self-hosted 的在线数与 busy 来自 `GET /repos/{owner}/{repo}/actions/runners`，`self-hosted-labels` 可选过滤；hosted 的并发上限来自 `max-concurrent-jobs`，`in_progress` 来自仓库内 queued 与 in_progress 的 job 数；未配置上限时 `available` 为 `null`，仲裁者不因 hosted 容量阻塞，由 GitHub 自行排队。
 
-仲裁者维护内存中的预约表，每条预约含 `target`、`segment_id`、`pool`、`demand`、`state`、`run_id`、`created_at`。`pool` 为 `hosted` 或 self-hosted label；`state` 为 `pending` 或 `visible`。检查获准时写 `pending` 预约；只有对应 job 真正出现在该 pool 的 GitHub 占用计数中时才转为 `visible`：hosted job 出现在 queued 或 in_progress 计数中，self-hosted job 达到 in_progress 且所在 runner 的 busy 计数已包含它；仅 run 或 check-run 可见不构成转换。检查结束、取消、作废、启动检查失败，以及非法意图或 `create_check_request` 永久失败回退为 `accepted` 时删除预约；`create_check_request` 瞬时失败、缺少 GitHub 客户端，以及非法意图或永久失败回退未成功时保留预约。`pending` 超过 3 个轮询周期仍不可见时标记为待对账并保持占用，`pending` 与 `available` 的计算不变；target actor 对账时检查对应合并段是否存在、未结束且仍为 `checking`，是则恢复为等价 `pending` 预约并刷新过期窗口，否则释放。对账期间 job 出现在快照中时，该预约只从 `pending` 转为 `visible`，或在缺失时由检查运行观察重建为 `visible`，不重复扣减或重复计入。服务重启时从全部 `checking` 合并段与 `runs` 重建预约，GitHub 快照已包含的 job 记为 `visible`，其余记为 `pending`。
+仲裁者维护内存中的预约表，每条预约含 `target`、`segment_id`、`pool`、`demand`、`state`、`run_id`、`created_at`。`pool` 为 `hosted` 或 self-hosted label；`state` 为 `pending` 或 `visible`。检查获准时写 `pending` 预约；只有对应 job 真正出现在该 pool 的 GitHub 占用计数中时才转为 `visible`：hosted job 出现在 queued 或 in_progress 计数中，self-hosted job 达到 in_progress 且所在 runner 的 busy 计数已包含它；仅 run 或 check-run 可见不构成转换。检查结束、取消、作废、启动检查失败，以及非法意图或 `create_check_request` 永久失败回退为 `accepted` 时删除预约；`create_check_request` 瞬时失败、缺少 GitHub 客户端，以及非法意图或永久失败回退未成功时保留预约。`create_check_request` 动作的执行器在释放预约前，在 actor 的提交里重新读取合并段：段仍在 `checking`，或是等待启动的 `accepted` 且本次提交没有改动它，不释放；段不存在、已经结束、为 `passed` 或 `failed`，或本次提交把它从 `checking` 退回 `accepted`，释放。`pending` 超过 3 个轮询周期仍不可见时标记为待对账并保持占用，`pending` 与 `available` 的计算不变；target actor 对账时检查对应合并段是否存在、未结束且仍为 `checking`，是则恢复为等价 `pending` 预约并刷新过期窗口，否则释放。对账期间 job 出现在快照中时，该预约只从 `pending` 转为 `visible`，或在缺失时由检查运行观察重建为 `visible`，不重复扣减或重复计入。服务重启时从全部 `checking` 合并段与 `runs` 重建预约，GitHub 快照已包含的 job 记为 `visible`，其余记为 `pending`。
 
 有效占用按 pool 计算，`pending` 只计 GitHub 快照尚未反映的本服务预约，`visible` 已包含在 `busy` 或 `in_progress` 中，不重复扣减：
 
