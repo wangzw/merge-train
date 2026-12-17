@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,16 +12,16 @@ import (
 	"github.com/vislake/speed/pkg/core"
 
 	"github.com/wangzw/merge-train/internal/problem"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 func hostTestFreeIPv6Port(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp6", "[::1]:0")
-	if err != nil {
-		t.Skipf("IPv6 loopback unavailable: %v", err)
+	reservation := portalloc.ReserveIPv6ForTest(t)
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing reserved IPv6 port listener: %v", err)
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	return reservation.Port()
 }
 
 func hostTestDistinctIPv4Ports(t *testing.T) (int, int) {

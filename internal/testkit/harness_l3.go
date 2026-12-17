@@ -21,7 +21,6 @@ const (
 	l3IdlePollInterval  = 5 * time.Millisecond
 	l3StopKillTimeout   = 5 * time.Second
 	l3RuntimeGrace      = 2 * time.Second
-	l3PortInUseRetries  = 5
 )
 
 type l3Process struct {
@@ -84,26 +83,10 @@ func (l3Driver) start(h *Harness) error {
 	binary := h.l3Binary()
 	ctx, cancel := context.WithTimeout(context.Background(), h.opt.timeout)
 	defer cancel()
-	releasePortLock, err := l3AcquirePortLock()
-	if err != nil {
-		return fmt.Errorf("acquiring L3 port lock: %w", err)
+	if _, err := h.prepareL3Project(ctx, binary); err != nil {
+		return err
 	}
-	defer releasePortLock()
-	for attempt := 0; ; attempt++ {
-		if _, err := h.prepareL3Project(ctx, binary); err != nil {
-			if attempt < l3PortInUseRetries && strings.Contains(err.Error(), "port-in-use") {
-				continue
-			}
-			return err
-		}
-		if err := l3StartServe(h, binary); err != nil {
-			if attempt < l3PortInUseRetries && strings.Contains(err.Error(), "port-in-use") {
-				continue
-			}
-			return err
-		}
-		return nil
-	}
+	return l3StartServe(h, binary)
 }
 
 func (l3Driver) stop(h *Harness) error {

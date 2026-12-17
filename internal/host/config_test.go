@@ -20,6 +20,7 @@ import (
 	"github.com/vislake/speed/pkg/core"
 
 	"github.com/wangzw/merge-train/internal/problem"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 func hostCfgTestWriteFile(t *testing.T, path string, data []byte) {
@@ -59,22 +60,17 @@ func hostCfgTestStringPtr(value string) *string { return &value }
 
 func hostCfgTestFreePort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving an ephemeral port: %v", err)
+	reservation := portalloc.ReserveForTest(t)
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing reserved port listener: %v", err)
 	}
-	defer listener.Close()
-	return listener.Addr().(*net.TCPAddr).Port
+	return reservation.Port()
 }
 
 func hostCfgTestOccupiedPort(t *testing.T) (int, net.Listener) {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("occupying an ephemeral port: %v", err)
-	}
-	t.Cleanup(func() { _ = listener.Close() })
-	return listener.Addr().(*net.TCPAddr).Port, listener
+	reservation := portalloc.ReserveForTest(t)
+	return reservation.Port(), reservation.Listener()
 }
 
 func hostCfgTestGolden(t *testing.T) []byte {

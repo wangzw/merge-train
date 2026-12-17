@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -33,6 +32,7 @@ import (
 	_ "github.com/vislake/speed/pkg/db/sqlite"
 
 	"github.com/wangzw/merge-train/internal/testkit"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -552,30 +552,13 @@ func hostLifecycleMutateConfig(t *testing.T, configPath string, mutate func(stri
 	return next
 }
 
-var hostLifecyclePortCounter atomic.Uint64
-
 func hostLifecycleFreePort(t *testing.T) int {
 	t.Helper()
-	base := uint64(os.Getpid())*131 + 7919
-	for attempt := 0; attempt < 9000; attempt++ {
-		port := 20000 + int((base+hostLifecyclePortCounter.Add(1))%9000)
-		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			continue
-		}
-		_ = listener.Close()
-		return port
+	reservation := portalloc.ReserveForTest(t)
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing loopback port reservation: %v", err)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving loopback port: %v", err)
-	}
-	defer func() { _ = listener.Close() }()
-	address, ok := listener.Addr().(*net.TCPAddr)
-	if !ok {
-		t.Fatalf("listener address %T, want *net.TCPAddr", listener.Addr())
-	}
-	return address.Port
+	return reservation.Port()
 }
 
 func hostLifecycleFreePortAvoiding(t *testing.T, excluded ...int) int {
@@ -1044,13 +1027,6 @@ func TestHostLifecycleSetupTemplateAndPorts(t *testing.T) {
 			}
 		}
 
-		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			t.Errorf("allocated port %d is not bindable after setup: %v", port, err)
-		} else {
-			_ = listener.Close()
-		}
-
 		wantMCP := fmt.Sprintf("{\n  \"mcpServers\": {\n    \"merge-train\": {\n      \"type\": \"http\",\n      \"url\": \"http://127.0.0.1:%d/mcp/train\"\n    }\n  }\n}\n", port)
 		if got := string(hostLifecycleReadFile(t, hostLifecycleMCPPath(project))); got != wantMCP {
 			t.Errorf(".mcp.json = %q, want %q", got, wantMCP)
@@ -1094,6 +1070,12 @@ func TestHostLifecycleSetupTemplateAndPorts(t *testing.T) {
 		hostLifecycleRequireSuccess(t, "setup with global config", result)
 		if got := hostLifecycleConfigPort(t, hostLifecycleConfigPath(project)); got != port {
 			t.Errorf("configured port = %d, want %d from global port-range", got, port)
+		}
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			t.Errorf("allocated port %d is not bindable after setup: %v", port, err)
+		} else {
+			_ = listener.Close()
 		}
 		wantConfig := hostLifecycleRenderConfig(port, 3, "none", "global-client")
 		if got := string(hostLifecycleReadFile(t, hostLifecycleConfigPath(project))); got != wantConfig {

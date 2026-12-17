@@ -5,13 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"testing"
 	"time"
 
 	fakegithub "github.com/wangzw/merge-train/internal/testkit/github"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 // TestGitHubCoverageBudgetTierOrderAndReserve checks the reserve blocks optional reads, a write drains the last token, and emergency landing requests are still sent in request order.
@@ -788,9 +788,13 @@ func TestGitHubCoverageErrorMappingAndKindOf(t *testing.T) {
 	})
 
 	t.Run("network failure", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		baseURL := srv.URL
-		srv.Close()
+		// Release the listener but keep the port's reservation: portalloc's lock
+		// and out-of-ephemeral placement stop another process from taking it.
+		reservation := portalloc.ReserveForTest(t)
+		if err := reservation.Release(); err != nil {
+			t.Fatalf("releasing reserved test port: %v", err)
+		}
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", reservation.Port())
 		clk := newCovClock(clkStart)
 		f, err := New(Config{
 			Owner:   "acme",

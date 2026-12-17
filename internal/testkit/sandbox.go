@@ -5,16 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	yamlv3 "go.yaml.in/yaml/v3"
+
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 const (
@@ -22,8 +21,6 @@ const (
 	l3DefaultFailureTimeout = "60s"
 	l3StateDSN              = "file:.merge-train/state.db?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
 	l3DrainMargin           = 5 * time.Second
-	l3PortRangeStart        = 10000
-	l3PortRangeEnd          = 19999
 )
 
 type l3ConfigInfo struct {
@@ -98,57 +95,40 @@ func (h *Harness) l3Env() ([]string, error) {
 	return env, nil
 }
 
-// l3AcquirePortLock serializes L3 port reservation and startup across test processes.
-func l3AcquirePortLock() (func(), error) {
-	path := filepath.Join(os.TempDir(), fmt.Sprintf("merge-train-testkit-l3-port-%d.lock", os.Getuid()))
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
+func (h *Harness) storeL3PortReservation(reservation *portalloc.Reservation) error {
+	h.mu.Lock()
+	previous := h.l3PortReservation
+	h.l3PortReservation = reservation
+	h.mu.Unlock()
+	if previous != nil {
+		return previous.Close()
 	}
-	for {
-		err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
-		if err == nil {
-			break
-		}
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		_ = file.Close()
-		return nil, err
-	}
-	return func() {
-		_ = syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
-		_ = file.Close()
-	}, nil
+	return nil
 }
 
-// l3ReserveLoopbackPort picks a free port below the ephemeral range so parallel
-// :0 listeners cannot take it between setup probing the port and serve binding it.
-func l3ReserveLoopbackPort(seed string) (int, error) {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(seed))
-	size := l3PortRangeEnd - l3PortRangeStart + 1
-	offset := int(hash.Sum32() % uint32(size))
-	var lastErr error
-	for i := 0; i < size; i++ {
-		port := l3PortRangeStart + (offset+i)%size
-		listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if err := listener.Close(); err != nil {
-			return 0, err
-		}
-		return port, nil
+func (h *Harness) releaseL3PortReservation() error {
+	h.mu.Lock()
+	reservation := h.l3PortReservation
+	h.l3PortReservation = nil
+	h.mu.Unlock()
+	if reservation == nil {
+		return nil
 	}
-	return 0, fmt.Errorf("no free loopback port in %d-%d: %w", l3PortRangeStart, l3PortRangeEnd, lastErr)
+	return reservation.Close()
 }
 
 func (h *Harness) prepareL3Project(ctx context.Context, binary string) (l3ConfigInfo, error) {
-	port, err := l3ReserveLoopbackPort(h.projectDir)
+	reservation, err := portalloc.ReserveLoopback()
 	if err != nil {
 		return l3ConfigInfo{}, fmt.Errorf("reserving loopback port for merge-train serve: %w", err)
+	}
+	if err := h.storeL3PortReservation(reservation); err != nil {
+		_ = reservation.Close()
+		return l3ConfigInfo{}, fmt.Errorf("closing previous loopback port reservation: %w", err)
+	}
+	port := reservation.Port()
+	if err := reservation.Release(); err != nil {
+		return l3ConfigInfo{}, fmt.Errorf("releasing loopback port reservation for merge-train setup: %w", err)
 	}
 	env, err := h.l3Env()
 	if err != nil {

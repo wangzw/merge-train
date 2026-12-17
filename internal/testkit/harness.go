@@ -18,6 +18,7 @@ import (
 	speeddb "github.com/vislake/speed/pkg/db"
 
 	"github.com/wangzw/merge-train/internal/testkit/assert"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 	"github.com/wangzw/merge-train/internal/testkit/repo"
 	"github.com/wangzw/merge-train/internal/train"
 )
@@ -43,16 +44,17 @@ type Harness struct {
 	githubRepo  string
 	report      func(format string, args ...any)
 
-	mu       sync.Mutex
-	started  bool
-	stopped  bool
-	killed   bool
-	service  *train.Service
-	gormDB   *gorm.DB
-	roDB     *sql.DB
-	logFile  *os.File
-	killDone chan struct{}
-	killErr  error
+	mu                sync.Mutex
+	started           bool
+	stopped           bool
+	killed            bool
+	service           *train.Service
+	gormDB            *gorm.DB
+	roDB              *sql.DB
+	logFile           *os.File
+	killDone          chan struct{}
+	killErr           error
+	l3PortReservation *portalloc.Reservation
 
 	hookMu    sync.Mutex
 	hookFired map[Hook]int
@@ -252,6 +254,9 @@ func (h *Harness) stopMessages() []string {
 		}
 	} else if started {
 		messages = append(messages, err.Error())
+	}
+	if err := h.releaseL3PortReservation(); err != nil {
+		messages = append(messages, fmt.Sprintf("testkit: releasing L3 port reservation: %v", err))
 	}
 	messages = append(messages, h.collectFakeIssues()...)
 	if err := h.copyArtifacts(); err != nil {

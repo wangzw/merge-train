@@ -25,6 +25,7 @@ import (
 	speeddb "github.com/vislake/speed/pkg/db"
 
 	"github.com/wangzw/merge-train/internal/problem"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -102,38 +103,35 @@ type serveTestProject struct {
 }
 
 type serveTestReservedPort struct {
-	listener net.Listener
-	port     int
-	once     sync.Once
+	reservation *portalloc.Reservation
+	port        int
+	once        sync.Once
 }
 
 func (p *serveTestReservedPort) release() {
 	p.once.Do(func() {
-		_ = p.listener.Close()
+		_ = p.reservation.Release()
 	})
 }
 
 func serveTestReservePort(t *testing.T) *serveTestReservedPort {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving an ephemeral port: %v", err)
-	}
-	return serveTestTrackReservedPort(t, listener)
+	return serveTestTrackReservedPort(t, portalloc.ReserveForTest(t))
+}
+
+func serveTestReservePortOn(t *testing.T, port int) *serveTestReservedPort {
+	t.Helper()
+	return serveTestTrackReservedPort(t, portalloc.ReserveOnForTest(t, port))
 }
 
 func serveTestReserveIPv6Port(t *testing.T) *serveTestReservedPort {
 	t.Helper()
-	listener, err := net.Listen("tcp6", "[::1]:0")
-	if err != nil {
-		t.Skipf("IPv6 loopback unavailable: %v", err)
-	}
-	return serveTestTrackReservedPort(t, listener)
+	return serveTestTrackReservedPort(t, portalloc.ReserveIPv6ForTest(t))
 }
 
-func serveTestTrackReservedPort(t *testing.T, listener net.Listener) *serveTestReservedPort {
+func serveTestTrackReservedPort(t *testing.T, reservation *portalloc.Reservation) *serveTestReservedPort {
 	t.Helper()
-	reserved := &serveTestReservedPort{listener: listener, port: listener.Addr().(*net.TCPAddr).Port}
+	reserved := &serveTestReservedPort{reservation: reservation, port: reservation.Port()}
 	t.Cleanup(reserved.release)
 	return reserved
 }

@@ -2,10 +2,12 @@ package testkit
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -713,5 +715,135 @@ func TestHarnessL3WithBinaryMissing(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "setup") {
 		t.Fatalf("start() error = %v, want setup failure", err)
+	}
+}
+
+type l3PortReserveResult struct {
+	reserved bool
+	output   string
+	err      error
+}
+
+func l3PortReserveCommand(port int) *exec.Cmd {
+	command := exec.Command(os.Args[0], "-test.run=^TestTestkitHelperProcess$")
+	command.Env = []string{
+		"TESTKIT_HELPER_MODE=reserve-port",
+		"TESTKIT_HELPER_PORT=" + strconv.Itoa(port),
+		"TMPDIR=" + os.TempDir(),
+	}
+	return command
+}
+
+func l3PortReserveHelper(port int) (bool, string, error) {
+	output, err := l3PortReserveCommand(port).CombinedOutput()
+	if err == nil {
+		return true, string(output), nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, string(output), nil
+	}
+	return false, string(output), err
+}
+
+// TestHarnessL3StopKeepsPortLock checks the L3 port lock stays held while stopping serve and is released once stop completes.
+func TestHarnessL3StopKeepsPortLock(t *testing.T) {
+	releaseFile := filepath.Join(t.TempDir(), "release-helper")
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			_ = os.WriteFile(releaseFile, []byte("release\n"), 0o600)
+		})
+	}
+
+	var port int
+	resultCh := make(chan l3PortReserveResult, 1)
+	watcherDone := make(chan struct{})
+
+	t.Run("cleanup", func(t *testing.T) {
+		helper := startL3TestHelper(t, "hold-stop", "TESTKIT_HELPER_RELEASE_FILE="+releaseFile)
+		helper.waitOutput(t, helper.stderr, "helper-ready")
+		helper.process.drainTimeout = 40 * time.Second
+
+		h := NewHarness(t,
+			WithTier(TierL3),
+			WithRepoFixture("linear"),
+			WithTimeout(20*time.Second),
+		)
+		ctx, cancel := context.WithTimeout(context.Background(), h.opt.timeout)
+		defer cancel()
+		info, err := h.prepareL3Project(ctx, h.l3Binary())
+		if err != nil {
+			t.Fatalf("preparing L3 project: %v", err)
+		}
+		_, portText, err := net.SplitHostPort(info.address)
+		if err != nil {
+			t.Fatalf("parsing L3 listen address %q: %v", info.address, err)
+		}
+		port, err = strconv.Atoi(portText)
+		if err != nil {
+			t.Fatalf("parsing L3 listen port %q: %v", portText, err)
+		}
+		storeL3Process(h, helper.process)
+
+		reserved, output, err := l3PortReserveHelper(port)
+		if err != nil {
+			t.Fatalf("reserving port %d before L3 stop: %v\n%s", port, err, output)
+		}
+		if reserved {
+			t.Fatalf("port %d was reservable before L3 stop\n%s", port, output)
+		}
+		if !strings.Contains(output, "reserved by another test process") {
+			t.Fatalf("reserve helper output before stop = %q, want lock contention", output)
+		}
+
+		watcherStarted := false
+		defer func() {
+			if !watcherStarted {
+				release()
+			}
+		}()
+		go func() {
+			defer close(watcherDone)
+			var result l3PortReserveResult
+			deadline := time.Now().Add(10 * time.Second)
+			for !strings.Contains(helper.stderr.String(), "stop-started") {
+				if time.Now().After(deadline) {
+					result.err = errors.New("helper did not report stop-started within timeout")
+					release()
+					resultCh <- result
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			reserved, output, err := l3PortReserveHelper(port)
+			result = l3PortReserveResult{reserved: reserved, output: output, err: err}
+			release()
+			resultCh <- result
+		}()
+		watcherStarted = true
+	})
+
+	result := <-resultCh
+	<-watcherDone
+	if result.err != nil {
+		t.Fatalf("reserving port %d during L3 stop: %v\n%s", port, result.err, result.output)
+	}
+	if result.reserved {
+		t.Fatalf("port %d was reservable while L3 stop was in progress\n%s", port, result.output)
+	}
+	if !strings.Contains(result.output, "reserved by another test process") {
+		t.Fatalf("reserve helper output while stopping = %q, want lock contention", result.output)
+	}
+
+	reserved, output, err := l3PortReserveHelper(port)
+	if err != nil {
+		t.Fatalf("reserving port %d after L3 stop: %v\n%s", port, err, output)
+	}
+	if !reserved {
+		t.Fatalf("port %d was not reservable after L3 stop completed:\n%s", port, output)
+	}
+	if !strings.Contains(output, "reserved") {
+		t.Fatalf("reserve helper output after stop = %q, want reserved", output)
 	}
 }

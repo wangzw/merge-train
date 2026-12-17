@@ -216,20 +216,12 @@ func processTestGitProject(t *testing.T) string {
 
 func processTestReservePort(t *testing.T) *serveTestReservedPort {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving an ephemeral port: %v", err)
-	}
-	return serveTestTrackReservedPort(t, listener)
+	return serveTestReservePort(t)
 }
 
 func processTestReservePortOn(t *testing.T, port int) *serveTestReservedPort {
 	t.Helper()
-	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		t.Fatalf("reserving port %d: %v", port, err)
-	}
-	return serveTestTrackReservedPort(t, listener)
+	return serveTestReservePortOn(t, port)
 }
 
 func processTestGitHubServer(t *testing.T) *httptest.Server {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +16,7 @@ import (
 	yamlv3 "go.yaml.in/yaml/v3"
 
 	"github.com/wangzw/merge-train/internal/testkit"
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 type l3ptCLIProject struct {
@@ -63,16 +63,11 @@ func l3ptIsolatedCLIEnv(t *testing.T) (env []string, home, xdg string) {
 
 func l3ptFreePort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving loopback port: %v", err)
+	reservation := portalloc.ReserveForTest(t)
+	if err := reservation.Release(); err != nil {
+		t.Fatalf("releasing loopback port reservation: %v", err)
 	}
-	defer func() { _ = listener.Close() }()
-	address, ok := listener.Addr().(*net.TCPAddr)
-	if !ok || address.Port <= 0 {
-		t.Fatalf("reserved listener address = %v, want TCP port", listener.Addr())
-	}
-	return address.Port
+	return reservation.Port()
 }
 
 func l3ptNewCLIProject(t *testing.T) *l3ptCLIProject {

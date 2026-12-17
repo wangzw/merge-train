@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/wangzw/merge-train/internal/testkit/portalloc"
 )
 
 // TestTestkitHelperProcess acts as a controllable child process for RunCLI and L3 stop tests.
@@ -39,6 +41,35 @@ func TestTestkitHelperProcess(t *testing.T) {
 		signal.Ignore(syscall.SIGTERM)
 		_, _ = os.Stderr.WriteString("helper-ready\n")
 		time.Sleep(time.Hour)
+		os.Exit(0)
+	case "hold-stop":
+		terms := make(chan os.Signal, 1)
+		signal.Notify(terms, syscall.SIGTERM)
+		_, _ = os.Stderr.WriteString("helper-ready\n")
+		<-terms
+		_, _ = os.Stderr.WriteString("stop-started\n")
+		releaseFile := os.Getenv("TESTKIT_HELPER_RELEASE_FILE")
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(releaseFile); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		os.Exit(0)
+	case "reserve-port":
+		port, err := strconv.Atoi(os.Getenv("TESTKIT_HELPER_PORT"))
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "invalid helper port: %v\n", err)
+			os.Exit(2)
+		}
+		reservation, err := portalloc.ReserveOn(port)
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "reserve-error: %v\n", err)
+			os.Exit(1)
+		}
+		_ = reservation.Close()
+		_, _ = os.Stdout.WriteString("reserved\n")
 		os.Exit(0)
 	default:
 		os.Exit(2)
