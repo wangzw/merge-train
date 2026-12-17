@@ -26,7 +26,7 @@
 
 ## 决策
 
-服务提供 `train.status` 查询 target head、下一基点与已接收未落地的合并段，提供 `train.submit` 接收合并段。会话从下一基点构建合并段，rebase 工作分支，解决冲突，推送，提交。普通提交校验 base 等于下一基点；urgent 提交校验 base 是 target head 或某个未落地合并段的 head，服务接收后作废插入点之后的所有未落地合并段，并把 next_base 更新为 urgent 合并段的 head；两者都要求 head 是 base 的线性后代、路径上没有 merge commit。校验失败返回 409 与下一基点，会话重新构建并提交。服务不做 rebase、不做 cherry-pick、不做冲突检测。
+服务提供 `train.status` 查询 target head、下一基点与已接收未落地的合并段，提供 `train.submit` 接收合并段。会话从下一基点构建合并段，rebase 工作分支，解决冲突，推送，提交。普通提交校验 base 等于下一基点；urgent 提交校验 base 是 target head 或某个未落地合并段的 head，服务接收后作废插入点之后的所有未落地合并段，并把 next_base 更新为 urgent 合并段的 head；两者都要求 head 是 base 的线性后代、路径上没有 merge commit。线性语义校验失败（不是线性后代或含 merge commit）返回 409 与下一基点，会话重新构建并提交；git 执行失败返回 502 `github-error`，两种模式都不带扩展字段；校验等待超时返回 502 `submission timed out`，等待限流窗口超时返回 503 `rate-limited`。服务不做 rebase、不做 cherry-pick、不做冲突检测。
 
 ## 后果
 

@@ -6,7 +6,7 @@
 
 ## 核心概念
 
-模块围绕乐观提交组织。会话通过 `train.status` 查询下一基点，在本地把工作分支 rebase 成一个线性合并段，推送到远端，再通过 `train.submit` 提交。服务只做一次线性校验：普通提交的 base 必须等于下一基点，urgent 提交的 base 必须是有效插入点；head 必须是 base 的线性后代。校验通过就接收并更新下一基点；校验失败返回下一基点，会话基于新的下一基点重新构建。
+模块围绕乐观提交组织。会话通过 `train.status` 查询下一基点，在本地把工作分支 rebase 成一个线性合并段，推送到远端，再通过 `train.submit` 提交。服务只做一次线性校验：普通提交的 base 必须等于下一基点，urgent 提交的 base 必须是有效插入点；head 必须是 base 的线性后代。校验通过就接收并更新下一基点；线性语义校验失败（不是线性后代或含 merge commit）返回 409 与下一基点，会话基于新的下一基点重新构建；git 执行失败返回 502 `github-error`，不带扩展字段；校验等待超时返回 502 `submission timed out`，等待限流窗口超时返回 503 `rate-limited`。
 
 接收之后，合并段成为一个独立的检查与落点单位。检查通过的合并段按接收顺序落地；前面的合并段失败或作废时，后面的合并段一并作废，下一基点回退，会话重新提交（[ADR-no-bisection](../../adr/adr-no-bisection.md)）。服务不拆分合并段，也不把多个会话的工作分支组合成新分支。
 
@@ -239,19 +239,19 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 
 1. `target` 匹配 `allowed-targets`，否则 `invalid-request`；target 不以 `train/` 开头；target 分支在远端存在，否则 `not-found`。
 2. `branch` 在远端存在，且当前 head 等于请求的 `head`。分支不存在为 `not-found`；head 不同为 `conflict`，应答带 `actual_head`。
-3. `branch` 以 `train/<target>/` 开头且不等于 target，否则 `invalid-request`。
+3. `branch` 以 `train/<target>/` 开头且不等于 target，否则 `invalid-request`。分支不存在、head 不同、target 不存在与分支前缀不符合拒绝时，只要有未落地合并段正在使用该分支，应答都带 `branch_in_flight`。
 4. 幂等短路：同一 `target`、`branch` 与 `head` 的未落地合并段已存在时，若请求 `mode` 与该段 `kind` 一致，返回该段的 `segment_id`、原 `state`、`position`、`accepted_at`、`cursor` 与空 `voided_segments`，不再执行后面的校验，也不重复取消后续合并段；`mode` 与已有段 `kind` 不一致时返回 `conflict`，带 `branch_in_flight`。
 5. 同一 `branch`（不分 target）且 head 不同的未落地合并段存在时返回 `conflict`，应答带 `branch_in_flight`；调用方先用 `train.cancel` 取消旧合并段。
 6. 普通模式：`base` 等于下一基点，否则 `conflict`，带 `next_base` 与 `current_target_head`；target 处于断枝或暂停时返回 `invalid-state`；未落地合并段数达到 `train-capacity` 时返回 `conflict`，带 `capacity`。
 7. urgent 模式：`reason` 非空，否则 `invalid-request`；target 暂停时返回 `invalid-state`，断枝不阻止 urgent；`base` 是有效插入点，即 target head 或某个未落地合并段的 head，否则 `conflict`，应答带 `next_base` 与 `insert_points`；计算插入点之后将被作废的段集合后，若 `未落地段数 - 被作废段数 + 1 > train-capacity`，返回 `conflict`，带 `capacity`；插入点之后含有落地结果未定（存在 pending `land` 意图）的合并段时返回 `invalid-state`，应答带 `landing_segment_id`，提交没有接收。以该合并段的 head 为插入点不受影响。
 8. `head` 是 `base` 的线性后代：`base` 可达 `head`，且 `base..head` 中没有 merge commit。不是线性后代返回 `conflict`，标题 `head is not a linear descendant of base`；含 merge commit 返回 `conflict`，标题 `history contains a merge commit`；urgent 模式在这两种 `conflict` 中附 `next_base` 与 `insert_points`。git 执行失败返回 502 `github-error`，标题 `linear validation failed`，`detail` 为 `could not validate linear history`，不带扩展字段，urgent 模式也不带；服务写一条 WARN，带 git 的错误文本，应答里不带。git 执行失败包括启动失败、fetch 失败、`merge-base` 退出码不是 0 或 1、`rev-list` 出错、fetch 成功后本地仍缺少 `base` 或 `head`、没有配置仓库路径。只有不是线性后代与含 merge commit 返回 409。
 
-提交从进入 `train.submit` 到应答的总时限为 60 秒，覆盖 target 登记、读取 GitHub、等待 fetch 锁、执行 git 与在 actor 队列里等待，使用真实时间。时限到期时没有接收合并段：
+提交从进入 `train.submit` 到应答的总时限为 60 秒，覆盖 target 登记、读取 GitHub、等待 fetch 锁、执行 git 与在 actor 队列里等待，使用真实时间。写事务还没有开始时，时限到期没有接收合并段：
 
 - 正在等待 GitHub 限流窗口时返回 503 `rate-limited`，`Retry-After` 为到窗口打开的剩余秒数，向上取整，不写日志。
 - 其他情况返回 502 `github-error`，标题 `submission timed out`，`detail` 见下，每次提交写一条 ERROR 日志。
 
-到期时已经得到的确定结果照常返回，例如 404、409 与凭据错误。在 actor 队列里等待时到期，接收任务从队列移除，不会执行。写事务已经开始时，服务等它结束并返回真实结果，总耗时可以超过 60 秒；事务因上下文结束而回滚时返回 502。调用方自己的截止时间与取消不属于这一时限，应答与日志沿用原有规则。登记锁的持有者在等待限流、本提交在等待这把锁时，也返回 502。
+到期时已经得到的确定结果照常返回，例如 404、409 与凭据错误。在 actor 队列里等待时到期，接收任务从队列移除，不会执行。写事务已经开始时，服务等它结束并返回真实结果，总耗时可以超过 60 秒；事务因上下文结束而回滚时返回 502。调用方自己的截止时间与取消不属于这一时限，应答与日志沿用原有规则；等待限流窗口时调用方自己的截止时间仍返回 `github-error` 超时，不返回 503。登记锁的持有者在等待限流、本提交在等待这把锁时，也返回 502。
 
 502 超时应答：
 
@@ -264,7 +264,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 }
 ```
 
-服务只在合并段落地时删除提交登记的 `train/<target>/` 分支。提交被拒绝时，分支没有登记，由调用方删除；例外是返回 409 且带 `branch_in_flight` 的请求，此时有未落地合并段正在使用该分支，不能删除。取消或作废的合并段，分支由调用方删除。
+服务只在合并段落地时删除提交登记的 `train/<target>/` 分支。提交被拒绝时，分支没有登记，由调用方删除；例外是应答带 `branch_in_flight` 的请求，此时有未落地合并段正在使用该分支，不能删除。取消或作废的合并段，分支由调用方删除。
 
 服务行为：
 
@@ -395,7 +395,7 @@ Content-Type: application/json
 2. 经 `github.CancelRun` 停止该合并段与所有后续合并段的检查运行，经 `github.CloseCheckRequest` 关闭它们的 check request。
 3. 把这些合并段的 state 改为 `voided`，写入 `ended`，并为每一段追加 `segment_voided` 事件；取消目标所在的段 `reason=cancelled`，后续合并段 `reason=superseded`。请求里的 `reason` 写入 `segments.why`，`segment_voided` payload 的 `reason_detail` 取该文本。作废合并段时在同一个事务里把它的 pending `land` 意图记为 `failed`、`error_kind=segment-ended`。
 4. 下一基点回退到前一个未落地合并段的 head；前面没有未落地合并段时回退到 target head。
-5. 不删除这些合并段的分支。服务只在合并段落地后删除提交时登记的 `train/<target>/` 分支；取消或作废的合并段，分支由调用方删除。提交被拒绝时分支没有登记，由调用方删除，例外是 409 带 `branch_in_flight` 的请求，此时分支仍被未落地合并段使用，不能删除。
+5. 不删除这些合并段的分支。服务只在合并段落地后删除提交时登记的 `train/<target>/` 分支；取消或作废的合并段，分支由调用方删除。提交被拒绝时分支没有登记，由调用方删除，例外是应答带 `branch_in_flight` 的请求，此时分支仍被未落地合并段使用，不能删除。
 
 成功应答：
 
@@ -1053,8 +1053,8 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 
 | 错误码 | 触发 | 调用方可见的行为 |
 |---|---|---|
-| `invalid-request` | 字段缺失、类型错误、取值不合法、target 不匹配 `allowed-targets` | 400，不改变状态；target 不匹配时，应答带 `target` 与 `allowed_targets` |
-| `not-found` | target、合并段或分支不存在 | 404，不改变状态 |
+| `invalid-request` | 字段缺失、类型错误、取值不合法、target 不匹配 `allowed-targets` | 400，不改变状态；target 不匹配时，应答带 `target` 与 `allowed_targets`；提交因分支前缀被拒绝且该分支有未落地合并段时带 `branch_in_flight` |
+| `not-found` | target、合并段或分支不存在 | 404，不改变状态；提交因 target 或分支不存在被拒绝且该分支有未落地合并段时带 `branch_in_flight` |
 | `cursor-expired` | `train.events` 的 `since` 小于该 target 的 `cleaned_event_id`，即该位置之后有事件已被清理 | 410，附 `oldest_supported_cursor`、`latest_cursor`；调用方用 `train.status` 的 cursor 重新开始 |
 | `invalid-state` | 取消已落地或已作废的合并段、取消落地结果未定的合并段、用 urgent 提交作废落地结果未定的合并段、对非 `failed` 合并段 retry 或 accept、对失败只来自 commit status、没有关联 workflow run 的合并段 retry、target 暂停或普通段断枝时 retry、target 暂停时提交（含 urgent）、恢复未暂停的 target | 409，不改变状态；取消或 urgent 提交遇到落地结果未定时应答带 `landing_segment_id` |
 | `conflict` | base 不等于下一基点、urgent 的 base 不是有效插入点、head 不是 base 的线性后代、同一分支已有未落地合并段、未落地合并段达到容量上限、已注册 target 达到 `max-targets`、远端 head 不一致 | 409，按触发返回 `next_base`、`current_target_head`、`insert_points`、`actual_head`、`branch_in_flight`、`capacity` 或 `max_targets` |
