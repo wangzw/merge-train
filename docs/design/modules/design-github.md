@@ -87,7 +87,7 @@ type RunFilter struct {
 }
 ```
 
-`Client` 绑定一个 target，仅用于请求预算计量；train 为每个 target actor 构造一个视图，视图共享同一个底层客户端。`Config` 由 train 构造：`owner`、`repo`、`base-url` 取项目配置，token 取进程环境变量 `MERGE_TRAIN_GITHUB_TOKEN`；宿主不读取 token。所有方法可并发调用。
+`Client` 绑定一个 target，仅用于请求预算计量；train 为每个 target actor 构造一个视图，视图共享同一个底层客户端。`Config` 由 train 构造：`owner`、`repo`、`base-url` 取项目配置，token 取进程环境变量 `MERGE_TRAIN_GITHUB_TOKEN`；token 缺失或只含空白时，train 不构造客户端，返回配置错误；宿主不读取 token。所有方法可并发调用。
 
 | 方法 | 语义 | 请求类别 | 条件请求与分页 | 幂等与重试 |
 |---|---|---|---|---|

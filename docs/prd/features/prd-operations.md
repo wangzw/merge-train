@@ -105,6 +105,22 @@ GitHub 不可达时，系统必须保留已接受状态，并在恢复后继续�
 - **状态**：已实现
 - **端到端测试**：`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults5xxRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaults429RateLimitRecoversToFailure`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsTimeoutRetainsAndResumes`、`internal/testkit/suites/l1/github_faults_test.go` `TestGitHubFaultsRequiredChecksRunnersAndRerun`、`internal/testkit/suites/l1/github_unreachable_test.go` `TestGitHubUnreachableMatrix`
 
+### REQ-operations-011
+
+缺少 GitHub 凭据时，服务必须以配置错误退出。
+
+- **验收**：`serve` 在打开端口前以 `config-error` 和退出码 2 失败。
+- **状态**：已实现
+- **端到端测试**：`internal/host/serve_test.go` `TestServeMissingGitHubToken`、`internal/host/serve_test.go` `TestSetupAndMigrateSucceedWithoutGitHubToken`
+
+### REQ-operations-012
+
+systemd 托管的服务因配置错误退出后，不得被反复重启。
+
+- **验收**：`setup --daemon systemd` 生成的 unit 在退出码 2 时不重启，其他失败（包括进程 panic）照常重启；launchd 托管不受此约束。
+- **状态**：已实现
+- **端到端测试**：`internal/host/managed_test.go` `TestManagedSystemdGolden`、`internal/host/setup_test.go` `TestSetupDaemonWritesManagedConfigAndPrintsCommands`、`internal/host/managed_test.go` `TestManagedSystemdPanicTerminatesBySIGABRT`、`internal/testkit/suites/l3/host_daemon_test.go` `TestHostDaemonManagedConfig`
+
 ## 数据需求
 
 项目数据包括合并段、检查结果、失败证据、事件、配置与运行日志。这些数据保存在项目目录内，不含 GitHub 凭据。临时 target 的记录在分支删除后保留，但不再参与调度。

@@ -249,9 +249,9 @@ train:
 | 托管方式 | 文件 | 关键字段 |
 |---|---|---|
 | launchd | `~/Library/LaunchAgents/<label>.plist` | `Label`、`ProgramArguments`、`WorkingDirectory`、`RunAtLoad`、`KeepAlive`、`ThrottleInterval`、`StandardOutPath`、`StandardErrorPath`。 |
-| systemd | `~/.config/systemd/user/<unit>.service` | `ExecStart`、`WorkingDirectory`、`Restart`、`RestartSec`、`StandardOutput`、`StandardError`、`EnvironmentFile`、`WantedBy=default.target`。 |
+| systemd | `~/.config/systemd/user/<unit>.service` | `ExecStart`、`WorkingDirectory`、`Restart`、`RestartSec`、`RestartPreventExitStatus`、`LimitCORE`、`StandardOutput`、`StandardError`、`Environment`、`EnvironmentFile`、`WantedBy=default.target`。 |
 
-`<label>` 为 `<daemon-label-prefix>.<slug>`，`<unit>` 为 `<slug>.service`。`slug` 取项目根目录名的小写形式，非字母数字替换为 `-`，再追加项目根绝对路径 SHA-256 的前 8 位十六进制。参数固定为 `<二进制绝对路径> --project <项目根> --config <项目配置> serve`。launchd 的 `KeepAlive` 使用 `SuccessfulExit=false`，systemd 的 `Restart` 使用 `on-failure`，正常停机不重启。标准输出与标准错误追加到 `.merge-train/logs/daemon.out.log` 与 `daemon.err.log`。
+`<label>` 为 `<daemon-label-prefix>.<slug>`，`<unit>` 为 `<slug>.service`。`slug` 取项目根目录名的小写形式，非字母数字替换为 `-`，再追加项目根绝对路径 SHA-256 的前 8 位十六进制。参数固定为 `<二进制绝对路径> --project <项目根> --config <项目配置> serve`。launchd 的 `KeepAlive` 使用 `SuccessfulExit=false`，不区分非零退出码；systemd 的 `Restart` 使用 `on-failure`；两者在正常停机时都不重启。systemd unit 写入 `RestartPreventExitStatus=2`、`Environment=GOTRACEBACK=crash` 与 `LimitCORE=0`：`RestartPreventExitStatus=2` 使退出码 2 不重新拉起，`serve` 以 2 退出的错误范围与修好原因后的启动命令见错误与失败语义一节；Go 进程因未恢复的 panic 退出时退出码也是 2，设置 `GOTRACEBACK=crash` 后 panic 以 `SIGABRT` 终止，因此仍按 `Restart=on-failure` 重启，代价是 panic 时打印全部协程的栈，反复崩溃时 `daemon.err.log` 增长更快，该文件不轮转；`LimitCORE=0` 避免崩溃时写出 core 文件。`github.env` 中若设置 `GOTRACEBACK`，按 systemd 的规则会覆盖 unit 中的值，宿主不处理这种覆盖。标准输出与标准错误追加到 `.merge-train/logs/daemon.out.log` 与 `daemon.err.log`。
 
 systemd user unit 的 `[Service]` 段写入可选的 `EnvironmentFile=-<用户主目录>/.config/merge-train/github.env` 配置行，路径取用户主目录，与 unit 目标路径使用同一主目录来源，并按 systemd `EnvironmentFile=` 的原始路径语义渲染：写入未引用的绝对路径，仅把 `%` 双写为 `%%`，空格、引号、反斜杠与 `$` 保持字面值，不套用 `ExecStart=` 的引号或反向转义，也不把 `$` 双写为 `$$`。`-` 前缀表示文件缺失时 systemd 忽略该行且不报警；操作者在该文件中写 `MERGE_TRAIN_GITHUB_TOKEN=...`，文件权限应为 `0600`。宿主不创建 `~/.config/merge-train/` 目录或 `github.env` 文件，不读取其内容，不检查权限，也不把 token 写入配置、unit 或日志。文件缺失不影响 `setup` 成功；`serve` 仍从 systemd user manager 的环境读取 `MERGE_TRAIN_GITHUB_TOKEN`。
 
@@ -496,7 +496,7 @@ type runtimePaths struct {
 
 1. 计算 `slug`：项目根目录名转小写，非字母数字替换为 `-`，去掉首尾的 `-`，空结果写作 `project`，再追加项目根绝对路径 SHA-256 的前 8 位十六进制。
 2. `launchd` 写出 `~/Library/LaunchAgents/<label>.plist`，`label` 为 `<daemon-label-prefix>.<slug>`；`systemd` 写出 `~/.config/systemd/user/<slug>.service`。目标目录不存在时先创建。两种文件都先写同目录临时文件，再原子重命名，权限为 0644。
-3. 参数固定为当前二进制的绝对路径、`--project <项目根>`、`--config <项目配置>` 与 `serve`。标准输出与标准错误写到 `.merge-train/logs/daemon.out.log` 与 `daemon.err.log`。
+3. 参数固定为当前二进制的绝对路径、`--project <项目根>`、`--config <项目配置>` 与 `serve`。标准输出与标准错误写到 `.merge-train/logs/daemon.out.log` 与 `daemon.err.log`。systemd unit 的其余字段与重启行为见托管配置一节。
 4. 写完打印加载命令：launchd 为 `launchctl bootstrap gui/<uid> <plist>`，systemd 为 `systemctl --user daemon-reload` 与 `systemctl --user enable --now <unit>`。宿主不执行它们。systemd user unit 随用户会话运行；用户未登录时的启动由 `loginctl enable-linger` 决定，不在宿主的管理范围。
 5. 模板渲染、写文件或重命名失败时以 `managed-config-failed` 退出。已经生成的目录、配置、数据库与 `.mcp.json` 保留，重复运行 `setup` 是幂等的。
 
@@ -504,8 +504,8 @@ type runtimePaths struct {
 
 | 错误标识 | 触发 | 进程行为 | 退出码 |
 |---|---|---|---|
-| `not-a-project` | `--project` 不在 git 工作树内，或工作树顶无法读取 | 不创建运行目录，不取得锁；标准错误给出路径。 | 2 |
-| `config-error` | 配置无法解析、含未知键、固定端点或 MCP 服务器缺失、端点前缀不覆盖必需路由、MCP 路径不在端点前缀内、端点引用不存在、`github.owner` 或 `github.repo` 缺失、监听地址不在回环、端口为 0、`drain-timeout` 不大于 30 秒、`write-timeout` 不为 `0s`、`mcp.max-result-bytes` 小于 1048576、`mcp.max-event-bytes` 小于 262144、数据库定位符不是运行目录内的 `state.db` 或日志文件落在运行目录之外、`host.backup-keep` 小于 1、托管类型不受支持 | 不装配；释放已取得的锁。错误点名键路径与原值。 | 2 |
+| `not-a-project` | `--project` 不在 git 工作树内：解析工作树顶时 git 以非零状态退出或找不到 git，或 git 返回的工作树顶为空、无法读取、不是目录 | 不创建运行目录，不取得锁；标准错误给出路径。 | 2 |
+| `config-error` | 配置无法解析、含未知键、固定端点或 MCP 服务器缺失、端点前缀不覆盖必需路由、MCP 路径不在端点前缀内、端点引用不存在、`github.owner` 或 `github.repo` 缺失、监听地址不在回环、端口为 0、`drain-timeout` 不大于 30 秒、`write-timeout` 不为 `0s`、`mcp.max-result-bytes` 小于 1048576、`mcp.max-event-bytes` 小于 262144、数据库定位符不是运行目录内的 `state.db` 或日志文件落在运行目录之外、`host.backup-keep` 小于 1、托管类型不受支持、`serve` 启动时 GitHub token 缺失或只有空白（由 train 装配时检测） | 宿主校验出的配置错误不装配，释放已取得的锁；缺少 GitHub token 时在 `train` 的 `New` 阶段、打开端口之前失败，已构造的模块回滚。错误点名键路径与原值；例外是 GitHub token 的值不显示，固定写作 `empty`。 | 2 |
 | `lock-held` | `daemon.lock` 的 `flock` 返回冲突 | 不读取配置、不改写任何文件；标准错误给出占用者的 `pid`、启动时间与地址。 | 1 |
 | `port-in-use` | `serve` 绑定监听时返回地址已占用，或 `setup --port` 指定的端口已占用 | 进程不进入运行状态，不写 `runtime.json`；配置不改写。 | 1 |
 | `port-exhausted` | 端口区间内没有可绑定的端口 | `setup` 不生成配置；已创建的目录保留。 | 2 |
@@ -514,10 +514,12 @@ type runtimePaths struct {
 | `setup-permission` | 创建运行目录、写项目配置、写 `.mcp.json` 或写托管文件时返回 `EACCES`、`EPERM` 或 `EROFS` | `setup` 停止；已经写入的文件保留；标准错误给出路径。 | 2 |
 | `mcp-config-invalid` | `.mcp.json` 不是合法 JSON，或 `mcpServers` 不是对象 | 不修改文件；已完成的目录、配置与迁移保留。 | 2 |
 | `managed-config-failed` | 托管模板渲染失败、目标目录不可写或原子重命名失败 | `setup` 停止；其他已生成文件保留，重复运行可恢复。 | 2 |
-| `startup-failed` | 其他模块在 `Prepare`、`New`、`Migrate`、`Init`、`Start` 或 `Serve` 中失败，且不属于上面的类别 | 中止启动；错误文本来自失败的模块。 | 1 |
+| `startup-failed` | 其他模块在 `Prepare`、`New`、`Migrate`、`Init`、`Start` 或 `Serve` 中失败，且不属于上面的类别；解析工作树顶时 git 被信号终止或无法启动 | 中止启动；错误文本来自失败的模块。 | 1 |
 | `interrupted` | 停机期间收到第二次 `SIGTERM` 或 `SIGINT` | 立即退出；文件锁由内核释放，日志缓冲可能丢失。 | 130 |
 
-`setup` 的重复运行是幂等的：没有 `--force` 时只更新显式给出的键，`.mcp.json` 内容相同时不重写，迁移记录表让已经施加的迁移不再执行，指纹相同时不重复备份。`serve` 不在启动失败后自动重试；launchd 的 `KeepAlive` 与 systemd 的 `Restart=on-failure` 负责重新拉起。`migrate` 在锁已占用时拒绝执行，不等待。
+带键和值的配置错误打印为 `config-error: <键> (<值>): <说明>`，不带模块前缀；不带键和值的配置错误仍带 `config-error:` 前缀打印原始错误文本；并列的清理失败另起一行。
+
+`setup` 的重复运行是幂等的：没有 `--force` 时只更新显式给出的键，`.mcp.json` 内容相同时不重写，迁移记录表让已经施加的迁移不再执行，指纹相同时不重复备份。`serve` 不在启动失败后自动重试；launchd 的 `KeepAlive` 与 systemd 的 `Restart=on-failure` 负责重新拉起。systemd 对退出码 2 不重新拉起，`serve` 以 2 退出的错误包括配置错误、不是 git 项目、运行目录权限与用法错误；launchd 不区分非零退出码。修好原因后，用 `systemctl --user start <unit>` 手动启动。`migrate` 在锁已占用时拒绝执行，不等待。
 
 ## 并发与事务边界
 

@@ -16,7 +16,7 @@ import (
 
 const (
 	coverageMappingRowCount = 34
-	coveragePRDReqCount     = 58
+	coveragePRDReqCount     = 60
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
 	coveragePkgL2           = "internal/testkit/suites/l2"
