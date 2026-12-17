@@ -806,10 +806,14 @@
           "segment_id": {
             "format": "int64",
             "type": "integer"
+          },
+          "tag": {
+            "type": "string"
           }
         },
         "required": [
           "segment_id",
+          "tag",
           "base",
           "head",
           "landed_at",
@@ -889,6 +893,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "tag": {
+            "type": "string"
+          },
           "voided_at": {
             "format": "date-time",
             "type": "string"
@@ -896,6 +903,7 @@
         },
         "required": [
           "segment_id",
+          "tag",
           "reason",
           "reason_detail",
           "voided_at"

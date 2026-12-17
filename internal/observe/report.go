@@ -193,6 +193,7 @@ func projectTargetReport(target string, report trainReport) TargetReport {
 	for _, item := range report.Landed {
 		landed = append(landed, reportLanded{
 			SegmentID:       item.SegmentID,
+			Tag:             item.Tag,
 			Base:            item.Base,
 			Head:            item.Head,
 			LandedAt:        item.LandedAt,
@@ -203,6 +204,7 @@ func projectTargetReport(target string, report trainReport) TargetReport {
 	for _, item := range report.Voided {
 		voided = append(voided, reportVoided{
 			SegmentID:    item.SegmentID,
+			Tag:          item.Tag,
 			Reason:       item.Reason,
 			ReasonDetail: item.ReasonDetail,
 			VoidedAt:     item.VoidedAt,

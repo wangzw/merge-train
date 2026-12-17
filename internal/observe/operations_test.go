@@ -583,8 +583,8 @@ func TestOperationsDTOJSONShapes(t *testing.T) {
 	if _, present := targetReport["to"]; present {
 		t.Error("TargetReport serialized to")
 	}
-	requireKeys(t, "reportLanded", targetReport["landed"].([]any)[0].(map[string]any), []string{"segment_id", "base", "head", "landed_at", "duration_seconds"})
-	requireKeys(t, "reportVoided", targetReport["voided"].([]any)[0].(map[string]any), []string{"segment_id", "reason", "reason_detail", "voided_at"})
+	requireKeys(t, "reportLanded", targetReport["landed"].([]any)[0].(map[string]any), []string{"segment_id", "tag", "base", "head", "landed_at", "duration_seconds"})
+	requireKeys(t, "reportVoided", targetReport["voided"].([]any)[0].(map[string]any), []string{"segment_id", "tag", "reason", "reason_detail", "voided_at"})
 	requireKeys(t, "reportChecks", targetReport["checks"].(map[string]any), []string{"runs", "passed", "failed", "median_run_seconds"})
 	requireKeys(t, "reportRates", targetReport["rates"].(map[string]any), []string{"first_pass", "first_pass_numerator", "first_pass_denominator", "median_time_to_land_seconds"})
 	requireKeys(t, "reportBreakage", targetReport["breakages"].([]any)[0].(map[string]any), []string{"since", "failing", "closed_at"})

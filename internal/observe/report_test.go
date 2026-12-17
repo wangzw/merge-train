@@ -209,6 +209,7 @@ func TestReportExplicitTargetResponseAndHeaders(t *testing.T) {
 				To:     reportTo,
 				Landed: []trainLanded{{
 					SegmentID:       41,
+					Tag:             "issue-41",
 					Base:            "8da2e612",
 					Head:            "4b1d0e9c",
 					LandedAt:        landedAt,
@@ -216,6 +217,7 @@ func TestReportExplicitTargetResponseAndHeaders(t *testing.T) {
 				}},
 				Voided: []trainVoided{{
 					SegmentID:    42,
+					Tag:          "issue-42",
 					Reason:       "cancelled",
 					ReasonDetail: "cancelled by caller",
 					VoidedAt:     voidedAt,
@@ -284,7 +286,7 @@ func TestReportExplicitTargetResponseAndHeaders(t *testing.T) {
 		t.Fatalf("len(landed) = %d, want 1", len(target.Landed))
 	}
 	landed := target.Landed[0]
-	if landed.SegmentID != 41 || landed.Base != "8da2e612" || landed.Head != "4b1d0e9c" ||
+	if landed.SegmentID != 41 || landed.Tag != "issue-41" || landed.Base != "8da2e612" || landed.Head != "4b1d0e9c" ||
 		!landed.LandedAt.Equal(landedAt) || landed.DurationSeconds != 540 {
 		t.Errorf("landed[0] = %+v", landed)
 	}
@@ -292,7 +294,7 @@ func TestReportExplicitTargetResponseAndHeaders(t *testing.T) {
 		t.Fatalf("len(voided) = %d, want 1", len(target.Voided))
 	}
 	voided := target.Voided[0]
-	if voided.SegmentID != 42 || voided.Reason != "cancelled" ||
+	if voided.SegmentID != 42 || voided.Tag != "issue-42" || voided.Reason != "cancelled" ||
 		voided.ReasonDetail != "cancelled by caller" || !voided.VoidedAt.Equal(voidedAt) {
 		t.Errorf("voided[0] = %+v", voided)
 	}
@@ -349,6 +351,64 @@ func TestReportExplicitTargetResponseAndHeaders(t *testing.T) {
 	if string(targets[0]["has_more"]) != hasMore {
 		t.Errorf("raw has_more = %s, want %s", string(targets[0]["has_more"]), hasMore)
 	}
+}
+
+// TestReportTagPassThrough checks landed and voided entries preserve the train report tag, including empty strings.
+func TestReportTagPassThrough(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	window := 6 * time.Hour
+	train := &reportFakeTrain{
+		reportFn: func(_ context.Context, target string, _ *time.Time, _ int) (trainReport, *problem.Error, error) {
+			var report trainReport
+			if err := json.Unmarshal([]byte(`{
+				"target": "main",
+				"from": "2026-12-14T09:00:00Z",
+				"to": "2026-12-14T11:00:00Z",
+				"landed": [
+					{"segment_id": 41, "tag": "issue-41", "base": "b1", "head": "h1", "landed_at": "2026-12-14T09:40:02Z", "duration_seconds": 540},
+					{"segment_id": 43, "tag": "", "base": "b3", "head": "h3", "landed_at": "2026-12-14T09:50:00Z", "duration_seconds": 60}
+				],
+				"voided": [
+					{"segment_id": 42, "tag": "issue-42", "reason": "cancelled", "reason_detail": "cancelled by caller", "voided_at": "2026-12-14T09:45:00Z"},
+					{"segment_id": 44, "tag": "", "reason": "branch_changed", "reason_detail": "branch moved", "voided_at": "2026-12-14T09:55:00Z"}
+				]
+			}`), &report); err != nil {
+				return trainReport{}, nil, err
+			}
+			report.Target = target
+			return report, nil, nil
+		},
+	}
+	logger, _ := newReportTestLogger()
+	svc := newReportTestService(train, now, window, logger)
+	query := url.Values{}
+	query.Set("target", "main")
+	recorder := serveReportHTTP(t, svc, query, "")
+	requireReportSuccessHeaders(t, recorder)
+
+	object := decodeReportObject(t, recorder.Body.Bytes())
+	var targets []map[string]json.RawMessage
+	if err := json.Unmarshal(object["targets"], &targets); err != nil {
+		t.Fatalf("decode targets: %v", err)
+	}
+	if len(targets) != 1 {
+		t.Fatalf("targets len = %d, want 1", len(targets))
+	}
+	var landed []map[string]json.RawMessage
+	if err := json.Unmarshal(targets[0]["landed"], &landed); err != nil {
+		t.Fatalf("decode landed: %v", err)
+	}
+	var voided []map[string]json.RawMessage
+	if err := json.Unmarshal(targets[0]["voided"], &voided); err != nil {
+		t.Fatalf("decode voided: %v", err)
+	}
+	if len(landed) != 2 || len(voided) != 2 {
+		t.Fatalf("landed/voided = %d/%d, want 2/2", len(landed), len(voided))
+	}
+	requireReportItemTag(t, "report landed[0]", landed[0], "issue-41")
+	requireReportItemTag(t, "report landed[1]", landed[1], "")
+	requireReportItemTag(t, "report voided[0]", voided[0], "issue-42")
+	requireReportItemTag(t, "report voided[1]", voided[1], "")
 }
 
 // TestReportProvidedSincePassedToTrain checks a provided since is parsed and passed to train.report.

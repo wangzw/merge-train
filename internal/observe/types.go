@@ -230,6 +230,7 @@ type TargetReport struct {
 
 type reportLanded struct {
 	SegmentID       int64     `json:"segment_id" required:"true"`
+	Tag             string    `json:"tag" required:"true"`
 	Base            string    `json:"base" required:"true"`
 	Head            string    `json:"head" required:"true"`
 	LandedAt        time.Time `json:"landed_at" required:"true"`
@@ -238,6 +239,7 @@ type reportLanded struct {
 
 type reportVoided struct {
 	SegmentID    int64     `json:"segment_id" required:"true"`
+	Tag          string    `json:"tag" required:"true"`
 	Reason       string    `json:"reason" required:"true"`
 	ReasonDetail string    `json:"reason_detail" required:"true"`
 	VoidedAt     time.Time `json:"voided_at" required:"true"`

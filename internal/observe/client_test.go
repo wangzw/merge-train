@@ -3,6 +3,7 @@ package observe
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -227,10 +228,10 @@ func TestClientReportRequestAndDecode(t *testing.T) {
 		"from": "2026-12-14T00:00:00Z",
 		"to": "2026-12-14T12:00:00Z",
 		"landed": [
-			{"segment_id": 41, "base": "b1", "head": "h1", "landed_at": "2026-12-14T09:40:02Z", "duration_seconds": 540}
+			{"segment_id": 41, "tag": "issue-41", "base": "b1", "head": "h1", "landed_at": "2026-12-14T09:40:02Z", "duration_seconds": 540}
 		],
 		"voided": [
-			{"segment_id": 42, "reason": "cancelled", "reason_detail": "cancelled by caller", "voided_at": "2026-12-14T09:45:00Z"}
+			{"segment_id": 42, "tag": "issue-42", "reason": "cancelled", "reason_detail": "cancelled by caller", "voided_at": "2026-12-14T09:45:00Z"}
 		],
 		"checks": {"runs": 8, "passed": 6, "failed": 2, "median_run_seconds": 420},
 		"rates": {
@@ -283,12 +284,20 @@ func TestClientReportRequestAndDecode(t *testing.T) {
 		if wantFrom := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC); !report.From.Equal(wantFrom) {
 			t.Errorf("from = %v, want %v", report.From, wantFrom)
 		}
-		if len(report.Landed) != 1 || report.Landed[0].SegmentID != 41 || report.Landed[0].DurationSeconds != 540 {
+		if len(report.Landed) != 1 {
+			t.Fatalf("len(landed) = %d, want 1", len(report.Landed))
+		}
+		if report.Landed[0].SegmentID != 41 || report.Landed[0].DurationSeconds != 540 {
 			t.Errorf("landed = %+v", report.Landed)
 		}
-		if len(report.Voided) != 1 || report.Voided[0].Reason != "cancelled" {
+		if len(report.Voided) != 1 {
+			t.Fatalf("len(voided) = %d, want 1", len(report.Voided))
+		}
+		if report.Voided[0].Reason != "cancelled" {
 			t.Errorf("voided = %+v", report.Voided)
 		}
+		requireReportItemTag(t, "landed", report.Landed[0], "issue-41")
+		requireReportItemTag(t, "voided", report.Voided[0], "issue-42")
 		if report.Checks.Runs != 8 || report.Checks.Passed != 6 || report.Checks.Failed != 2 || report.Checks.MedianRunSeconds != 420 {
 			t.Errorf("checks = %+v", report.Checks)
 		}
@@ -331,6 +340,51 @@ func TestClientReportRequestAndDecode(t *testing.T) {
 			t.Errorf("report = %+v", report)
 		}
 	})
+
+	t.Run("empty tag", func(t *testing.T) {
+		dispatcher := dispatcherFunc(func(_ context.Context, _ string, w nethttp.ResponseWriter, _ *nethttp.Request) error {
+			respondJSON(w, 200, `{
+				"target": "main",
+				"landed": [
+					{"segment_id": 41, "tag": "", "base": "b1", "head": "h1", "landed_at": "2026-12-14T09:40:02Z", "duration_seconds": 1}
+				],
+				"voided": [
+					{"segment_id": 42, "tag": "", "reason": "cancelled", "reason_detail": "why", "voided_at": "2026-12-14T09:45:00Z"}
+				]
+			}`)
+			return nil
+		})
+		client := newDispatcherClient(dispatcher, "api")
+		report, perr, err := client.Report(context.Background(), "main", nil, 0)
+		if err != nil || perr != nil {
+			t.Fatalf("Report() = _, perr=%v, err=%v", perr, err)
+		}
+		if len(report.Landed) != 1 || len(report.Voided) != 1 {
+			t.Fatalf("landed/voided = %d/%d, want 1/1", len(report.Landed), len(report.Voided))
+		}
+		requireReportItemTag(t, "landed", report.Landed[0], "")
+		requireReportItemTag(t, "voided", report.Voided[0], "")
+	})
+}
+
+func requireReportItemTag(t *testing.T, label string, value any, want string) {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", label, err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatalf("unmarshal %s: %v", label, err)
+	}
+	tag, ok := fields["tag"]
+	if !ok {
+		t.Errorf("%s JSON has no tag field: %s", label, raw)
+		return
+	}
+	if tag != want {
+		t.Errorf("%s tag = %v, want %q", label, tag, want)
+	}
 }
 
 // TestClientConfigRequestAndDecode checks config dispatch path and target list decoding.

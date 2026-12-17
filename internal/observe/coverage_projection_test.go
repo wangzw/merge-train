@@ -552,6 +552,28 @@ func TestCoverageProjectionReports(t *testing.T) {
 	if string(projected.Performance) != `{"histograms":[],"jobs":[]}` || string(projected.HasMore) != `{"landed":false,"voided":false,"breakages":false}` {
 		t.Errorf("projected raw fields were not copied: performance=%s has_more=%s", projected.Performance, projected.HasMore)
 	}
+	var tagged trainReport
+	if err := json.Unmarshal([]byte(`{
+		"target": "main",
+		"landed": [
+			{"segment_id": 9, "tag": "issue-41", "base": "b", "head": "h", "landed_at": "2026-02-03T04:05:06Z", "duration_seconds": 7},
+			{"segment_id": 11, "tag": "", "base": "b2", "head": "h2", "landed_at": "2026-02-03T04:05:06Z", "duration_seconds": 8}
+		],
+		"voided": [
+			{"segment_id": 10, "tag": "issue-42", "reason": "cancelled", "reason_detail": "detail", "voided_at": "2026-02-03T04:05:06Z"},
+			{"segment_id": 12, "tag": "", "reason": "branch_changed", "reason_detail": "other", "voided_at": "2026-02-03T04:05:06Z"}
+		]
+	}`), &tagged); err != nil {
+		t.Fatalf("decode tagged report: %v", err)
+	}
+	taggedProjected := projectTargetReport("main", tagged)
+	if len(taggedProjected.Landed) != 2 || len(taggedProjected.Voided) != 2 {
+		t.Fatalf("tagged projected landed/voided = %d/%d, want 2/2", len(taggedProjected.Landed), len(taggedProjected.Voided))
+	}
+	requireReportItemTag(t, "projected landed with tag", taggedProjected.Landed[0], "issue-41")
+	requireReportItemTag(t, "projected landed with empty tag", taggedProjected.Landed[1], "")
+	requireReportItemTag(t, "projected voided with tag", taggedProjected.Voided[0], "issue-42")
+	requireReportItemTag(t, "projected voided with empty tag", taggedProjected.Voided[1], "")
 	noDenominator := projectTargetReport("main", trainReport{Target: "main", Rates: trainRates{FirstPass: 0.5, FirstPassDenominator: 0}})
 	if noDenominator.Rates.FirstPass != nil {
 		t.Errorf("first_pass with zero denominator = %v, want nil", *noDenominator.Rates.FirstPass)

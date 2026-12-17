@@ -336,12 +336,17 @@ func observeTestPushSegment(t *testing.T, h *testkit.Harness, worktree, target, 
 
 func observeTestSubmit(t *testing.T, h *testkit.Harness, target, branch, head, base, mode, reason string) map[string]any {
 	t.Helper()
+	return observeTestSubmitWithTag(t, h, target, branch, head, base, mode, reason, "observe-contract")
+}
+
+func observeTestSubmitWithTag(t *testing.T, h *testkit.Harness, target, branch, head, base, mode, reason, tag string) map[string]any {
+	t.Helper()
 	payload := map[string]any{
 		"target":       target,
 		"branch":       branch,
 		"head":         head,
 		"base":         base,
-		"tag":          "observe-contract",
+		"tag":          tag,
 		"requested_by": "session-observe",
 	}
 	if mode != "" {
@@ -1151,7 +1156,7 @@ func TestObserveReportContract(t *testing.T) {
 	observeTestRegisterTarget(t, h, "main")
 
 	branch1, head1 := observeTestPushSegment(t, h, "report-seg1", "main", "one", map[string]string{"one.txt": "1\n"})
-	submit1 := observeTestSubmit(t, h, "main", branch1, head1, mainBase, "", "")
+	submit1 := observeTestSubmitWithTag(t, h, "main", branch1, head1, mainBase, "", "", "observe-report-seg1")
 	id1 := observeTestInt(t, submit1, "segment_id")
 	h.Clock().Advance(10 * time.Second)
 	observeTestSyncTarget(t, h, "main")
@@ -1173,7 +1178,7 @@ func TestObserveReportContract(t *testing.T) {
 
 	h.Clock().Advance(60 * time.Second)
 	branch2, head2 := observeTestPushSegment(t, h, "report-seg2", "main", "two", map[string]string{"two.txt": "2\n"})
-	submit2 := observeTestSubmit(t, h, "main", branch2, head2, head1, "", "")
+	submit2 := observeTestSubmitWithTag(t, h, "main", branch2, head2, head1, "", "", "observe-report-seg2")
 	id2 := observeTestInt(t, submit2, "segment_id")
 	h.Clock().Advance(10 * time.Second)
 	observeTestSyncTarget(t, h, "main")
@@ -1203,7 +1208,7 @@ func TestObserveReportContract(t *testing.T) {
 
 	h.Clock().Advance(10 * time.Second)
 	branch3, head3 := observeTestPushSegment(t, h, "report-seg3", "main", "three", map[string]string{"three.txt": "3\n"})
-	submit3 := observeTestSubmit(t, h, "main", branch3, head3, head2, "", "")
+	submit3 := observeTestSubmitWithTag(t, h, "main", branch3, head3, head2, "", "", "observe-report-seg3")
 	id3 := observeTestInt(t, submit3, "segment_id")
 	h.Clock().Advance(10 * time.Second)
 	canceled := observeTestCancel(t, h, id3, "superseded by test")
@@ -1223,7 +1228,7 @@ func TestObserveReportContract(t *testing.T) {
 
 	h.Clock().Advance(10 * time.Second)
 	branchFix, headFix := observeTestPushSegment(t, h, "report-fix", "main", "fix", map[string]string{"fix.txt": "fixed\n"})
-	submitFix := observeTestSubmit(t, h, "main", branchFix, headFix, head2, "urgent", "fix breakage")
+	submitFix := observeTestSubmitWithTag(t, h, "main", branchFix, headFix, head2, "urgent", "fix breakage", "observe-report-fix")
 	idFix := observeTestInt(t, submitFix, "segment_id")
 	if observeTestString(t, submitFix, "state") != "accepted" {
 		t.Fatalf("urgent submit response = %v", submitFix)
@@ -1251,7 +1256,7 @@ func TestObserveReportContract(t *testing.T) {
 	releaseBranch := "train/release/one"
 	releaseSegHead := releaseWT.Commit(releaseBranch, map[string]string{"rel.txt": "rel\n"})
 	releaseWT.Push(releaseBranch)
-	releaseSubmit := observeTestSubmit(t, h, "release", releaseBranch, releaseSegHead, releaseHead, "", "")
+	releaseSubmit := observeTestSubmitWithTag(t, h, "release", releaseBranch, releaseSegHead, releaseHead, "", "", "observe-report-release")
 	releaseID := observeTestInt(t, releaseSubmit, "segment_id")
 	h.Clock().Advance(10 * time.Second)
 	observeTestSyncTarget(t, h, "release")
@@ -1292,6 +1297,7 @@ func TestObserveReportContract(t *testing.T) {
 		t.Fatalf("main landed = %d, want 3", len(mainLanded))
 	}
 	wantDurations := map[int64]int64{id1: 60, id2: 80, idFix: 40}
+	wantTags := map[int64]string{id1: "observe-report-seg1", id2: "observe-report-seg2", idFix: "observe-report-fix"}
 	for _, item := range mainLanded {
 		landedItem := item.(map[string]any)
 		id := observeTestInt(t, landedItem, "segment_id")
@@ -1302,6 +1308,9 @@ func TestObserveReportContract(t *testing.T) {
 		}
 		if got := observeTestInt(t, landedItem, "duration_seconds"); got != want {
 			t.Errorf("landed segment %d duration = %d, want %d", id, got, want)
+		}
+		if got := observeTestString(t, landedItem, "tag"); got != wantTags[id] {
+			t.Errorf("landed segment %d tag = %q, want %q", id, got, wantTags[id])
 		}
 		delete(wantDurations, id)
 	}
@@ -1317,6 +1326,9 @@ func TestObserveReportContract(t *testing.T) {
 		observeTestString(t, voidedItem, "reason_detail") != "superseded by test" ||
 		!observeTestParseTime(t, observeTestField(t, voidedItem, "voided_at")).Equal(start.Add(220*time.Second)) {
 		t.Errorf("main voided item = %v", voidedItem)
+	}
+	if got := observeTestString(t, voidedItem, "tag"); got != "observe-report-seg3" {
+		t.Errorf("main voided tag = %q, want %q", got, "observe-report-seg3")
 	}
 	mainChecks := observeTestObject(t, mainReport, "checks")
 	if observeTestInt(t, mainChecks, "runs") != 4 || observeTestInt(t, mainChecks, "passed") != 3 ||
@@ -1415,6 +1427,11 @@ func TestObserveReportContract(t *testing.T) {
 	releaseLanded := observeTestArray(t, releaseReport, "landed")
 	if len(releaseLanded) != 1 || observeTestInt(t, observeTestArrayObject(t, releaseLanded, 0), "duration_seconds") != 100 {
 		t.Errorf("release landed = %v, want one segment of 100s", releaseLanded)
+	}
+	if len(releaseLanded) == 1 {
+		if got := observeTestString(t, observeTestArrayObject(t, releaseLanded, 0), "tag"); got != "observe-report-release" {
+			t.Errorf("release landed tag = %q, want %q", got, "observe-report-release")
+		}
 	}
 	releaseChecks := observeTestObject(t, releaseReport, "checks")
 	if observeTestInt(t, releaseChecks, "runs") != 1 || observeTestInt(t, releaseChecks, "passed") != 1 ||

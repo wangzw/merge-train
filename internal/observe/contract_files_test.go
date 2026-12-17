@@ -497,6 +497,21 @@ func TestContractFilesFragment(t *testing.T) {
 	if uintMap, _ := reportTotalsProperties["voided_by_reason"].(map[string]any); uintMap["additionalProperties"] == nil {
 		t.Errorf("ReportTotals.voided_by_reason = %v, want integer map", reportTotalsProperties["voided_by_reason"])
 	}
+	for _, name := range []string{"reportLanded", "reportVoided"} {
+		reportItem := observeContractSchema(t, schemas, name)
+		reportItemProperties := observeContractProperties(t, reportItem, name)
+		tagSchema, ok := reportItemProperties["tag"].(map[string]any)
+		if !ok || tagSchema["type"] != "string" {
+			t.Errorf("%s.tag = %v, want string property", name, reportItemProperties["tag"])
+		}
+		reportItemRequired := observeContractStrings(reportItem["required"])
+		tagIndex := slices.Index(reportItemRequired, "tag")
+		if tagIndex < 0 {
+			t.Errorf("%s required = %v, want tag", name, reportItemRequired)
+		} else if segmentIndex := slices.Index(reportItemRequired, "segment_id"); segmentIndex < 0 || tagIndex != segmentIndex+1 {
+			t.Errorf("%s required = %v, want tag after segment_id", name, reportItemRequired)
+		}
+	}
 	errorSchemas := []struct {
 		name     string
 		extra    []string

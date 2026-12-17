@@ -381,6 +381,7 @@ type trainReport struct {
 
 type trainLanded struct {
 	SegmentID       int64     `json:"segment_id"`
+	Tag             string    `json:"tag"`
 	Base            string    `json:"base"`
 	Head            string    `json:"head"`
 	LandedAt        time.Time `json:"landed_at"`
@@ -389,6 +390,7 @@ type trainLanded struct {
 
 type trainVoided struct {
 	SegmentID    int64     `json:"segment_id"`
+	Tag          string    `json:"tag"`
 	Reason       string    `json:"reason"`
 	ReasonDetail string    `json:"reason_detail"`
 	VoidedAt     time.Time `json:"voided_at"`
