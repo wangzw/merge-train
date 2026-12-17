@@ -55,10 +55,23 @@ type tickExtension interface {
 }
 
 type tickState struct {
-	Target     targetRow
-	Open       []segmentRow
-	At         time.Time
-	ObservedAt time.Time
+	Target        targetRow
+	Open          []segmentRow
+	At            time.Time
+	ObservedAt    time.Time
+	BranchChanged []int64
+}
+
+func (st *tickState) hasBranchChanged(segmentID int64) bool {
+	if st == nil {
+		return false
+	}
+	for _, id := range st.BranchChanged {
+		if id == segmentID {
+			return true
+		}
+	}
+	return false
 }
 
 type voidedSegmentHook interface {
@@ -115,7 +128,6 @@ type targetActor struct {
 	watchers      map[watcher]struct{}
 	change        chan struct{}
 	eventCh       chan struct{}
-	landingHead   string
 }
 
 func newTargetActor(s *Service, target string) *targetActor {
@@ -543,22 +555,4 @@ func (a *targetActor) stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func (a *targetActor) beginLanding(head string) {
-	a.mu.Lock()
-	a.landingHead = head
-	a.mu.Unlock()
-}
-
-func (a *targetActor) endLanding() {
-	a.mu.Lock()
-	a.landingHead = ""
-	a.mu.Unlock()
-}
-
-func (a *targetActor) isLandingHead(head string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return head != "" && a.landingHead == head
 }

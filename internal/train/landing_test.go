@@ -105,7 +105,6 @@ func newLandingTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *land
 	svc, db := newSupportTestService(t, cfg, gh, clk)
 	arb := newArbiter(cfg.SelfHostedLabels, cfg.MaxConcurrentJobs)
 	act := newActionExecutor(svc)
-	registerLandHandler(svc, act)
 	hook := &postCommitHooks{arb: arb, act: act}
 	svc.voidSegmentHook = hook
 	svc.pendingActionHook = hook
@@ -505,7 +504,7 @@ func TestLandingSequentialAndWait(t *testing.T) {
 			t.Fatalf("delete_branch actions = %+v, want one", deletes)
 		}
 		deleteIntent := landingDecodeAction(t, deletes[0])
-		if landingIntentInt(t, deleteIntent, "segment_id") != seg1.ID || deleteIntent["branch"] != "train/main/1" || deleteIntent["target"] != "main" {
+		if landingIntentInt(t, deleteIntent, "segment_id") != seg1.ID || deleteIntent["branch"] != "train/main/1" || deleteIntent["target"] != "main" || deleteIntent["head"] != "head-1" {
 			t.Errorf("delete branch intent = %+v", deleteIntent)
 		}
 		env.waitIdle(t)
@@ -844,8 +843,8 @@ func TestLandingIdempotentHeadEqual(t *testing.T) {
 			t.Fatalf("seed pending land action: %v", err)
 		}
 
-		if err := env.runStage(t, "main"); err != nil {
-			t.Fatalf("runStage: %v", err)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
 		}
 		got := env.loadSegment(t, seg.ID)
 		if got.State != "landed" || got.Ended == nil || !got.Ended.Equal(env.now) {
@@ -888,8 +887,8 @@ func TestLandingIdempotentHeadEqual(t *testing.T) {
 		})
 		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
 
-		if err := env.runStage(t, "main"); err != nil {
-			t.Fatalf("runStage: %v", err)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
 		}
 		if got := env.loadSegment(t, seg.ID); got.State != "landed" {
 			t.Errorf("segment state = %q, want landed", got.State)
@@ -903,28 +902,18 @@ func TestLandingIdempotentHeadEqual(t *testing.T) {
 	})
 }
 
-// TestLandingHandlerRegistration checks the registered land action handler executes and completes landing idempotently.
+// TestLandingHandlerRegistration checks pending land intents are completed by tick.
 func TestLandingHandlerRegistration(t *testing.T) {
-	t.Run("executor completes pending land", func(t *testing.T) {
+	t.Run("tick completes pending land", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		env.gh.setBranch("main", "base-0")
 		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
 		pr := 501
 		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", &pr, env.now)
-		env.actor(t, "main")
-		id, err := env.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
-			Kind:      actionKindLand,
-			Target:    "main",
-			SegmentID: seg.ID,
-			Branch:    seg.Branch,
-			Base:      seg.Base,
-			Head:      seg.Head,
-			SHA:       seg.Head,
-		})
-		if err != nil {
-			t.Fatalf("enqueue land: %v", err)
+		id := landingEnqueueLandAction(t, env, seg)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
 		}
-		env.act.Kick()
 		env.waitIdle(t)
 
 		if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 || attempts[0].Branch != "main" || attempts[0].SHA != "head-1" {
@@ -964,7 +953,7 @@ func TestLandingHandlerRegistration(t *testing.T) {
 		}
 	})
 
-	t.Run("handler skips UpdateRef when target head matches", func(t *testing.T) {
+	t.Run("tick skips UpdateRef when target head matches", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		env.gh.setBranch("main", "head-1")
 		env.seedTarget(t, "main", "head-1", func(row *targetRow) {
@@ -972,20 +961,10 @@ func TestLandingHandlerRegistration(t *testing.T) {
 			row.NextBase = "head-1"
 		})
 		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-		env.actor(t, "main")
-		id, err := env.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
-			Kind:      actionKindLand,
-			Target:    "main",
-			SegmentID: seg.ID,
-			Branch:    seg.Branch,
-			Base:      seg.Base,
-			Head:      seg.Head,
-			SHA:       seg.Head,
-		})
-		if err != nil {
-			t.Fatalf("enqueue land: %v", err)
+		id := landingEnqueueLandAction(t, env, seg)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
 		}
-		env.act.Kick()
 		env.waitIdle(t)
 
 		if attempts := env.gh.updateRefAttempts(); len(attempts) != 0 {
@@ -1853,14 +1832,11 @@ func TestHookCleanupTargetMissingReleasesTargetState(t *testing.T) {
 		t.Fatal("conflict entry was not seeded")
 	}
 
-	actor := &targetActor{target: "main", landingHead: "landing-head"}
+	actor := &targetActor{target: "main"}
 	hooks := &postCommitHooks{arb: arb}
 	state := &tickState{Target: targetRow{Target: "main"}}
 	if err := hooks.CleanupTargetMissing(context.Background(), actor, state, voidOutcome{}); err != nil {
 		t.Fatalf("CleanupTargetMissing: %v", err)
-	}
-	if actor.isLandingHead("landing-head") {
-		t.Error("cleanup did not clear landing runtime state")
 	}
 	if pending := arb.ResourceView()["hosted"].Pending; pending != 1 {
 		t.Errorf("hosted pending = %d, want 1 (other target only)", pending)
@@ -1951,6 +1927,7 @@ func TestVoidTargetAfterCommitRunsHooks(t *testing.T) {
 	now := env.now
 	env.arb.Submit(segmentCandidate{Target: "main", SegmentID: 7, Kind: "segment", AcceptedAt: now, Pools: map[string]int{"hosted": 1}})
 	env.arb.Admit(now)
+	env.gh.setBranch("train/main/7", "head-7")
 	actionID, err := env.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
 		Kind:      actionKindDeleteBranch,
 		Target:    "main",
@@ -2137,7 +2114,7 @@ func TestTickLandingIdempotentPathExemptsLandIntent(t *testing.T) {
 	})
 }
 
-// TestLandHandlerRefusesPausedAndMismatchedTarget checks the pending land handler refuses paused targets and unexpected remote heads.
+// TestLandHandlerRefusesPausedAndMismatchedTarget checks tick keeps paused targets pending and voids a diverged target head without an update.
 func TestLandHandlerRefusesPausedAndMismatchedTarget(t *testing.T) {
 	t.Run("paused target stays pending until resume", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
@@ -2149,10 +2126,11 @@ func TestLandHandlerRefusesPausedAndMismatchedTarget(t *testing.T) {
 			row.PausedReason = "maintenance"
 		})
 		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-		env.actor(t, "main")
 		actionID := landingEnqueueLandAction(t, env, seg)
 
-		env.act.Kick()
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow while paused: %v", err)
+		}
 		env.waitIdle(t)
 
 		if attempts := env.gh.updateRefAttempts(); len(attempts) != 0 {
@@ -2179,6 +2157,9 @@ func TestLandHandlerRefusesPausedAndMismatchedTarget(t *testing.T) {
 			t.Fatalf("resuming target: %v", err)
 		}
 		env.clk.Advance(time.Second)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow after resume: %v", err)
+		}
 		env.waitIdle(t)
 
 		if got := env.loadSegment(t, seg.ID); got.State != "landed" || got.Ended == nil {
@@ -2197,7 +2178,7 @@ func TestLandHandlerRefusesPausedAndMismatchedTarget(t *testing.T) {
 		env.waitIdle(t)
 	})
 
-	t.Run("unexpected remote head fails without update", func(t *testing.T) {
+	t.Run("diverged remote head ends intent and voids without update", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		env.gh.setBranch("main", "external-head")
 		env.seedTarget(t, "main", "external-head", func(row *targetRow) {
@@ -2205,37 +2186,39 @@ func TestLandHandlerRefusesPausedAndMismatchedTarget(t *testing.T) {
 			row.NextBase = "head-1"
 		})
 		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-		env.actor(t, "main")
 		actionID := landingEnqueueLandAction(t, env, seg)
 
-		env.act.Kick()
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
 		env.waitIdle(t)
 
 		if attempts := env.gh.updateRefAttempts(); len(attempts) != 0 {
 			t.Errorf("UpdateRef attempts = %+v, want none", attempts)
 		}
-		if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
-			t.Errorf("segment = state %q ended %v, want passed", got.State, got.Ended)
+		if got := env.loadSegment(t, seg.ID); got.State != "voided" || got.Ended == nil {
+			t.Errorf("segment = state %q ended %v, want voided", got.State, got.Ended)
 		}
 		target := env.loadTarget(t, "main")
-		if target.TargetHead != "external-head" || target.LastLandedHead != "base-0" {
-			t.Errorf("target = %+v, want unchanged external-head/base-0", target)
+		if target.TargetHead != "external-head" || target.LastLandedHead != "external-head" {
+			t.Errorf("target = %+v, want external-head baseline", target)
 		}
 		row := env.loadActionRow(t, actionID)
 		if row.Status != string(actionFailed) {
 			t.Fatalf("land action status = %q, want failed", row.Status)
 		}
 		res := landingActionResult(t, row)
-		if res.ErrorKind != "conflict" || res.ConflictHead != "external-head" {
-			t.Errorf("land action result = %+v, want conflict with external-head", res)
+		if res.ErrorKind != "unconfirmed" {
+			t.Errorf("land action result = %+v, want unconfirmed", res)
 		}
-		if events := env.events(t, "main"); len(events) != 0 {
-			t.Errorf("events = %+v, want none", events)
+		events := env.events(t, "main")
+		if len(events) != 2 || events[0].Type != "segment_voided" || events[1].Type != "target_changed_externally" {
+			t.Errorf("events = %+v, want segment_voided then target_changed_externally", events)
 		}
 	})
 }
 
-// TestLandHandlerSerializesWithTick checks a blocked land handler and concurrent tick produce one UpdateRef and consistent landing state.
+// TestLandHandlerSerializesWithTick checks concurrent ticks serialize and produce one UpdateRef and consistent landing state.
 func TestLandHandlerSerializesWithTick(t *testing.T) {
 	env := newLandingTestEnv(t, nil)
 	env.gh.setBranch("main", "base-0")
@@ -2250,13 +2233,11 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 	hookCalls := 0
 	handlerEntered := make(chan struct{})
 	releaseHandler := make(chan struct{})
-	secondCalled := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() { close(releaseHandler) })
 	}
 	defer release()
-	var secondOnce sync.Once
 	env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
 		if branch != "main" {
 			return "", nil, false
@@ -2272,67 +2253,33 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 			case <-ctx.Done():
 				return "", ctx.Err(), true
 			}
-			return "base-0", nil, true
 		}
-		secondOnce.Do(func() { close(secondCalled) })
 		return "", nil, false
 	})
 
-	env.act.Kick()
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- env.svc.TickNow(context.Background(), "main")
+	}()
 	select {
 	case <-handlerEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for land handler to call BranchHead")
+		t.Fatal("timed out waiting for first tick to call BranchHead")
 	}
-	tickDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
 	go func() {
-		tickDone <- env.svc.TickNow(context.Background(), "main")
+		secondDone <- env.svc.TickNow(context.Background(), "main")
 	}()
-	queued := false
-	preFixConcurrent := false
-	deadline := time.After(2 * time.Second)
-	for !queued && !preFixConcurrent {
-		actor.mu.Lock()
-		pending := actor.pending
-		change := actor.change
-		actor.mu.Unlock()
-		select {
-		case <-secondCalled:
-			preFixConcurrent = true
-			continue
-		default:
-		}
-		if pending >= 2 {
-			queued = true
-			break
-		}
-		select {
-		case <-secondCalled:
-			preFixConcurrent = true
-		case <-change:
-		case <-deadline:
-			t.Fatal("timed out waiting for TickNow to queue behind land handler")
-		}
-	}
-	if preFixConcurrent {
-		select {
-		case err := <-tickDone:
-			if err != nil {
-				t.Fatalf("concurrent TickNow: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for concurrent TickNow")
-		}
-	}
+	waitForActorPending(t, actor, 2)
 	release()
-	if !preFixConcurrent {
+	for i, done := range []chan error{firstDone, secondDone} {
 		select {
-		case err := <-tickDone:
+		case err := <-done:
 			if err != nil {
-				t.Fatalf("TickNow: %v", err)
+				t.Fatalf("TickNow %d: %v", i+1, err)
 			}
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for TickNow")
+			t.Fatalf("timed out waiting for TickNow %d", i+1)
 		}
 	}
 	env.waitIdle(t)

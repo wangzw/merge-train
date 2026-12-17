@@ -38,7 +38,14 @@ func (s *Service) Pause(ctx context.Context, in PauseRequest) (PauseResponse, er
 			return newNotFoundProblem("target not found", "target is not registered or is invalid")
 		}
 		if row.Paused {
+			unknownSeg, _, err := findUnknownLandingSegment(s, tx, actor.repo, actor.target)
+			if err != nil {
+				return err
+			}
 			response = PauseResponse{State: "paused", Since: pauseSinceOf(row), Reason: row.PausedReason}
+			if unknownSeg != nil {
+				response.LandingSegmentID = unknownSeg.ID
+			}
 			return nil
 		}
 		now := s.clock.Now().UTC()
@@ -60,7 +67,14 @@ func (s *Service) Pause(ctx context.Context, in PauseRequest) (PauseResponse, er
 				RequestedBy:   in.RequestedBy,
 			},
 		})
+		unknownSeg, _, err := findUnknownLandingSegment(s, tx, actor.repo, actor.target)
+		if err != nil {
+			return err
+		}
 		response = PauseResponse{State: "paused", Since: now, Reason: in.Reason}
+		if unknownSeg != nil {
+			response.LandingSegmentID = unknownSeg.ID
+		}
 		return nil
 	})
 	if err != nil {

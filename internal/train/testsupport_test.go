@@ -274,6 +274,7 @@ type fakeGitHub struct {
 	branchErrors map[string]error
 	branchHook   func(ctx context.Context, branch string) (string, error, bool)
 	branchCalls  []string
+	compareFn    func(base, head string) (github.CommitRelation, error)
 
 	checks             map[string][]github.CheckRun
 	statuses           map[string][]github.CommitStatus
@@ -339,6 +340,25 @@ func (f *fakeGitHub) setBranchHook(hook func(ctx context.Context, branch string)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.branchHook = hook
+}
+
+func (f *fakeGitHub) setCompareFn(fn func(base, head string) (github.CommitRelation, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.compareFn = fn
+}
+
+func (f *fakeGitHub) CompareCommits(ctx context.Context, base, head string) (github.CommitRelation, error) {
+	f.mu.Lock()
+	fn := f.compareFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(base, head)
+	}
+	if base == head {
+		return github.CommitIdentical, nil
+	}
+	return github.CommitDiverged, nil
 }
 
 func (f *fakeGitHub) setCheckRuns(sha string, runs ...github.CheckRun) {

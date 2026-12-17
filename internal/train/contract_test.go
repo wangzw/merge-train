@@ -759,7 +759,7 @@ func TestContractErrorSchemas(t *testing.T) {
 		{"Problem", nil},
 		{"InvalidRequestErrorBody", []string{"target", "allowed_targets"}},
 		{"EventsInvalidRequestErrorBody", []string{"target", "allowed_targets", "latest_cursor"}},
-		{"ConflictErrorBody", []string{"next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets"}},
+		{"ConflictErrorBody", []string{"next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets", "landing_segment_id"}},
 		{"CursorExpiredErrorBody", []string{"oldest_supported_cursor", "latest_cursor"}},
 	}
 	for _, testCase := range cases {
@@ -787,7 +787,7 @@ func TestContractErrorSchemas(t *testing.T) {
 	refs := map[string]map[string]string{
 		"train.status": {"400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "500": "Problem", "502": "Problem", "503": "Problem"},
 		"train.submit": {"400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "415": "Problem", "500": "Problem", "502": "Problem", "503": "Problem"},
-		"train.cancel": {"400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
+		"train.cancel": {"400": "Problem", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.retry":  {"400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.accept": {"400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.events": {"400": "EventsInvalidRequestErrorBody", "404": "Problem", "410": "CursorExpiredErrorBody", "500": "Problem"},

@@ -937,7 +937,7 @@ func TestTickTargetExternalChange(t *testing.T) {
 		}
 	})
 
-	t.Run("landing segment head is not external change", func(t *testing.T) {
+	t.Run("head equals first open passed segment head records landing", func(t *testing.T) {
 		env := newActorTestEnv(t, func(cfg *Config, gh *fakeGitHub) {
 			gh.setBranch("main", "head-0")
 		})
@@ -946,36 +946,41 @@ func TestTickTargetExternalChange(t *testing.T) {
 		tickSeedTarget(t, env, "main", "head-0", oldObserved)
 		seg := tickSeedSegment(t, env, "main", "train/main/1", "landing-head", "passed", nil)
 		env.gh.setBranch(seg.Branch, seg.Head)
-		watcher, actor, _ := tickSubscribe(t, env, "main", 10)
+		watcher, _, _ := tickSubscribe(t, env, "main", 10)
 		ext := &recordingTickExtension{}
 		env.svc.tickExtension = ext
 		env.gh.setBranch("main", seg.Head)
-		actor.beginLanding(seg.Head)
-		defer actor.endLanding()
 
 		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
-			t.Fatalf("TickNow landing in progress: %v", err)
+			t.Fatalf("TickNow head at segment head: %v", err)
 		}
 		row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
-		if row.TargetHead != seg.Head || row.LastLandedHead != "head-0" || row.NextBase != "head-0" {
+		if row.TargetHead != seg.Head || row.LastLandedHead != seg.Head || row.NextBase != seg.Head {
 			t.Errorf("row = target_head %q last_landed %q next_base %q", row.TargetHead, row.LastLandedHead, row.NextBase)
 		}
 		if row.ObservedAt == nil || !row.ObservedAt.Equal(env.now) {
 			t.Errorf("observed_at = %v, want %v", row.ObservedAt, env.now)
 		}
-		if events := tickEvents(t, env, "main"); len(events) != 0 {
-			t.Errorf("external change events = %+v, want none", events)
+		events := tickEvents(t, env, "main")
+		if len(events) != 1 || events[0].Type != "segment_landed" || events[0].SegmentID != seg.ID {
+			t.Errorf("events = %+v, want one segment_landed", events)
 		}
-		if ids := tickOpenSegmentIDs(t, env, "main"); len(ids) != 1 || ids[0] != seg.ID {
-			t.Errorf("open segment ids = %v, want [%d]", ids, seg.ID)
+		if ids := tickOpenSegmentIDs(t, env, "main"); len(ids) != 0 {
+			t.Errorf("open segment ids = %v, want none", ids)
 		}
-		if calls := env.gh.branchHeadCalls(); len(calls) != 2 || calls[0] != "main" || calls[1] != seg.Branch {
-			t.Errorf("BranchHead calls = %v, want [main %s]", calls, seg.Branch)
+		if calls := env.gh.branchHeadCalls(); len(calls) == 0 || calls[0] != "main" {
+			t.Errorf("BranchHead calls = %v, want main first", calls)
+		} else {
+			for _, branch := range calls[1:] {
+				if branch != seg.Branch {
+					t.Errorf("unexpected BranchHead call %q after main (calls = %v)", branch, calls)
+				}
+			}
 		}
-		if received := watcher.snapshot(); len(received) != 0 {
-			t.Errorf("watcher received %+v", received)
+		if received := watcher.snapshot(); len(received) != 1 || received[0].Type != "segment_landed" {
+			t.Errorf("watcher received %+v, want one segment_landed", received)
 		}
-		if calls, states := ext.snapshot(); calls != 1 || len(states[0].Open) != 1 {
+		if calls, states := ext.snapshot(); calls != 1 || len(states[0].Open) != 0 {
 			t.Errorf("extension calls=%d state=%+v", calls, states)
 		}
 	})

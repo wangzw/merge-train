@@ -12,6 +12,33 @@ import (
 	"github.com/wangzw/merge-train/internal/github"
 )
 
+const (
+	defaultLandingPushTimeout     = 30 * time.Second
+	defaultLandingJudgmentTimeout = 15 * time.Second
+	defaultLandingUnknownWait     = 45 * time.Second
+)
+
+func (s *Service) landingPushTimeoutPeriod() time.Duration {
+	if s != nil && s.pushTimeout > 0 {
+		return s.pushTimeout
+	}
+	return defaultLandingPushTimeout
+}
+
+func (s *Service) landingJudgmentTimeoutPeriod() time.Duration {
+	if s != nil && s.judgmentTimeout > 0 {
+		return s.judgmentTimeout
+	}
+	return defaultLandingJudgmentTimeout
+}
+
+func (s *Service) landingUnknownWaitPeriod() time.Duration {
+	if s != nil && s.landingWait > 0 {
+		return s.landingWait
+	}
+	return defaultLandingUnknownWait
+}
+
 func stageLandAndBreakage(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, repoRoot string, a *targetActor, st *tickState) error {
 	if s == nil || a == nil || st == nil {
 		return nil
@@ -19,7 +46,7 @@ func stageLandAndBreakage(ctx context.Context, s *Service, arb *arbiter, act *ac
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	landErr := stageLanding(ctx, s, arb, act, a)
+	landErr := stageLanding(ctx, s, arb, act, a, st)
 	if err := ctxErr(ctx); err != nil {
 		return joinStageErrors(landErr, err)
 	}
@@ -38,7 +65,7 @@ func joinStageErrors(first, second error) error {
 	}
 }
 
-func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, a *targetActor) error {
+func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExecutor, a *targetActor, st *tickState) error {
 	if s == nil || s.store == nil || s.db == nil || a == nil {
 		return nil
 	}
@@ -67,6 +94,9 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if seg.State != "passed" {
 		return nil
 	}
+	if st != nil && st.hasBranchChanged(seg.ID) {
+		return nil
+	}
 	blocked, err := earlierUnlandedBlocking(s, s.db, repo, a.target, seg.ID)
 	if err != nil {
 		return err
@@ -78,18 +108,6 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if head == "" {
 		head = target.LastLandedHead
 	}
-	if head == seg.Head {
-		if err := completeLanding(ctx, s, act, a, repo, seg); err != nil {
-			return err
-		}
-		if arb != nil {
-			arb.Release(a.target, int(seg.ID))
-		}
-		if act != nil {
-			act.Kick()
-		}
-		return nil
-	}
 	if head != seg.Base {
 		return nil
 	}
@@ -100,7 +118,8 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if conflicted {
 		return nil
 	}
-	actionID, err := ensureLandIntent(ctx, s, act, a, repo, a.target, seg)
+	attemptStart := s.clockNow()
+	attempt, err := ensureLandIntent(ctx, s, act, a, repo, a.target, seg, attemptStart)
 	if err != nil {
 		return err
 	}
@@ -108,12 +127,12 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if client == nil {
 		return errors.New("train: GitHub client is not configured")
 	}
-	a.beginLanding(seg.Head)
-	updateErr := client.UpdateRef(ctx, a.target, seg.Head)
+	pushCtx, cancel := context.WithTimeout(ctx, s.landingPushTimeoutPeriod())
+	updateErr := client.UpdateRef(pushCtx, a.target, seg.Head)
+	cancel()
 	if updateErr == nil {
-		completeErr := completeLanding(ctx, s, act, a, repo, seg)
-		a.endLanding()
-		if completeErr != nil {
+		writeCtx := context.WithoutCancel(ctx)
+		if completeErr := completeLanding(writeCtx, s, act, a, repo, seg); completeErr != nil {
 			return completeErr
 		}
 		if arb != nil {
@@ -124,8 +143,7 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 		}
 		return nil
 	}
-	a.endLanding()
-	return handleLandingError(ctx, s, a, act, actionID, updateErr)
+	return handleLandingError(ctx, s, a, act, attempt, seg, updateErr)
 }
 
 func earlierUnlandedBlocking(s *Service, db *gorm.DB, repo, target string, id int64) (bool, error) {
@@ -139,16 +157,33 @@ func earlierUnlandedBlocking(s *Service, db *gorm.DB, repo, target string, id in
 	return count > 0, nil
 }
 
-func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo, target string, seg segmentRow) (int64, error) {
-	existing, err := findPendingLandAction(s, s.db, repo, target, seg.ID, seg.Head)
-	if err != nil {
-		return 0, err
-	}
-	if existing != nil {
-		return existing.ID, nil
-	}
-	var actionID int64
-	_, err = a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+type landAttempt struct {
+	ActionID       int64
+	PriorUnknown   bool
+	PriorUnknownAt time.Time
+	PriorResult    actionResult
+}
+
+func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *targetActor, repo, target string, seg segmentRow, attemptStart time.Time) (landAttempt, error) {
+	attempt := landAttempt{}
+	start := utcTime(attemptStart)
+	write := func(tx *gorm.DB) error {
+		existing, err := findPendingLandAction(s, tx, repo, target, seg.ID, seg.Head)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			prior := storedActionResult(existing.Result)
+			unknownAt := landResultUnknownAt(*existing)
+			prior.UnknownAt = &unknownAt
+			attempt.ActionID = existing.ID
+			attempt.PriorUnknown = true
+			attempt.PriorUnknownAt = unknownAt
+			attempt.PriorResult = prior
+			updated := prior
+			updated.UnknownAt = &start
+			return writePendingActionResultTx(s, tx, existing.ID, updated)
+		}
 		id, err := enqueueActionIntent(ctx, s, act, tx, repo, actionIntent{
 			Kind:      actionKindLand,
 			Target:    target,
@@ -157,17 +192,67 @@ func ensureLandIntent(ctx context.Context, s *Service, act *actionExecutor, a *t
 			Base:      seg.Base,
 			Head:      seg.Head,
 			SHA:       seg.Head,
-		}, s.clockNow())
+		}, start)
 		if err != nil {
 			return err
 		}
-		actionID = id
-		return nil
-	})
-	if err != nil {
-		return 0, err
+		attempt.ActionID = id
+		return writePendingActionResultTx(s, tx, id, actionResult{UnknownAt: &start})
 	}
-	return actionID, nil
+	if a != nil {
+		if _, err := a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error { return write(tx) }); err != nil {
+			return landAttempt{}, err
+		}
+	} else if err := s.db.Transaction(write); err != nil {
+		return landAttempt{}, err
+	}
+	return attempt, nil
+}
+
+func landResultUnknownAt(row actionRow) time.Time {
+	result := storedActionResult(row.Result)
+	if result.UnknownAt != nil && !result.UnknownAt.IsZero() {
+		return utcTime(*result.UnknownAt)
+	}
+	return utcTime(row.Created)
+}
+
+func writePendingActionResultTx(s *Service, tx *gorm.DB, actionID int64, result actionResult) error {
+	if actionID <= 0 {
+		return nil
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return s.store.handle(tx).Table("actions").
+		Where("id = ? AND status = ?", actionID, string(actionPending)).
+		Update("result", string(raw)).Error
+}
+
+func (s *Service) runLandedHook(ctx context.Context, target string, segmentID int64) error {
+	if s == nil {
+		return nil
+	}
+	type landedHook interface {
+		SegmentLanded(ctx context.Context, target string, segmentID int64) error
+	}
+	if hook, ok := s.voidSegmentHook.(landedHook); ok {
+		return hook.SegmentLanded(ctx, target, segmentID)
+	}
+	if hook, ok := s.pendingActionHook.(landedHook); ok {
+		return hook.SegmentLanded(ctx, target, segmentID)
+	}
+	if hook, ok := s.targetMissingHook.(landedHook); ok {
+		return hook.SegmentLanded(ctx, target, segmentID)
+	}
+	if s.arb != nil {
+		s.arb.Release(target, int(segmentID))
+	}
+	if s.act != nil {
+		s.act.Kick()
+	}
+	return nil
 }
 
 func enqueueActionIntent(ctx context.Context, s *Service, act *actionExecutor, tx *gorm.DB, repo string, intent actionIntent, created time.Time) (int64, error) {
@@ -264,54 +349,107 @@ func storedActionResult(raw string) actionResult {
 	return result
 }
 
-func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *actionExecutor, actionID int64, updateErr error) error {
+func handleLandingError(ctx context.Context, s *Service, a *targetActor, act *actionExecutor, attempt landAttempt, seg segmentRow, updateErr error) error {
+	writeCtx := context.WithoutCancel(ctx)
+	var ghErr *github.Error
+	isGH := errors.As(updateErr, &ghErr) && ghErr != nil
+	unknown := true
+	if isGH && !ghErr.MayHaveSucceeded {
+		unknown = false
+	}
+	if unknown {
+		if s.logger != nil {
+			s.logger.Warn("train landing result unknown", "target", a.target, "action_id", attempt.ActionID, "error", updateErr)
+		}
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
+		return nil
+	}
+	if attempt.PriorUnknown {
+		if err := restoreLandAttemptPending(writeCtx, s, a, attempt); err != nil {
+			return err
+		}
+		if s.logger != nil {
+			s.logger.Warn("train landing failed after an earlier unknown attempt; keeping intent pending", "target", a.target, "action_id", attempt.ActionID, "error", updateErr)
+		}
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
+		return nil
+	}
+	finished := s.clockNow()
+	var (
+		result    actionResult
+		returnErr error
+		warn      bool
+	)
+	switch {
+	case isGH && ghErr.Kind == github.Conflict:
+		if ghErr.CurrentHead != "" && ghErr.CurrentHead != seg.Base && ghErr.CurrentHead != seg.Head {
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "conflict", ConflictHead: ghErr.CurrentHead}
+		} else {
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "github-error"}
+			warn = true
+		}
+	case isGH && ghErr.Status == 0:
+		result = actionResult{Error: updateErr.Error(), ErrorKind: "not-sent"}
+		warn = true
+	case isGH:
+		switch ghErr.Kind {
+		case github.BranchProtected:
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "branch-protected"}
+			returnErr = problemFromGitHub(updateErr, "", "target branch protection rejected the update")
+			if s.logger != nil {
+				s.logger.Warn("train landing rejected by branch protection", "target", a.target, "action_id", attempt.ActionID, "error", updateErr)
+			}
+		case github.Auth:
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "auth-error"}
+			returnErr = problemFromGitHub(updateErr, "", "")
+		case github.NotFound:
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "not-found"}
+			returnErr = problemFromGitHub(updateErr, "target branch not found", "")
+		case github.RateLimited:
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "rate-limited"}
+			warn = true
+		default:
+			result = actionResult{Error: updateErr.Error(), ErrorKind: "github-error"}
+			warn = true
+		}
+	default:
+		result = actionResult{Error: updateErr.Error(), ErrorKind: "github-error"}
+		warn = true
+	}
+	if err := markLandActionFailed(writeCtx, s, a, attempt.ActionID, result, finished); err != nil {
+		return err
+	}
+	if warn && s.logger != nil {
+		s.logger.Warn("train landing failed", "target", a.target, "action_id", attempt.ActionID, "error", updateErr)
+	}
 	if err := ctxErr(ctx); err != nil {
 		return err
 	}
-	var ghErr *github.Error
-	if !errors.As(updateErr, &ghErr) || ghErr == nil {
-		return updateErr
-	}
-	switch ghErr.Kind {
-	case github.Conflict:
-		result := actionResult{Error: updateErr.Error(), ErrorKind: "conflict", ConflictHead: ghErr.CurrentHead}
-		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
-			return err
-		}
-		return nil
-	case github.BranchProtected:
-		result := actionResult{Error: updateErr.Error(), ErrorKind: "branch-protected"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
-			return err
-		}
-		if s.logger != nil {
-			s.logger.Warn("train landing rejected by branch protection", "target", a.target, "action_id", actionID, "error", updateErr)
-		}
-		return problemFromGitHub(updateErr, "", "target branch protection rejected the update")
-	case github.Auth:
-		result := actionResult{Error: updateErr.Error(), ErrorKind: "auth-error"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
-			return err
-		}
-		return problemFromGitHub(updateErr, "", "")
-	case github.NotFound:
-		result := actionResult{Error: updateErr.Error(), ErrorKind: "not-found"}
-		if err := markLandActionFailed(ctx, s, a, actionID, result); err != nil {
-			return err
-		}
-		return problemFromGitHub(updateErr, "target branch not found", "")
-	default:
-		if s.logger != nil {
-			s.logger.Warn("train landing failed; retrying later", "target", a.target, "error", updateErr)
-		}
-		if act != nil {
-			act.Kick()
-		}
-		return nil
-	}
+	return returnErr
 }
 
-func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actionID int64, result actionResult) error {
+func restoreLandAttemptPending(ctx context.Context, s *Service, a *targetActor, attempt landAttempt) error {
+	if attempt.ActionID <= 0 {
+		return nil
+	}
+	restored := attempt.PriorResult
+	unknownAt := utcTime(attempt.PriorUnknownAt)
+	restored.UnknownAt = &unknownAt
+	write := func(tx *gorm.DB) error {
+		return writePendingActionResultTx(s, tx, attempt.ActionID, restored)
+	}
+	if a != nil {
+		_, err := a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error { return write(tx) })
+		return err
+	}
+	return s.db.Transaction(write)
+}
+
+func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actionID int64, result actionResult, finished time.Time) error {
 	if actionID <= 0 {
 		return nil
 	}
@@ -320,7 +458,7 @@ func markLandActionFailed(ctx context.Context, s *Service, a *targetActor, actio
 		return err
 	}
 	finish := func(tx *gorm.DB) error {
-		return finishActionRowTx(s, tx, actionID, string(actionFailed), string(raw), s.clockNow())
+		return finishActionRowTx(s, tx, actionID, string(actionFailed), string(raw), utcTime(finished))
 	}
 	if a != nil {
 		_, err = a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
@@ -498,236 +636,64 @@ func finishPendingLandActionsTx(s *Service, tx *gorm.DB, repo, target string, se
 	return nil
 }
 
-func registerLandHandler(s *Service, act *actionExecutor) {
-	if s == nil || act == nil {
-		return
+// findUnknownLandingSegment returns the first unlanded passed segment when a
+// pending land intent for it exists.
+func findUnknownLandingSegment(s *Service, db *gorm.DB, repo, target string) (*segmentRow, *actionRow, error) {
+	if s == nil || s.store == nil || db == nil {
+		return nil, nil, errors.New("train: database is not configured")
 	}
-	act.Register(actionKindLand, landHandler(s, act))
+	open, err := s.store.openSegments(db, repo, target)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(open) == 0 || open[0].State != "passed" {
+		return nil, nil, nil
+	}
+	seg := open[0]
+	row, err := findPendingLandAction(s, db, repo, target, seg.ID, seg.Head)
+	if err != nil {
+		return nil, nil, err
+	}
+	if row == nil {
+		return nil, nil, nil
+	}
+	return &seg, row, nil
 }
 
-func (a *targetActor) landingExpected(head string) (bool, error) {
-	if a == nil || head == "" {
-		return false, nil
+// finishPendingLandIntentsForSegmentTx ends the pending land intents of a
+// segment inside the transaction that voids it.
+func finishPendingLandIntentsForSegmentTx(tx *gorm.DB, repo, target string, segment segmentRow, now time.Time) error {
+	if tx == nil {
+		return errors.New("train: missing transaction")
 	}
-	if a.isLandingHead(head) {
-		return true, nil
-	}
-	if a.s == nil || a.s.store == nil || a.s.db == nil {
-		return false, nil
-	}
-	repo := a.repo
-	if repo == "" {
-		repo = a.s.repoKey()
-	}
-	landRows, err := listLandActions(a.s, a.s.db, repo, a.target)
-	if err != nil {
-		return false, err
-	}
-	open, err := a.s.store.openSegments(a.s.db, repo, a.target)
-	if err != nil {
-		return false, err
-	}
-	type landRecord struct {
-		status string
-		intent actionIntent
-	}
-	records := make([]landRecord, 0, len(landRows))
-	for _, row := range landRows {
-		intent, derr := decodeActionIntent(row)
-		if derr != nil {
-			continue
-		}
-		records = append(records, landRecord{status: row.Status, intent: intent})
-	}
-	for _, rec := range records {
-		segHead := intentLandHead(rec.intent)
-		segFound := false
-		segPassed := false
-		if rec.intent.SegmentID > 0 {
-			seg, found, serr := a.s.store.segmentByID(a.s.db, rec.intent.SegmentID)
-			if serr != nil {
-				return false, serr
-			}
-			if found && (seg.Target == "" || seg.Target == a.target) {
-				segFound = true
-				if segHead == "" {
-					segHead = seg.Head
-				}
-				segPassed = seg.State == "passed" && seg.Ended == nil
-			}
-		}
-		if segHead == "" || segHead != head {
-			continue
-		}
-		if rec.status == string(actionPending) && (!segFound || segPassed) {
-			return true, nil
-		}
-		if segFound && segPassed {
-			return true, nil
-		}
-	}
-	if len(open) > 0 && open[0].State == "passed" && open[0].Head == head {
-		return true, nil
-	}
-	for _, seg := range open {
-		if seg.State != "passed" || seg.Head != head {
-			continue
-		}
-		for _, rec := range records {
-			if landIntentMatches(rec.intent, seg.ID, seg.Head) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
-func (x *actionExecutor) completeReconciledLanding(ctx context.Context, target string, seg segmentRow) error {
-	if x == nil || x.s == nil {
-		return nil
-	}
-	repo := seg.Repo
-	if repo == "" {
-		repo = x.repo
-	}
-	actor, ok := x.s.actorByTarget(target)
-	if ok && actor != nil {
-		if err := actor.run(ctx, func() error {
-			return completeLanding(ctx, x.s, x, actor, repo, seg)
-		}); err != nil {
-			return err
-		}
-	} else if err := completeLanding(ctx, x.s, x, nil, repo, seg); err != nil {
+	var rows []actionRow
+	if err := tx.Table("actions").
+		Where("repo = ? AND target = ? AND kind = ? AND status = ?", repo, target, actionKindLand, string(actionPending)).
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
 		return err
 	}
-	x.Kick()
-	return nil
-}
-
-func landHandler(s *Service, act *actionExecutor) actionHandler {
-	return func(ctx context.Context, _ *gorm.DB, row actionRow) (actionResult, actionOutcome, error) {
-		if s == nil || s.store == nil || s.db == nil {
-			return actionResult{}, actionFailed, errors.New("train: database is not configured")
-		}
-		if ctx == nil {
-			ctx = context.Background()
-		}
+	raw, err := json.Marshal(actionResult{Error: "segment ended before landing completed", ErrorKind: "segment-ended"})
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
 		intent, err := decodeActionIntent(row)
 		if err != nil {
-			return actionResult{Error: err.Error(), ErrorKind: "invalid-request"}, actionFailed, nil
+			continue
 		}
-		target := actionTarget(row, intent)
-		head := intentLandHead(intent)
-		if target == "" {
-			return actionResult{Error: "land intent is missing target", ErrorKind: "invalid-request"}, actionFailed, nil
+		if !landIntentMatches(intent, segment.ID, segment.Head) {
+			continue
 		}
-		actor, ok := s.actorByTarget(target)
-		if !ok || actor == nil {
-			actor, err = s.ensureActor(target)
-			if err != nil {
-				return actionResult{}, "", err
-			}
-		}
-		var res actionResult
-		var out actionOutcome
-		var handlerErr error
-		runErr := actor.run(ctx, func() error {
-			res, out, handlerErr = executeLandAction(ctx, s, act, actor, row, intent, target, head)
-			return nil
-		})
-		if runErr != nil {
-			if handlerErr != nil {
-				return res, out, handlerErr
-			}
-			return actionResult{}, "", runErr
-		}
-		return res, out, handlerErr
-	}
-}
-
-func executeLandAction(ctx context.Context, s *Service, act *actionExecutor, actor *targetActor, row actionRow, intent actionIntent, target, head string) (actionResult, actionOutcome, error) {
-	repo := row.Repo
-	if repo == "" {
-		repo = s.repoKey()
-	}
-	targetRow, targetFound, err := s.store.targetByKey(s.db, repo, target)
-	if err != nil {
-		return actionResult{}, "", err
-	}
-	var seg segmentRow
-	hasSeg := false
-	if intent.SegmentID > 0 {
-		seg, hasSeg, err = s.store.segmentByID(s.db, intent.SegmentID)
-		if err != nil {
-			return actionResult{}, "", err
-		}
-		if hasSeg && seg.Target != "" && seg.Target != target {
-			return actionResult{Error: "segment target does not match land intent", ErrorKind: "invalid-request"}, actionFailed, nil
+		if err := tx.Table("actions").
+			Where("id = ? AND status = ?", row.ID, string(actionPending)).
+			Updates(map[string]any{
+				"status":   string(actionFailed),
+				"result":   string(raw),
+				"finished": utcTime(now),
+			}).Error; err != nil {
+			return err
 		}
 	}
-	if hasSeg && seg.State == "landed" {
-		return actionResult{HeadSHA: head}, actionDone, nil
-	}
-	if targetFound {
-		if targetRow.InvalidAt != nil {
-			return actionResult{}, actionPending, nil
-		}
-		if targetRow.Paused {
-			return actionResult{}, actionPending, nil
-		}
-	}
-	base := intent.Base
-	if hasSeg {
-		if seg.State != "passed" {
-			return actionResult{Error: "segment is not passed", ErrorKind: "invalid-state"}, actionFailed, nil
-		}
-		if head == "" {
-			head = seg.Head
-		}
-		if seg.Head != "" && head != seg.Head {
-			return actionResult{Error: "land intent head does not match segment head", ErrorKind: "invalid-state"}, actionFailed, nil
-		}
-		if seg.Base != "" {
-			base = seg.Base
-		}
-	}
-	if head == "" {
-		return actionResult{Error: "land intent is missing head", ErrorKind: "invalid-request"}, actionFailed, nil
-	}
-	client := s.githubFor(target)
-	if client == nil {
-		return actionResult{}, "", errors.New("train: GitHub client is not configured")
-	}
-	remoteHead, err := client.BranchHead(ctx, target)
-	if err != nil {
-		return actionResult{}, "", err
-	}
-	if remoteHead != head {
-		if base == "" || remoteHead != base {
-			return actionResult{
-				Error:        "target head is neither segment base nor segment head",
-				ErrorKind:    "conflict",
-				ConflictHead: remoteHead,
-			}, actionFailed, nil
-		}
-		actor.beginLanding(head)
-		updateErr := client.UpdateRef(ctx, target, head)
-		actor.endLanding()
-		if updateErr != nil {
-			return actionResult{}, "", updateErr
-		}
-	}
-	if hasSeg && seg.State != "landed" {
-		segRepo := seg.Repo
-		if segRepo == "" {
-			segRepo = repo
-		}
-		if err := completeLanding(ctx, s, act, actor, segRepo, seg); err != nil {
-			return actionResult{}, "", err
-		}
-		if act != nil {
-			act.Kick()
-		}
-	}
-	return actionResult{HeadSHA: head}, actionDone, nil
+	return nil
 }

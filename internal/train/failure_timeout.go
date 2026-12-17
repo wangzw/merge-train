@@ -43,6 +43,7 @@ func stageFailureTimeout(ctx context.Context, s *Service, _ *arbiter, _ *actionE
 		return s.runVoidHooks(hookCtx, targetName, outcome)
 	}
 	result, err := actor.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		txNow := s.clockNow().UTC()
 		target, found, err := s.store.targetByKey(tx, repo, targetName)
 		if err != nil {
 			return err
@@ -75,7 +76,7 @@ func stageFailureTimeout(ctx context.Context, s *Service, _ *arbiter, _ *actionE
 		outcome, err = voidSegmentsTx(ctx, tx, s.store, repo, b, voidRequest{
 			Target:        target,
 			FromID:        due.ID,
-			VoidedAt:      now,
+			VoidedAt:      txNow,
 			TargetReason:  "timeout",
 			NextReason:    "timeout",
 			ReasonDetail:  "",

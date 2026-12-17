@@ -72,6 +72,10 @@ type Service struct {
 	stopping        bool
 	tickCancel      context.CancelFunc
 	tickDone        chan struct{}
+
+	pushTimeout     time.Duration
+	judgmentTimeout time.Duration
+	landingWait     time.Duration
 }
 
 // New builds a Service from opts, applying defaults for nil dependencies.
@@ -98,13 +102,16 @@ func New(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		cfg:      cfg,
-		repoRoot: opts.RepoRoot,
-		db:       opts.DB,
-		logger:   logger,
-		clock:    clk,
-		recorder: recorder,
-		actors:   make(map[string]*targetActor),
+		cfg:             cfg,
+		repoRoot:        opts.RepoRoot,
+		db:              opts.DB,
+		logger:          logger,
+		clock:           clk,
+		recorder:        recorder,
+		actors:          make(map[string]*targetActor),
+		pushTimeout:     defaultLandingPushTimeout,
+		judgmentTimeout: defaultLandingJudgmentTimeout,
+		landingWait:     defaultLandingUnknownWait,
 	}
 	if opts.DB != nil {
 		svc.store = newStore(opts.DB)
@@ -149,7 +156,6 @@ func (s *Service) wireRuntime() {
 	arb := newArbiter(s.cfg.SelfHostedLabels, s.cfg.MaxConcurrentJobs)
 	act := newActionExecutor(s)
 	act.Register(actionKindCreateCheckRequest, createCheckRequestHandler(s, arb))
-	registerLandHandler(s, act)
 	registerRerunFailedJobsHandler(s, act)
 
 	hook := &postCommitHooks{arb: arb, act: act}

@@ -258,6 +258,22 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			ext := submitConflictFields(mode, target, open, problem.Extensions{"capacity": s.cfg.TrainCapacity})
 			return SubmitResponse{}, newConflictProblem("train capacity reached", "urgent insert would exceed train_capacity", ext)
 		}
+		unknownSeg, _, err := findUnknownLandingSegment(s, s.db, a.repo, req.Target)
+		if err != nil {
+			return SubmitResponse{}, newStoreProblem(s, "checking unknown landing", err)
+		}
+		if unknownSeg != nil {
+			unknownIdx := -1
+			for i, seg := range open {
+				if seg.ID == unknownSeg.ID {
+					unknownIdx = i
+					break
+				}
+			}
+			if unknownIdx > insertionIdx {
+				return SubmitResponse{}, urgentLandingUnknownProblem(unknownSeg.ID)
+			}
+		}
 	}
 
 	if err := newGitRepo(s.repoRoot).validateLinear(ctx, req.Base, req.Head); err != nil {

@@ -505,6 +505,8 @@ type PauseResponse struct {
 	Since time.Time `json:"since" required:"true" description:"When the pause started."`
 	// Reason is the pause reason.
 	Reason string `json:"reason" required:"true" description:"Reason of the pause."`
+	// LandingSegmentID is the segment whose landing result is unknown, omitted when none.
+	LandingSegmentID int64 `json:"landing_segment_id,omitempty" description:"Segment whose landing result is unknown, omitted when none."`
 }
 
 // ResumeRequest is the request of train.resume.
@@ -610,6 +612,8 @@ type ConflictErrorBody struct {
 	Capacity int `json:"capacity,omitempty" description:"Configured train capacity."`
 	// MaxTargets is the configured maximum number of registered targets.
 	MaxTargets int `json:"max_targets,omitempty" description:"Configured maximum registered targets."`
+	// LandingSegmentID is the segment whose landing result is unknown.
+	LandingSegmentID int64 `json:"landing_segment_id,omitempty" description:"Segment whose landing result is unknown."`
 }
 
 // CursorExpiredErrorBody is the 410 problem of train.events.

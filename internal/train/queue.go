@@ -152,6 +152,9 @@ func voidSegmentsTx(ctx context.Context, tx *gorm.DB, s *store, repo string, b *
 		if err := s.updateSegment(tx, segment); err != nil {
 			return fail(fmt.Errorf("void segment %d: %w", segment.ID, err))
 		}
+		if err := finishPendingLandIntentsForSegmentTx(tx, repo, req.Target.Target, segment, voidedAt); err != nil {
+			return fail(fmt.Errorf("end land intents for segment %d: %w", segment.ID, err))
+		}
 		actionIDs, err := writeVoidActions(tx, s, repo, req.Target.Target, voidedAt, segment)
 		if err != nil {
 			return fail(err)

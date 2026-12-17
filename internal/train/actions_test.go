@@ -3,6 +3,7 @@ package train
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -387,6 +388,59 @@ func TestActionDeleteBranchReconcileAndNotFound(t *testing.T) {
 	}
 }
 
+// TestDeleteBranchRefusesChangedHead checks delete_branch keeps the branch when its head no longer matches the intent.
+func TestDeleteBranchRefusesChangedHead(t *testing.T) {
+	t.Run("reconcile preserves branch with new commit", func(t *testing.T) {
+		env := newActionTestEnv(t, 0)
+		logs := &syncBuffer{}
+		env.act.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		env.gh.setBranch("segment/live", "new-head")
+		id := env.seedAction(t, actionRow{
+			Target: "main",
+			Kind:   actionKindDeleteBranch,
+			Intent: `{"target":"main","segment_id":7,"branch":"segment/live","head":"old-head"}`,
+		})
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending: %v", err)
+		}
+		if row := env.actionRow(t, id); row.Status != string(actionDone) {
+			t.Fatalf("delete action status = %q, want done", row.Status)
+		}
+		if calls := env.gh.branchHeadCallCount("segment/live"); calls != 1 {
+			t.Errorf("BranchHead calls = %d, want 1 (reconcile must not read twice)", calls)
+		}
+		if deleted := env.gh.deletedBranchCalls(); len(deleted) != 0 {
+			t.Errorf("DeleteBranch calls = %v, want none", deleted)
+		}
+		if !strings.Contains(logs.String(), "delete_branch skipped") {
+			t.Errorf("logs = %q, want INFO delete_branch skipped", logs.String())
+		}
+	})
+
+	t.Run("worker preserves branch with new commit", func(t *testing.T) {
+		env := newActionTestEnv(t, 0)
+		logs := &syncBuffer{}
+		env.act.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		env.gh.setBranch("segment/worker", "new-head")
+		id := env.seedAction(t, actionRow{
+			Target: "main",
+			Kind:   actionKindDeleteBranch,
+			Intent: `{"target":"main","segment_id":8,"branch":"segment/worker","head":"old-head"}`,
+		})
+		env.act.Kick()
+		env.waitIdle(t)
+		if row := env.actionRow(t, id); row.Status != string(actionDone) {
+			t.Fatalf("delete action status = %q, want done", row.Status)
+		}
+		if deleted := env.gh.deletedBranchCalls(); len(deleted) != 0 {
+			t.Errorf("DeleteBranch calls = %v, want none", deleted)
+		}
+		if !strings.Contains(logs.String(), "delete_branch skipped") {
+			t.Errorf("logs = %q, want INFO delete_branch skipped", logs.String())
+		}
+	})
+}
+
 // TestActionCancelRunReconcileAndNotFoundConflict checks canonical cancel_run recovery and 404/409 completion.
 func TestActionCancelRunReconcileAndNotFoundConflict(t *testing.T) {
 	env := newActionTestEnv(t, 0)
@@ -609,155 +663,118 @@ func TestActionAuthErrorMarksFailed(t *testing.T) {
 	}
 }
 
-// TestActionLandReconcileHeadChecksAndErrors checks idempotent land recovery, conflict details and branch protection.
+// TestActionLandReconcileHeadChecksAndErrors checks pending land outcomes through tick: idempotent completion, push retry, conflict details and branch protection.
 func TestActionLandReconcileHeadChecksAndErrors(t *testing.T) {
-	env := newActionTestEnv(t, 0)
-	var mu sync.Mutex
-	handlerCalls := 0
-	updateCalls := 0
-	var lastIntent actionIntent
-	handler := func(ctx context.Context, tx *gorm.DB, a actionRow) (actionResult, actionOutcome, error) {
-		mu.Lock()
-		handlerCalls++
-		mu.Unlock()
-		intent, err := decodeActionIntent(a)
-		if err != nil {
-			return actionResult{}, actionFailed, err
+	t.Run("head equal to segment head completes without update", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "head1")
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head1" })
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head1", "passed", "segment", nil, env.now)
+		id := landingEnqueueLandAction(t, env, seg)
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending head-equal land: %v", err)
 		}
-		mu.Lock()
-		lastIntent = intent
-		mu.Unlock()
-		gh := env.svc.githubFor(a.Target)
-		err = gh.UpdateRef(ctx, a.Target, intentLandHead(intent))
-		if err != nil {
-			return actionResult{}, "", err
+		if row := env.loadActionRow(t, id); row.Status != string(actionPending) {
+			t.Fatalf("land status after reconcile = %q, want pending (executor ignores land)", row.Status)
 		}
-		return actionResult{HeadSHA: intentLandHead(intent)}, actionDone, nil
-	}
-	env.act.Register(actionKindLand, handler)
-
-	env.gh.setBranch("main", "head1")
-	equalID := env.seedAction(t, actionRow{
-		Target: "main",
-		Kind:   actionKindLand,
-		Intent: `{"target":"main","segment_id":1,"sha":"head1","head":"head1"}`,
+		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+		env.waitIdle(t)
+		if attempts := env.gh.updateRefAttempts(); len(attempts) != 0 {
+			t.Fatalf("UpdateRef attempts = %+v, want none", attempts)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "landed" || got.Ended == nil {
+			t.Fatalf("segment = state %q ended %v, want landed", got.State, got.Ended)
+		}
+		if target := env.loadTarget(t, "main"); target.TargetHead != "head1" || target.LastLandedHead != "head1" {
+			t.Fatalf("target = %+v, want head1", target)
+		}
+		row := env.loadActionRow(t, id)
+		if row.Status != string(actionDone) {
+			t.Fatalf("head-equal action status = %q, want done", row.Status)
+		}
+		if res := landingActionResult(t, row); res.HeadSHA != "head1" {
+			t.Fatalf("head-equal result = %+v, want head1", res)
+		}
 	})
-	if err := env.act.ReconcilePending(context.Background()); err != nil {
-		t.Fatalf("ReconcilePending head-equal land: %v", err)
-	}
-	mu.Lock()
-	if handlerCalls != 0 {
-		t.Fatalf("land handler calls when target head already equals segment head = %d, want 0", handlerCalls)
-	}
-	mu.Unlock()
-	row := env.actionRow(t, equalID)
-	if row.Status != string(actionDone) {
-		t.Fatalf("head-equal action status = %q, want done", row.Status)
-	}
-	if res := actionResultOf(t, row); res.HeadSHA != "head1" {
-		t.Fatalf("head-equal result = %+v, want head1", res)
-	}
-	if calls := env.gh.updatedRefCalls(); len(calls) != 0 {
-		t.Fatalf("UpdateRef called %d times when head already matched, want 0", len(calls))
-	}
 
-	env.gh.setBranch("main", "head2")
-	rerunID := env.seedAction(t, actionRow{
-		Target: "main",
-		Kind:   actionKindLand,
-		Intent: `{"target":"main","segment_id":2,"sha":"head3","head":"head3"}`,
+	t.Run("tick pushes and completes pending land", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head3" })
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head3", "passed", "segment", nil, env.now)
+		id := landingEnqueueLandAction(t, env, seg)
+		if err := env.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending land re-execute: %v", err)
+		}
+		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+		env.waitIdle(t)
+		if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 || attempts[0].Branch != "main" || attempts[0].SHA != "head3" {
+			t.Fatalf("UpdateRef attempts = %+v, want one main->head3", attempts)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "landed" {
+			t.Fatalf("segment = %q, want landed", got.State)
+		}
+		row := env.loadActionRow(t, id)
+		if row.Status != string(actionDone) {
+			t.Fatalf("re-executed land status = %q, want done", row.Status)
+		}
 	})
-	if err := env.act.ReconcilePending(context.Background()); err != nil {
-		t.Fatalf("ReconcilePending land re-execute: %v", err)
-	}
-	mu.Lock()
-	if handlerCalls != 1 {
-		t.Fatalf("land handler calls after re-execute = %d, want 1", handlerCalls)
-	}
-	if lastIntent.SHA != "head3" || lastIntent.SegmentID != 2 {
-		t.Fatalf("land handler intent = %+v, want sha head3 segment 2", lastIntent)
-	}
-	mu.Unlock()
-	if row := env.actionRow(t, rerunID); row.Status != string(actionDone) {
-		t.Fatalf("re-executed land status = %q, want done", row.Status)
-	}
-	if calls := env.gh.updatedRefCalls(); len(calls) != 1 || calls[0].Branch != "main" || calls[0].SHA != "head3" {
-		t.Fatalf("UpdateRef calls = %+v, want one main->head3", calls)
-	}
 
-	env.gh.configure(func(f *actionsFakeGitHub) {
-		f.updateRefFn = func(ctx context.Context, branch, sha string) error {
-			mu.Lock()
-			updateCalls++
-			mu.Unlock()
+	t.Run("conflict response records conflict head and blocks retry", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", nil)
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head4", "passed", "segment", nil, env.now)
+		env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
 			return &github.Error{Kind: github.Conflict, Status: 422, Message: "not a fast-forward", CurrentHead: "remote-head"}
+		})
+		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+		lands := landActions(t, env)
+		if len(lands) != 1 || lands[0].Status != string(actionFailed) || lands[0].Finished == nil {
+			t.Fatalf("land actions = %+v, want one failed with finished", lands)
+		}
+		res := landingActionResult(t, lands[0])
+		if res.ErrorKind != "conflict" || res.ConflictHead != "remote-head" {
+			t.Fatalf("conflict result = %+v, want conflict and remote-head", res)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "passed" {
+			t.Fatalf("segment = %q, want passed", got.State)
+		}
+		env.clk.Advance(time.Hour)
+		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+		if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
+			t.Fatalf("UpdateRef attempts after conflict = %+v, want 1", attempts)
 		}
 	})
-	env.gh.setBranch("main", "remote-head")
-	conflictID := env.seedAction(t, actionRow{
-		Target: "main",
-		Kind:   actionKindLand,
-		Intent: `{"target":"main","segment_id":3,"sha":"head4","head":"head4"}`,
-	})
-	if err := env.act.ReconcilePending(context.Background()); err != nil {
-		t.Fatalf("ReconcilePending conflict land: %v", err)
-	}
-	row = env.actionRow(t, conflictID)
-	if row.Status != string(actionFailed) || row.Finished == nil {
-		t.Fatalf("conflict status=%q finished=%v, want failed", row.Status, row.Finished)
-	}
-	res := actionResultOf(t, row)
-	if res.ErrorKind != "conflict" || res.ConflictHead != "remote-head" {
-		t.Fatalf("conflict result = %+v, want conflict and remote-head", res)
-	}
-	mu.Lock()
-	beforeConflict := handlerCalls
-	mu.Unlock()
-	env.clk.Advance(time.Hour)
-	env.waitIdle(t)
-	mu.Lock()
-	if handlerCalls != beforeConflict || updateCalls != 1 {
-		t.Fatalf("conflict land retried: handlerCalls=%d updateCalls=%d", handlerCalls, updateCalls)
-	}
-	mu.Unlock()
 
-	env.gh.configure(func(f *actionsFakeGitHub) {
-		f.updateRefFn = func(ctx context.Context, branch, sha string) error {
+	t.Run("branch protection fails intent and returns problem", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", nil)
+		seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head5", "passed", "segment", nil, env.now)
+		env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
 			return &github.Error{Kind: github.BranchProtected, Status: 422, Message: "protected branch rule", CurrentHead: ""}
+		})
+		err := env.svc.TickNow(context.Background(), "main")
+		if err == nil {
+			t.Fatal("TickNow = nil, want branch-protected problem")
+		}
+		code, status, _ := problemCode(t, err)
+		if code != "urn:merge-train:branch-protected" || status != 409 {
+			t.Fatalf("TickNow problem = %s/%d, want branch-protected/409", code, status)
+		}
+		lands := landActions(t, env)
+		if len(lands) != 1 || lands[0].Status != string(actionFailed) {
+			t.Fatalf("branch-protected land status = %+v, want one failed", lands)
+		}
+		res := landingActionResult(t, lands[0])
+		if res.ErrorKind != "branch-protected" || !strings.Contains(res.Error, "protected branch") {
+			t.Fatalf("branch-protected result = %+v", res)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "passed" {
+			t.Fatalf("segment = %q, want passed", got.State)
 		}
 	})
-	env.gh.setBranch("main", "protected-base")
-	protectedID := env.seedAction(t, actionRow{
-		Target: "main",
-		Kind:   actionKindLand,
-		Intent: `{"target":"main","segment_id":4,"sha":"head5"}`,
-	})
-	if err := env.act.ReconcilePending(context.Background()); err != nil {
-		t.Fatalf("ReconcilePending protected land: %v", err)
-	}
-	row = env.actionRow(t, protectedID)
-	if row.Status != string(actionFailed) {
-		t.Fatalf("branch-protected status = %q, want failed", row.Status)
-	}
-	res = actionResultOf(t, row)
-	if res.ErrorKind != "branch-protected" || !strings.Contains(res.Error, "protected branch") {
-		t.Fatalf("branch-protected result = %+v", res)
-	}
-
-	env.act.Register(actionKindLand, func(ctx context.Context, tx *gorm.DB, a actionRow) (actionResult, actionOutcome, error) {
-		return actionResult{}, actionPending, &github.Error{Kind: github.BranchProtected, Status: 422, Message: "handler keeps pending"}
-	})
-	pendingProtectedID := env.seedAction(t, actionRow{
-		Target: "main",
-		Kind:   actionKindLand,
-		Intent: `{"target":"main","segment_id":5,"sha":"head6"}`,
-	})
-	if err := env.act.ReconcilePending(context.Background()); err != nil {
-		t.Fatalf("ReconcilePending handler-decided protection: %v", err)
-	}
-	if row := env.actionRow(t, pendingProtectedID); row.Status != string(actionPending) || row.Finished != nil {
-		t.Fatalf("handler-decided pending status=%q finished=%v, want pending", row.Status, row.Finished)
-	}
 }
 
 // TestActionCreateCheckRequestReconcileIdempotent checks EnsureCheckRequest recovery deduplicates and conflicts fail.

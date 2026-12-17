@@ -18,6 +18,20 @@ func (h *postCommitHooks) SegmentsVoided(ctx context.Context, target string, seg
 	return nil
 }
 
+// SegmentLanded releases the arbiter reservation held by a landed segment and wakes cleanup actions.
+func (h *postCommitHooks) SegmentLanded(ctx context.Context, target string, segmentID int64) error {
+	if h == nil {
+		return nil
+	}
+	if h.arb != nil {
+		h.arb.Release(target, int(segmentID))
+	}
+	if h.act != nil {
+		h.act.Kick()
+	}
+	return nil
+}
+
 // PendingActions wakes the action executor for actions persisted by the committed transaction.
 func (h *postCommitHooks) PendingActions(ctx context.Context, target string, actionIDs []int64) error {
 	if h == nil || h.act == nil {
@@ -38,7 +52,6 @@ func (h *postCommitHooks) CleanupTargetMissing(ctx context.Context, a *targetAct
 	target := ""
 	if a != nil {
 		target = a.target
-		a.endLanding()
 	}
 	if target == "" && st != nil {
 		target = st.Target.Target

@@ -69,6 +69,13 @@ func (s *Service) Cancel(ctx context.Context, in CancelRequest) (CancelResponse,
 		if err != nil {
 			return err
 		}
+		unknownSeg, _, err := findUnknownLandingSegment(s, tx, repo, current.Target)
+		if err != nil {
+			return err
+		}
+		if unknownSeg != nil && unknownSeg.ID == current.ID {
+			return landingUnknownProblem(current.ID)
+		}
 		finalNextBase, ok := cancelPreviousOpenHead(target, open, current.ID)
 		if !ok {
 			return newInvalidStateProblem("segment is not open", "the segment is not open", nil)

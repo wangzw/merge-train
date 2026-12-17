@@ -166,14 +166,14 @@ func TestOpenAPIErrorSchemasCarryExtensions(t *testing.T) {
 	}
 
 	conflict := propertiesOf("ConflictErrorBody")
-	for _, name := range []string{"type", "title", "status", "detail", "next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets"} {
+	for _, name := range []string{"type", "title", "status", "detail", "next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets", "landing_segment_id"} {
 		if _, ok := conflict[name]; !ok {
 			t.Errorf("ConflictErrorBody is missing property %q", name)
 		}
 	}
 	conflictSchema := schemas["ConflictErrorBody"].(map[string]any)
 	required := stringSlice(conflictSchema["required"])
-	for _, name := range []string{"next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets"} {
+	for _, name := range []string{"next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets", "landing_segment_id"} {
 		if slices.Contains(required, name) {
 			t.Errorf("extension property %q is marked required", name)
 		}
@@ -226,7 +226,7 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 		"ReportLanded":    {"segment_id", "tag", "base", "head", "landed_at", "duration_seconds"},
 		"ReportVoided":    {"segment_id", "tag", "reason", "reason_detail", "voided_at"},
 		"SyncResponse":    {"cursor", "observed_at"},
-		"PauseResponse":   {"state", "since", "reason"},
+		"PauseResponse":   {"state", "since", "reason", "landing_segment_id"},
 		"ResumeResponse":  {"state"},
 		"ConfigResponse":  {"default_target", "allowed_targets", "max_targets", "targets", "train_capacity", "poll_interval", "failure_timeout", "max_concurrent_jobs", "self_hosted_labels", "history_retention", "event_retention", "cleanup_interval"},
 		"TargetConfig":    {"name", "source"},
@@ -381,7 +381,7 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 	responseRefs := map[string]map[string]string{
 		"train.status": {"200": "StatusResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "500": "Problem", "502": "Problem", "503": "Problem"},
 		"train.submit": {"200": "SubmitResponse", "400": "InvalidRequestErrorBody", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "415": "Problem", "500": "Problem", "502": "Problem", "503": "Problem"},
-		"train.cancel": {"200": "CancelResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
+		"train.cancel": {"200": "CancelResponse", "400": "Problem", "404": "Problem", "409": "ConflictErrorBody", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.retry":  {"200": "RetryResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.accept": {"200": "AcceptResponse", "400": "Problem", "404": "Problem", "409": "Problem", "413": "Problem", "415": "Problem", "500": "Problem"},
 		"train.events": {"200": "EventsResponse", "400": "EventsInvalidRequestErrorBody", "404": "Problem", "410": "CursorExpiredErrorBody", "500": "Problem"},

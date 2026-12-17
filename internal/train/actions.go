@@ -52,14 +52,15 @@ type actionIntent struct {
 }
 
 type actionResult struct {
-	Number       int    `json:"number,omitempty"`
-	URL          string `json:"url,omitempty"`
-	HeadSHA      string `json:"head_sha,omitempty"`
-	RunID        int64  `json:"run_id,omitempty"`
-	Attempt      int    `json:"attempt,omitempty"`
-	Error        string `json:"error,omitempty"`
-	ErrorKind    string `json:"error_kind,omitempty"`
-	ConflictHead string `json:"conflict_head,omitempty"`
+	Number       int        `json:"number,omitempty"`
+	URL          string     `json:"url,omitempty"`
+	HeadSHA      string     `json:"head_sha,omitempty"`
+	RunID        int64      `json:"run_id,omitempty"`
+	Attempt      int        `json:"attempt,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	ErrorKind    string     `json:"error_kind,omitempty"`
+	ConflictHead string     `json:"conflict_head,omitempty"`
+	UnknownAt    *time.Time `json:"unknown_at,omitempty"`
 }
 
 type actionHandler func(ctx context.Context, tx *gorm.DB, a actionRow) (actionResult, actionOutcome, error)
@@ -198,7 +199,9 @@ func (x *actionExecutor) Kick() {
 	}
 }
 
-// ReconcilePending reconciles every pending action against GitHub once, in creation order.
+// ReconcilePending reconciles every pending external action other than land
+// against GitHub once, in creation order; pending land intents are verified by
+// the target tick.
 func (x *actionExecutor) ReconcilePending(ctx context.Context) error {
 	if x == nil {
 		return errors.New("train: action executor is nil")
@@ -544,57 +547,6 @@ func (x *actionExecutor) processRow(ctx context.Context, row actionRow, reconcil
 
 func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent actionIntent, reconcile, checkAttempt, uncertain bool) (bool, actionResult, actionOutcome, error, error) {
 	switch row.Kind {
-	case actionKindLand:
-		if !reconcile {
-			return false, actionResult{}, "", nil, nil
-		}
-		segHead, target, err := x.resolveLandIntent(row, intent)
-		if err != nil {
-			return false, actionResult{}, "", nil, err
-		}
-		if target == "" {
-			return true, actionResult{Error: "land intent is missing target", ErrorKind: "invalid-request"}, actionFailed, nil, nil
-		}
-		if segHead == "" {
-			return false, actionResult{}, "", nil, nil
-		}
-		client := x.clientFor(target)
-		if client == nil {
-			return true, actionResult{}, "", errors.New("GitHub client is not configured"), nil
-		}
-		head, err := client.BranchHead(ctx, target)
-		if err != nil {
-			return true, actionResult{}, "", err, nil
-		}
-		if head == segHead {
-			if intent.SegmentID > 0 && x.store != nil && x.db != nil {
-				seg, found, segErr := x.store.segmentByID(x.db, intent.SegmentID)
-				if segErr != nil {
-					return false, actionResult{}, "", nil, segErr
-				}
-				if found && (seg.Target == "" || seg.Target == target) {
-					switch seg.State {
-					case "landed":
-						if seg.Head == "" || seg.Head == head {
-							if err := x.completeReconciledLanding(ctx, target, seg); err != nil {
-								return false, actionResult{}, "", nil, err
-							}
-						}
-					case "passed":
-						if seg.Ended != nil || (seg.Head != "" && seg.Head != head) {
-							return false, actionResult{}, "", nil, nil
-						}
-						if err := x.completeReconciledLanding(ctx, target, seg); err != nil {
-							return false, actionResult{}, "", nil, err
-						}
-					default:
-						return false, actionResult{}, "", nil, nil
-					}
-				}
-			}
-			return true, actionResult{HeadSHA: head}, actionDone, nil, nil
-		}
-		return false, actionResult{}, "", nil, nil
 	case actionKindDeleteBranch:
 		if !reconcile {
 			return false, actionResult{}, "", nil, nil
@@ -610,13 +562,24 @@ func (x *actionExecutor) precheck(ctx context.Context, row actionRow, intent act
 		if client == nil {
 			return true, actionResult{}, "", errors.New("GitHub client is not configured"), nil
 		}
-		if _, err := client.BranchHead(ctx, branch); err != nil {
+		head, err := client.BranchHead(ctx, branch)
+		if err != nil {
 			if isGitHubKind(err, github.NotFound) {
 				return true, actionResult{}, actionDone, nil, nil
 			}
 			return true, actionResult{}, "", err, nil
 		}
-		return false, actionResult{}, "", nil, nil
+		if intent.Head != "" && head != intent.Head {
+			x.logDeleteBranchSkipped(target, branch, intent.Head, head)
+			return true, actionResult{}, actionDone, nil, nil
+		}
+		if err := client.DeleteBranch(ctx, branch); err != nil {
+			if isGitHubKind(err, github.NotFound) {
+				return true, actionResult{}, actionDone, nil, nil
+			}
+			return true, actionResult{}, "", err, nil
+		}
+		return true, actionResult{}, actionDone, nil, nil
 	case actionKindCancelRun:
 		if !reconcile {
 			return false, actionResult{}, "", nil, nil
@@ -790,10 +753,6 @@ func fillDoneResult(kind string, intent actionIntent, res actionResult) actionRe
 		if res.HeadSHA == "" {
 			res.HeadSHA = intent.Head
 		}
-	case actionKindLand:
-		if res.HeadSHA == "" {
-			res.HeadSHA = intentLandHead(intent)
-		}
 	case actionKindCancelRun:
 		if res.RunID == 0 {
 			res.RunID = intent.RunID
@@ -858,6 +817,19 @@ func (x *actionExecutor) defaultDeleteBranch(ctx context.Context, _ *gorm.DB, ro
 	if client == nil {
 		return actionResult{}, "", errors.New("GitHub client is not configured")
 	}
+	if intent.Head != "" {
+		head, err := client.BranchHead(ctx, branch)
+		if err != nil {
+			if isGitHubKind(err, github.NotFound) {
+				return actionResult{}, actionDone, nil
+			}
+			return actionResult{}, "", err
+		}
+		if head != intent.Head {
+			x.logDeleteBranchSkipped(target, branch, intent.Head, head)
+			return actionResult{}, actionDone, nil
+		}
+	}
 	if err := client.DeleteBranch(ctx, branch); err != nil {
 		if isGitHubKind(err, github.NotFound) {
 			return actionResult{}, actionDone, nil
@@ -865,6 +837,14 @@ func (x *actionExecutor) defaultDeleteBranch(ctx context.Context, _ *gorm.DB, ro
 		return actionResult{}, "", err
 	}
 	return actionResult{}, actionDone, nil
+}
+
+func (x *actionExecutor) logDeleteBranchSkipped(target, branch, intentHead, actualHead string) {
+	if x == nil || x.logger == nil {
+		return
+	}
+	x.logger.Info("train delete_branch skipped because the branch head changed",
+		"target", target, "branch", branch, "intent_head", intentHead, "actual_head", actualHead)
 }
 
 func (x *actionExecutor) defaultCancelRun(ctx context.Context, _ *gorm.DB, row actionRow) (actionResult, actionOutcome, error) {
@@ -886,26 +866,6 @@ func (x *actionExecutor) defaultCancelRun(ctx context.Context, _ *gorm.DB, row a
 		return actionResult{}, "", err
 	}
 	return actionResult{}, actionDone, nil
-}
-
-func (x *actionExecutor) resolveLandIntent(row actionRow, intent actionIntent) (string, string, error) {
-	segHead := intentLandHead(intent)
-	target := actionTarget(row, intent)
-	if (segHead == "" || target == "") && intent.SegmentID > 0 && x.store != nil && x.db != nil {
-		segment, found, err := x.store.segmentByID(x.db, intent.SegmentID)
-		if err != nil {
-			return "", "", err
-		}
-		if found {
-			if segHead == "" {
-				segHead = segment.Head
-			}
-			if target == "" {
-				target = segment.Target
-			}
-		}
-	}
-	return segHead, target, nil
 }
 
 func (x *actionExecutor) resolveBranchIntent(row actionRow, intent actionIntent) (string, string, error) {
@@ -1007,7 +967,7 @@ func (x *actionExecutor) listPendingActions(ctx context.Context) ([]actionRow, e
 	}
 	var rows []actionRow
 	if err := x.db.WithContext(ctx).Table("actions").
-		Where("status = ?", string(actionPending)).
+		Where("status = ? AND kind <> ?", string(actionPending), actionKindLand).
 		Order("created ASC, id ASC").
 		Find(&rows).Error; err != nil {
 		return nil, err

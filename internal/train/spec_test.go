@@ -31,7 +31,7 @@ func TestSpecDeclaresOperationsAndAnnotations(t *testing.T) {
 	expected := map[string]specOperationExpectation{
 		"train.status": {http.MethodGet, pathStatus, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
 		"train.submit": {http.MethodPost, pathSubmit, []int{200, 400, 404, 409, 415, 500, 502, 503}, false, true, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 415, 500}, false, true, false, nil, nil, nil},
+		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 415, 500}, false, true, false, nil, ConflictErrorBody{}, nil},
 		"train.retry":  {http.MethodPost, pathRetry, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
 		"train.accept": {http.MethodPost, pathAccept, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
 		"train.events": {http.MethodGet, pathEvents, []int{200, 400, 404, 410, 500}, true, false, true, EventsInvalidRequestErrorBody{}, nil, CursorExpiredErrorBody{}},
@@ -236,7 +236,7 @@ func TestSpecRequestAndResponseFields(t *testing.T) {
 		{"ReportHasMore", ReportHasMore{}, []string{"landed", "voided", "breakages"}},
 		{"SyncResponse", SyncResponse{}, []string{"cursor", "observed_at"}},
 		{"PauseRequest", PauseRequest{}, []string{"reason", "requested_by"}},
-		{"PauseResponse", PauseResponse{}, []string{"state", "since", "reason"}},
+		{"PauseResponse", PauseResponse{}, []string{"state", "since", "reason", "landing_segment_id"}},
 		{"ResumeRequest", ResumeRequest{}, []string{"reason", "requested_by"}},
 		{"ResumeResponse", ResumeResponse{}, []string{"state"}},
 		{"ConfigResponse", ConfigResponse{}, []string{"default_target", "allowed_targets", "max_targets", "targets", "train_capacity", "poll_interval", "failure_timeout", "max_concurrent_jobs", "self_hosted_labels", "history_retention", "event_retention", "cleanup_interval"}},
@@ -342,7 +342,7 @@ func TestSpecErrorBodyFields(t *testing.T) {
 	}{
 		{"InvalidRequestErrorBody", InvalidRequestErrorBody{}, []string{"type", "title", "status", "detail", "instance", "target", "allowed_targets"}},
 		{"EventsInvalidRequestErrorBody", EventsInvalidRequestErrorBody{}, []string{"type", "title", "status", "detail", "instance", "target", "allowed_targets", "latest_cursor"}},
-		{"ConflictErrorBody", ConflictErrorBody{}, []string{"type", "title", "status", "detail", "instance", "next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets"}},
+		{"ConflictErrorBody", ConflictErrorBody{}, []string{"type", "title", "status", "detail", "instance", "next_base", "current_target_head", "insert_points", "actual_head", "branch_in_flight", "capacity", "max_targets", "landing_segment_id"}},
 		{"CursorExpiredErrorBody", CursorExpiredErrorBody{}, []string{"type", "title", "status", "detail", "instance", "oldest_supported_cursor", "latest_cursor"}},
 	}
 	for _, testCase := range cases {

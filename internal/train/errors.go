@@ -2,6 +2,7 @@ package train
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -63,6 +64,22 @@ func newNotFoundProblem(title, detail string) *problem.Error {
 		title = "resource not found"
 	}
 	return newProblemError(http.StatusNotFound, errorCodeNotFound, title, detail, nil, nil)
+}
+
+func landingUnknownProblem(segmentID int64) *problem.Error {
+	detail := fmt.Sprintf(
+		"the landing of segment %d may already have been pushed and its result is not known; the segment was not cancelled. Call train.sync to have the landing checked, then repeat the request. Or call train.pause first, so that it is not pushed again; its result is then known after about 45 seconds.",
+		segmentID,
+	)
+	return newInvalidStateProblem("landing result is unknown", detail, problem.Extensions{"landing_segment_id": segmentID})
+}
+
+func urgentLandingUnknownProblem(segmentID int64) *problem.Error {
+	detail := fmt.Sprintf(
+		"the landing of segment %d may already have been pushed and its result is not known; the submission was not accepted. Call train.sync to have the landing checked, then repeat the request. To void the segment instead, call train.pause, wait about 45 seconds and call train.sync, cancel the segment, call train.resume, then submit again.",
+		segmentID,
+	)
+	return newInvalidStateProblem("landing result is unknown", detail, problem.Extensions{"landing_segment_id": segmentID})
 }
 
 func newCursorExpiredProblem(oldestSupported, latest int64) *problem.Error {
