@@ -16,7 +16,7 @@ import (
 )
 
 type targetRegistrationLock struct {
-	lock cancelableLock
+	lock *cancelableLock
 	refs int
 }
 

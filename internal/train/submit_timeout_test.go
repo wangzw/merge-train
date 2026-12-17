@@ -137,13 +137,17 @@ func TestSubmitRateLimitDeadlineReturns503(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	results := make(chan submitAsyncOutcome, 1)
+	started := time.Now()
 	go func() {
 		resp, err := svc.Submit(ctx, SubmitRequest{
 			Target: "main", Branch: "train/main/seg", Head: head, Base: targetHead, RequestedBy: "dev",
 		})
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
-	outcome := awaitSubmitOrRelease(t, "rate-limited submit", results, 3*time.Second, cancel)
+	outcome := awaitSubmitOrRelease(t, "rate-limited submit", results, 5*time.Second, cancel)
+	if elapsed := time.Since(started); elapsed < 800*time.Millisecond {
+		t.Errorf("rate-limited submit returned after %v, want at least 800ms while waiting for the 1s limit", elapsed)
+	}
 	perr := submitCheckProblem(t, outcome.err, http.StatusServiceUnavailable, "rate-limited")
 	retryAfterText := perr.Headers["Retry-After"]
 	if retryAfterText == "" {
@@ -164,6 +168,181 @@ func TestSubmitRateLimitDeadlineReturns503(t *testing.T) {
 	}
 }
 
+func newSubmitDeadlineContext(t *testing.T) *manualDeadlineContext {
+	t.Helper()
+	ctx := newManualDeadlineContext()
+	t.Cleanup(func() { ctx.expire(errSubmitTimeLimit) })
+	return ctx
+}
+
+// TestSubmitCallerDeadlineDuringRateLimitWaitReturnsGitHubError checks a caller
+// deadline that ends a rate-limit wait keeps the ordinary GitHub timeout 502
+// without Retry-After, unlike the submission time limit's 503 response.
+func TestSubmitCallerDeadlineDuringRateLimitWaitReturnsGitHubError(t *testing.T) {
+	targetHead := strings.Repeat("1", 40)
+	head := strings.Repeat("2", 40)
+	clk := newTestClock(supportTestTime)
+	db := newStoreTestDB(t)
+	var requests atomic.Int32
+	resetAt := supportTestTime.Add(time.Hour)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+		_, _ = w.Write([]byte(`{"object":{"sha":"` + targetHead + `"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := supportTestConfig()
+	cfg.GitHub.BaseURL = server.URL
+	capture := &captureLogHandler{}
+	svc, err := New(Options{
+		Config:      cfg,
+		RepoRoot:    t.TempDir(),
+		DB:          db,
+		Logger:      slog.New(capture),
+		Clock:       clk,
+		GitHubToken: "test-token",
+	})
+	if err != nil {
+		t.Fatalf("creating service with real GitHub client: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := svc.Stop(ctx); err != nil {
+			t.Errorf("stopping service: %v", err)
+		}
+	})
+	if err := svc.store.createTarget(db, targetRow{
+		Repo: svc.repoKey(), Target: "main", TargetHead: targetHead,
+		NextBase: targetHead, LastLandedHead: targetHead, Updated: supportTestTime,
+	}); err != nil {
+		t.Fatalf("creating target row: %v", err)
+	}
+	svc.submitTimeout = time.Minute
+
+	ctx := newManualDeadlineContext()
+	t.Cleanup(func() { ctx.expire(context.DeadlineExceeded) })
+	results := make(chan submitAsyncOutcome, 1)
+	go func() {
+		resp, err := svc.Submit(ctx, SubmitRequest{
+			Target: "main", Branch: "train/main/seg", Head: head, Base: targetHead, RequestedBy: "dev",
+		})
+		results <- submitAsyncOutcome{resp: resp, err: err}
+	}()
+	clk.waitForAfter(t)
+	ctx.expire(context.DeadlineExceeded)
+	outcome := awaitSubmitOrRelease(t, "caller-deadline submit", results, 2*time.Second, nil)
+	perr := submitCheckProblem(t, outcome.err, http.StatusBadGateway, "github-error")
+	if perr.Title != "GitHub request failed" || perr.Detail != "GitHub request timed out" {
+		t.Errorf("problem title/detail = %q/%q, want GitHub request failed/GitHub request timed out", perr.Title, perr.Detail)
+	}
+	if got := perr.Headers["Retry-After"]; got != "" {
+		t.Errorf("Retry-After = %q, want none", got)
+	}
+	if got := submitTestCount(t, db, "segments"); got != 0 {
+		t.Errorf("segments = %d, want 0", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("HTTP requests = %d, want 1", got)
+	}
+	if records := capture.snapshot(); len(records) != 0 {
+		t.Errorf("caller-deadline 502 logged %d records, want none: %#v", len(records), records)
+	}
+}
+
+// TestActorForCallerDeadlineDuringRateLimitWaitReturnsGitHubError checks a
+// registration path's caller deadline during a rate-limit wait returns 502
+// github-error without Retry-After.
+func TestActorForCallerDeadlineDuringRateLimitWaitReturnsGitHubError(t *testing.T) {
+	targetHead := strings.Repeat("1", 40)
+	clk := newTestClock(supportTestTime)
+	db := newStoreTestDB(t)
+	var requests atomic.Int32
+	resetAt := supportTestTime.Add(time.Hour)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+		_, _ = w.Write([]byte(`{"object":{"sha":"` + targetHead + `"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := supportTestConfig()
+	cfg.GitHub.BaseURL = server.URL
+	capture := &captureLogHandler{}
+	svc, err := New(Options{
+		Config:      cfg,
+		RepoRoot:    t.TempDir(),
+		DB:          db,
+		Logger:      slog.New(capture),
+		Clock:       clk,
+		GitHubToken: "test-token",
+	})
+	if err != nil {
+		t.Fatalf("creating service with real GitHub client: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := svc.Stop(ctx); err != nil {
+			t.Errorf("stopping service: %v", err)
+		}
+	})
+	if _, err := svc.githubFor("integ/side").BranchHead(context.Background(), "integ/side"); err != nil {
+		t.Fatalf("priming rate limit window: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("priming HTTP requests = %d, want 1", got)
+	}
+
+	ctx := newManualDeadlineContext()
+	t.Cleanup(func() { ctx.expire(context.DeadlineExceeded) })
+	done := make(chan *problem.Error, 1)
+	go func() {
+		_, perr := svc.actorFor(ctx, "integ/side", targetAutoRegister)
+		done <- perr
+	}()
+	clk.waitForAfter(t)
+	ctx.expire(context.DeadlineExceeded)
+	var perr *problem.Error
+	select {
+	case perr = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("actorFor did not return after caller deadline")
+	}
+	if perr == nil {
+		t.Fatal("actorFor succeeded, want GitHub timeout")
+	}
+	if perr.Status != http.StatusBadGateway || perr.Type != problem.ProblemTypePrefix+"github-error" {
+		t.Errorf("problem = %d %q, want 502 github-error", perr.Status, perr.Type)
+	}
+	if perr.Title != "GitHub request failed" || perr.Detail != "GitHub request timed out" {
+		t.Errorf("problem title/detail = %q/%q, want GitHub request failed/GitHub request timed out", perr.Title, perr.Detail)
+	}
+	if got := perr.Headers["Retry-After"]; got != "" {
+		t.Errorf("Retry-After = %q, want none", got)
+	}
+	if got := submitTestCount(t, db, "targets"); got != 0 {
+		t.Errorf("targets = %d, want 0", got)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("HTTP requests = %d, want 1", got)
+	}
+	svc.regMu.Lock()
+	regLocks := len(svc.regLocks)
+	svc.regMu.Unlock()
+	if regLocks != 0 {
+		t.Errorf("registration locks remaining = %d, want 0", regLocks)
+	}
+	if records := capture.snapshot(); len(records) != 0 {
+		t.Errorf("caller-deadline registration logged %d records, want none: %#v", len(records), records)
+	}
+}
+
 // TestSubmitBranchHeadDeadlineReturnsTimedOut checks a submission whose BranchHead
 // read blocks past the time limit returns the unified 502 timeout problem once.
 func TestSubmitBranchHeadDeadlineReturnsTimedOut(t *testing.T) {
@@ -176,19 +355,21 @@ func TestSubmitBranchHeadDeadlineReturnsTimedOut(t *testing.T) {
 	gh.setBranch(branch, head)
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, project)
 	submitRegisterTarget(t, svc, gh, "main", fixture.base)
-	svc.submitTimeout = 200 * time.Millisecond
+	svc.submitTimeout = time.Minute
 	capture := &captureLogHandler{}
 	svc.logger = slog.New(capture)
 	entered, release := blockBranchHeadUntilContext(t, gh, branch, head)
 
+	ctx := newSubmitDeadlineContext(t)
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := svc.Submit(context.Background(), SubmitRequest{
+		resp, err := svc.Submit(ctx, SubmitRequest{
 			Target: "main", Branch: branch, Head: head, Base: fixture.base, RequestedBy: "dev",
 		})
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
 	waitForTestSignal(t, entered, "blocked branch head read", 2*time.Second)
+	ctx.expire(errSubmitTimeLimit)
 	outcome := awaitSubmitOrRelease(t, "blocked branch head submit", results, 2*time.Second, release)
 	requireSubmitTimeoutProblem(t, outcome.err)
 	if got := submitTestCount(t, db, "segments"); got != 0 {
@@ -220,7 +401,7 @@ func TestSubmitRegistrationLockDeadlineReturnsTimedOut(t *testing.T) {
 	gh.setBranch("main", fixture.base)
 	gh.setBranch(branch, head)
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, project)
-	svc.submitTimeout = 200 * time.Millisecond
+	svc.submitTimeout = time.Minute
 	capture := &captureLogHandler{}
 	svc.logger = slog.New(capture)
 
@@ -251,13 +432,22 @@ func TestSubmitRegistrationLockDeadlineReturnsTimedOut(t *testing.T) {
 		}
 	}
 
+	ctx := newSubmitDeadlineContext(t)
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := svc.Submit(context.Background(), SubmitRequest{
+		resp, err := svc.Submit(ctx, SubmitRequest{
 			Target: "main", Branch: branch, Head: head, Base: fixture.base, RequestedBy: "dev",
 		})
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
+	waitForRegistrationRefs(t, svc, "main", 2)
+	select {
+	case outcome := <-results:
+		releaseAll()
+		t.Fatalf("submit returned before context deadline: %+v", outcome)
+	default:
+	}
+	ctx.expire(errSubmitTimeLimit)
 	outcome := awaitSubmitOrRelease(t, "submit waiting for registration lock", results, 2*time.Second, releaseAll)
 	requireSubmitTimeoutProblem(t, outcome.err)
 	if got := submitTestCount(t, db, "segments"); got != 0 {
@@ -309,7 +499,7 @@ func TestSubmitWaitingRegistrationLockHeldByRateLimitWaiterReturnsTimedOut(t *te
 	if _, err := svc.githubFor("integ/side").BranchHead(context.Background(), "integ/side"); err != nil {
 		t.Fatalf("priming rate limit window: %v", err)
 	}
-	svc.submitTimeout = 200 * time.Millisecond
+	svc.submitTimeout = time.Minute
 
 	holderCtx, holderCancel := context.WithCancel(context.Background())
 	holderDone := make(chan struct{})
@@ -317,29 +507,41 @@ func TestSubmitWaitingRegistrationLockHeldByRateLimitWaiterReturnsTimedOut(t *te
 		_, _ = svc.actorFor(holderCtx, "integ/side", targetAutoRegister)
 		close(holderDone)
 	}()
-	holdDeadline := time.Now().Add(2 * time.Second)
-	for {
-		svc.regMu.Lock()
-		lock := svc.regLocks["integ/side"]
-		held := lock != nil && len(lock.lock) == 1
-		svc.regMu.Unlock()
-		if held {
-			break
-		}
-		if time.Now().After(holdDeadline) {
-			holderCancel()
-			t.Fatal("registration lock holder did not acquire the registration lock")
-		}
-		time.Sleep(time.Millisecond)
+	clk.waitForAfter(t)
+	svc.regMu.Lock()
+	lock := svc.regLocks["integ/side"]
+	held := lock != nil && lock.lock.held()
+	svc.regMu.Unlock()
+	if !held {
+		holderCancel()
+		t.Fatal("registration lock holder did not hold the registration lock while waiting for the rate limit")
 	}
+
+	ctx := newSubmitDeadlineContext(t)
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := svc.Submit(context.Background(), SubmitRequest{
+		resp, err := svc.Submit(ctx, SubmitRequest{
 			Target: "integ/side", Branch: "train/integ/side/seg", Head: strings.Repeat("2", 40),
 			Base: targetHead, RequestedBy: "dev",
 		})
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
+	waitForRegistrationRefs(t, svc, "integ/side", 2)
+	svc.regMu.Lock()
+	lock = svc.regLocks["integ/side"]
+	if lock == nil || !lock.lock.held() || lock.refs != 2 {
+		svc.regMu.Unlock()
+		holderCancel()
+		t.Fatalf("registration lock while submit waits = %+v, want held with 2 refs", lock)
+	}
+	svc.regMu.Unlock()
+	select {
+	case outcome := <-results:
+		holderCancel()
+		t.Fatalf("submit returned before context deadline: %+v", outcome)
+	default:
+	}
+	ctx.expire(errSubmitTimeLimit)
 	outcome := awaitSubmitOrRelease(t, "submit waiting behind rate-limited registration", results, 2*time.Second, nil)
 	requireSubmitTimeoutProblem(t, outcome.err)
 	if got := submitTestCount(t, db, "segments"); got != 0 {
@@ -349,6 +551,7 @@ func TestSubmitWaitingRegistrationLockHeldByRateLimitWaiterReturnsTimedOut(t *te
 	if len(records) != 1 || records[0].level != slog.LevelError {
 		t.Errorf("timeout 502 log records = %#v, want one ERROR", records)
 	}
+	waitForRegistrationRefs(t, svc, "integ/side", 1)
 	holderCancel()
 	select {
 	case <-holderDone:
@@ -432,22 +635,28 @@ func TestSubmitTimeLimitProblemClassification(t *testing.T) {
 // fetch is blocked returns 502 and accepts no segment after the fetch unblocks.
 func TestSubmitFetchDeadlineReturnsTimedOut(t *testing.T) {
 	env := newBlockedSubmitFetchEnv(t, "train/main/seg")
-	env.svc.submitTimeout = 200 * time.Millisecond
+	env.svc.submitTimeout = time.Minute
 	capture := &captureLogHandler{}
 	env.svc.logger = slog.New(capture)
+	ctx := newSubmitDeadlineContext(t)
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := env.svc.Submit(context.Background(), env.requestValue)
+		resp, err := env.svc.Submit(ctx, env.requestValue)
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
-	if !waitForFetchStarts(t, env.stateDir, 1, 2*time.Second) {
+	if !waitForFetchStarts(t, env.stateDir, 1, 5*time.Second) {
 		env.unblock()
 		t.Fatal("submit did not start a blocked fetch")
 	}
-	time.Sleep(3 * env.svc.submitTimeout)
-	env.unblock()
-	outcome := awaitSubmitOrRelease(t, "blocked fetch submit", results, 7*time.Second, env.unblock)
+	ctx.expire(errSubmitTimeLimit)
+	outcome := awaitSubmitOrRelease(t, "blocked fetch submit", results, gitWaitDelay+3*time.Second, nil)
 	requireSubmitTimeoutProblem(t, outcome.err)
+	if got := fetchFinishCount(t, env.stateDir); got != 0 {
+		t.Errorf("uploadpack script passed its block before release = %d, want 0", got)
+	}
+	if got := fetchStartCount(t, env.stateDir); got != 1 {
+		t.Errorf("git fetches started = %d, want 1", got)
+	}
 	if got := submitTestCount(t, env.db, "segments"); got != 0 {
 		t.Errorf("segments = %d, want 0", got)
 	}
@@ -472,19 +681,27 @@ func TestSubmitQueuedDeadlineReturnsTimedOutAndRetryAccepted(t *testing.T) {
 	gh.setBranch(branch, head)
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, project)
 	actor := submitRegisterTarget(t, svc, gh, "main", fixture.base)
-	svc.submitTimeout = 200 * time.Millisecond
+	svc.submitTimeout = time.Minute
 	capture := &captureLogHandler{}
 	svc.logger = slog.New(capture)
 	release := blockActorTask(t, actor)
 	req := SubmitRequest{
 		Target: "main", Branch: branch, Head: head, Base: fixture.base, RequestedBy: "dev",
 	}
+	ctx := newSubmitDeadlineContext(t)
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := svc.Submit(context.Background(), req)
+		resp, err := svc.Submit(ctx, req)
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
 	waitForActorPending(t, actor, 2)
+	select {
+	case outcome := <-results:
+		release()
+		t.Fatalf("queued submit returned before context deadline: %+v", outcome)
+	default:
+	}
+	ctx.expire(errSubmitTimeLimit)
 	outcome := awaitSubmitOrRelease(t, "queued submit", results, 2*time.Second, release)
 	requireSubmitTimeoutProblem(t, outcome.err)
 	records := capture.snapshot()
@@ -535,17 +752,18 @@ func TestSubmitWriteTransactionOutlivesDeadlineReturnsAccepted(t *testing.T) {
 	gh.setBranch(branch, head)
 	svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, project)
 	submitRegisterTarget(t, svc, gh, "main", fixture.base)
-	svc.submitTimeout = 200 * time.Millisecond
-	started, unblock := armUpdateCallback(t, db, "test:submit_timeout_write_tx", 1, func() {})
+	svc.submitTimeout = time.Minute
+	ctx := newSubmitDeadlineContext(t)
+	started, unblock := armUpdateCallback(t, db, "test:submit_timeout_write_tx", 1, func() { ctx.expire(errSubmitTimeLimit) })
 	results := make(chan submitAsyncOutcome, 1)
 	go func() {
-		resp, err := svc.Submit(context.Background(), SubmitRequest{
+		resp, err := svc.Submit(ctx, SubmitRequest{
 			Target: "main", Branch: branch, Head: head, Base: fixture.base, RequestedBy: "dev",
 		})
 		results <- submitAsyncOutcome{resp: resp, err: err}
 	}()
 	waitForTestSignal(t, started, "submit write transaction", 2*time.Second)
-	time.Sleep(3 * svc.submitTimeout)
+	time.Sleep(50 * time.Millisecond)
 	unblock()
 	outcome := awaitSubmitOrRelease(t, "write transaction submit", results, 5*time.Second, unblock)
 	if outcome.err != nil {

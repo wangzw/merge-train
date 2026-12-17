@@ -1,14 +1,20 @@
 package train
 
-import "context"
+import (
+	"context"
+	"sync/atomic"
+)
 
-type cancelableLock chan struct{}
-
-func newCancelableLock() cancelableLock {
-	return make(cancelableLock, 1)
+type cancelableLock struct {
+	token   chan struct{}
+	waiters atomic.Int32
 }
 
-func (l cancelableLock) lock(ctx context.Context) (func(), error) {
+func newCancelableLock() *cancelableLock {
+	return &cancelableLock{token: make(chan struct{}, 1)}
+}
+
+func (l *cancelableLock) lock(ctx context.Context) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -16,13 +22,33 @@ func (l cancelableLock) lock(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case l <- struct{}{}:
+	case l.token <- struct{}{}:
+	default:
+		l.waiters.Add(1)
+		defer l.waiters.Add(-1)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case l.token <- struct{}{}:
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		<-l
+		<-l.token
 		return nil, err
 	}
-	return func() { <-l }, nil
+	return func() { <-l.token }, nil
+}
+
+func (l *cancelableLock) waiting() int32 {
+	if l == nil {
+		return 0
+	}
+	return l.waiters.Load()
+}
+
+func (l *cancelableLock) held() bool {
+	if l == nil {
+		return false
+	}
+	return len(l.token) == 1
 }

@@ -40,7 +40,7 @@ type Options struct {
 type Service struct {
 	cfg           Config
 	repoRoot      string
-	fetchLock     cancelableLock
+	fetchLock     *cancelableLock
 	db            *gorm.DB
 	store         *store
 	logger        *slog.Logger

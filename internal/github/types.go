@@ -304,11 +304,25 @@ type Error struct {
 	Message string
 	// CurrentHead is the observed branch head for conflicts that report one.
 	CurrentHead string
-	// RetryAfter is the rate-limit wait: the secondary retry-after, or for a primary limit the time until ResetAt; non-zero only for RateLimited.
+	// RetryAfter is the wait before retrying a rate-limited request. An
+	// ordinary rate-limit response fills it for a 429 or secondary limit and
+	// leaves it zero for a primary limit; a rate-limit wait that ends at the
+	// service deadline fills it with the remaining wait until the window opens.
 	RetryAfter time.Duration
-	// ResetAt is the primary rate-limit reset time; zero when only a secondary limit applies.
+	// ResetAt is the rate-limit reset time when the response carried a reset
+	// header, including secondary responses; it is zero in a rate-limit wait
+	// deadline error when only a secondary window applies.
 	ResetAt time.Time
 	// MayHaveSucceeded is true when a write request's outcome is unknown, as for
 	// RerunFailedJobs and UpdateRef.
 	MayHaveSucceeded bool
+}
+
+// ServiceDeadlineCause is implemented by a context cause that marks the
+// service's own operation deadline. A wait for a rate-limit window ended by
+// such a cause returns RateLimited with the remaining wait; a caller deadline
+// or another cause keeps the ordinary GitHub timeout error.
+type ServiceDeadlineCause interface {
+	error
+	ServiceDeadlineCause()
 }

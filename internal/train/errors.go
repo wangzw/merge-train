@@ -13,7 +13,15 @@ import (
 	"github.com/wangzw/merge-train/internal/problem"
 )
 
-var errSubmitTimeLimit = errors.New("train: submission time limit reached")
+type submitTimeLimitError struct{}
+
+func (submitTimeLimitError) Error() string { return "train: submission time limit reached" }
+
+func (submitTimeLimitError) Unwrap() error { return context.DeadlineExceeded }
+
+func (submitTimeLimitError) ServiceDeadlineCause() {}
+
+var errSubmitTimeLimit error = submitTimeLimitError{}
 
 const (
 	errorCodeInvalidRequest  = "invalid-request"

@@ -589,12 +589,50 @@ func TestLoadSubmitFactsUsesTransactionAndReportsState(t *testing.T) {
 		if err := svc.store.createTarget(tx, row); err != nil {
 			return err
 		}
-		txOnly, err := svc.loadSubmitFacts(tx, "tx-only", "train/tx-only/a")
+		passed := segmentRow{
+			Repo: repo, Target: "tx-only", Branch: "train/tx-only/passed",
+			Kind: "segment", Base: base, Head: base, State: "passed",
+			RequestedBy: "dev", AcceptedAt: supportTestTime,
+		}
+		if err := svc.store.insertSegment(tx, &passed); err != nil {
+			return err
+		}
+		open := segmentRow{
+			Repo: repo, Target: "tx-only", Branch: "train/tx-only/open",
+			Kind: "segment", Base: base, Head: base, State: "accepted",
+			RequestedBy: "dev", AcceptedAt: supportTestTime,
+		}
+		if err := svc.store.insertSegment(tx, &open); err != nil {
+			return err
+		}
+		txIntent, err := json.Marshal(actionIntent{
+			Kind: actionKindLand, Target: "tx-only", SegmentID: passed.ID,
+			Branch: passed.Branch, Base: passed.Base, Head: passed.Head, SHA: passed.Head,
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := svc.store.insertAction(tx, actionRow{
+			Repo: repo, Target: "tx-only", Kind: actionKindLand, Intent: string(txIntent),
+			Status: string(actionPending), Created: supportTestTime,
+		}); err != nil {
+			return err
+		}
+		txOnly, err := svc.loadSubmitFacts(tx, "tx-only", open.Branch)
 		if err != nil {
 			return err
 		}
 		if !txOnly.Found || txOnly.Target.Target != "tx-only" {
-			t.Errorf("loadSubmitFacts() did not read through the passed transaction: %+v", txOnly)
+			t.Errorf("loadSubmitFacts() did not read target through the passed transaction: %+v", txOnly)
+		}
+		if len(txOnly.Open) != 2 || txOnly.Open[0].ID != passed.ID || txOnly.Open[1].ID != open.ID {
+			t.Errorf("open segments through passed transaction = %+v, want [%d %d]", txOnly.Open, passed.ID, open.ID)
+		}
+		if txOnly.SameBranch == nil || txOnly.SameBranch.ID != open.ID {
+			t.Errorf("same-branch segment through passed transaction = %+v, want segment %d", txOnly.SameBranch, open.ID)
+		}
+		if txOnly.Undecided == nil || txOnly.Undecided.ID != passed.ID {
+			t.Errorf("undecided segment through passed transaction = %+v, want segment %d", txOnly.Undecided, passed.ID)
 		}
 		return nil
 	})

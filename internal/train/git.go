@@ -19,7 +19,7 @@ var (
 
 type gitRepo struct {
 	root      string
-	fetchLock cancelableLock
+	fetchLock *cancelableLock
 }
 
 func newGitRepo(root string) *gitRepo {

@@ -309,6 +309,11 @@ func TestRecordPushResultDeterminateFailuresAndRetries(t *testing.T) {
 			wantErrorKind: "rate-limited",
 		},
 		{
+			name:          "rate limit wait timeout without response is not sent",
+			pushErr:       &github.Error{Kind: github.RateLimited, Status: 0, Message: "GitHub rate limit exceeded", RetryAfter: time.Hour},
+			wantErrorKind: "not-sent",
+		},
+		{
 			name:          "no response received is not sent",
 			pushErr:       &github.Error{Kind: github.GitHub, Status: 0, Message: "GitHub request timed out"},
 			wantErrorKind: "not-sent",

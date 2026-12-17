@@ -151,7 +151,7 @@ func (g *gate) waitFor(ctx context.Context, w *waiter) error {
 		if err := ctx.Err(); err != nil {
 			g.removeWaiterLocked(w)
 			w.decided = true
-			waitErr := g.deadlineWaitErrorLocked(err)
+			waitErr := g.deadlineWaitErrorLocked(ctx, err)
 			w.err = waitErr
 			g.mu.Unlock()
 			return waitErr
@@ -205,7 +205,7 @@ func (g *gate) waitFor(ctx context.Context, w *waiter) error {
 			}
 			g.removeWaiterLocked(w)
 			w.decided = true
-			waitErr := g.deadlineWaitErrorLocked(err)
+			waitErr := g.deadlineWaitErrorLocked(ctx, err)
 			w.err = waitErr
 			g.mu.Unlock()
 			return waitErr
@@ -401,8 +401,12 @@ func (g *gate) blockedDurationLocked(now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
-func (g *gate) deadlineWaitErrorLocked(err error) error {
+func (g *gate) deadlineWaitErrorLocked(ctx context.Context, err error) error {
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	var cause ServiceDeadlineCause
+	if !errors.As(context.Cause(ctx), &cause) {
 		return err
 	}
 	now := g.now()

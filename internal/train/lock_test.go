@@ -43,14 +43,25 @@ func TestCancelableLockHonorsContext(t *testing.T) {
 		if err != nil || held == nil {
 			t.Fatalf("initial lock = (unlock %v, err %v), want success", held != nil, err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		defer cancel()
-		unlock, err := lock.lock(ctx)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("waiting lock error = %v, want context.DeadlineExceeded", err)
-		}
-		if unlock != nil {
-			t.Fatal("waiting lock returned unlock after context deadline")
+		ctx := newManualDeadlineContext()
+		defer ctx.expire(context.DeadlineExceeded)
+		errCh := make(chan error, 1)
+		go func() {
+			unlock, err := lock.lock(ctx)
+			if unlock != nil {
+				unlock()
+			}
+			errCh <- err
+		}()
+		waitForLockWaiters(t, lock, 1)
+		ctx.expire(context.DeadlineExceeded)
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("waiting lock error = %v, want context.DeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("waiting lock did not return after context deadline")
 		}
 		held()
 		next, err := lock.lock(context.Background())
@@ -59,6 +70,39 @@ func TestCancelableLockHonorsContext(t *testing.T) {
 		}
 		next()
 	})
+}
+
+func waitForLockWaiters(t *testing.T, lock *cancelableLock, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := lock.waiting(); got == want {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("lock waiters = %d, want %d", got, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func waitForRegistrationRefs(t *testing.T, svc *Service, target string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		svc.regMu.Lock()
+		refs := 0
+		if lock := svc.regLocks[target]; lock != nil {
+			refs = lock.refs
+		}
+		svc.regMu.Unlock()
+		if refs == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("registration refs for %s = %d, want %d", target, refs, want)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // TestRegistrationLockHonorsContextDeadline checks that a registration request
@@ -98,13 +142,21 @@ func TestRegistrationLockHonorsContextDeadline(t *testing.T) {
 		t.Fatal("first registration did not reach BranchHead")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	t.Cleanup(cancel)
+	ctx := newManualDeadlineContext()
+	defer ctx.expire(context.DeadlineExceeded)
 	secondCh := make(chan *problem.Error, 1)
 	go func() {
 		_, perr := env.svc.actorFor(ctx, "integ/slow", targetAutoRegister)
 		secondCh <- perr
 	}()
+	waitForRegistrationRefs(t, env.svc, "integ/slow", 2)
+	select {
+	case second := <-secondCh:
+		unblock()
+		t.Fatalf("second registration returned before context deadline: %+v", second)
+	default:
+	}
+	ctx.expire(context.DeadlineExceeded)
 
 	var second *problem.Error
 	returned := false
@@ -180,6 +232,7 @@ func installFetchBlockScript(t *testing.T, dir string) (scriptPath, releasePath 
 		"while [ ! -e " + quote(releasePath) + " ]; do\n" +
 		"  sleep 0.05\n" +
 		"done\n" +
+		"touch " + quote(filepath.Join(dir, "finished.")) + "$$\n" +
 		"exec git-upload-pack \"$@\"\n"
 	if err := os.WriteFile(scriptPath, []byte(content), 0o755); err != nil {
 		t.Fatalf("writing uploadpack script: %v", err)
@@ -189,13 +242,23 @@ func installFetchBlockScript(t *testing.T, dir string) (scriptPath, releasePath 
 
 func fetchStartCount(t *testing.T, dir string) int {
 	t.Helper()
+	return fetchMarkerCount(t, dir, "started.")
+}
+
+func fetchFinishCount(t *testing.T, dir string) int {
+	t.Helper()
+	return fetchMarkerCount(t, dir, "finished.")
+}
+
+func fetchMarkerCount(t *testing.T, dir, prefix string) int {
+	t.Helper()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatalf("reading fetch state directory: %v", err)
 	}
 	count := 0
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "started.") {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), prefix) {
 			count++
 		}
 	}
@@ -325,6 +388,9 @@ func TestFetchLockSerializesConcurrentFetches(t *testing.T) {
 	if startsBeforeRelease != 1 {
 		t.Errorf("git fetches started before release = %d, want 1", startsBeforeRelease)
 	}
+	if starts := fetchStartCount(t, env.stateDir); starts != 2 {
+		t.Errorf("git fetches started after both submits = %d, want 2", starts)
+	}
 	for _, err := range submitErrs {
 		t.Errorf("submit error = %v, want nil", err)
 	}
@@ -345,13 +411,21 @@ func TestFetchLockWaitHonorsContextDeadline(t *testing.T) {
 		t.Fatal("first submit did not start a git fetch")
 	}
 
-	ctxB, cancelB := context.WithTimeout(context.Background(), 400*time.Millisecond)
-	defer cancelB()
+	ctxB := newManualDeadlineContext()
+	defer ctxB.expire(context.DeadlineExceeded)
 	secondCh := make(chan asyncSubmitResult, 1)
 	go func() {
 		resp, err := env.svc.Submit(ctxB, env.requestB())
 		secondCh <- asyncSubmitResult{resp: resp, err: err}
 	}()
+	waitForLockWaiters(t, env.svc.fetchLock, 1)
+	select {
+	case res := <-secondCh:
+		env.unblock()
+		t.Fatalf("second submit returned before context deadline: %+v", res)
+	default:
+	}
+	ctxB.expire(context.DeadlineExceeded)
 
 	var second asyncSubmitResult
 	gotSecond := false
