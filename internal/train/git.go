@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+const gitWaitDelay = 5 * time.Second
 
 var (
 	errNotDescendant = errors.New("train: head is not a linear descendant of base")
@@ -116,7 +119,12 @@ func (g *gitRepo) gitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = g.root
 	cmd.Env = isolatedGitEnv(os.Environ())
+	cmd.WaitDelay = gitWaitDelay
 	return cmd
+}
+
+func gitWaitDelaySucceeded(cmd *exec.Cmd, ctx context.Context, err error) bool {
+	return errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() && ctx.Err() == nil
 }
 
 func isolatedGitEnv(base []string) []string {
@@ -137,10 +145,16 @@ func isolatedGitEnv(base []string) []string {
 }
 
 func (g *gitRepo) run(ctx context.Context, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmd := g.gitCommand(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err != nil {
+		if gitWaitDelaySucceeded(cmd, ctx, err) {
+			return text, nil
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return text, ctxErr
 		}
@@ -182,10 +196,16 @@ func (g *gitRepo) diffNameOnly(ctx context.Context, base, head string) ([]string
 }
 
 func (g *gitRepo) exitCode(ctx context.Context, args ...string) (string, int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cmd := g.gitCommand(ctx, args...)
 	out, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(out))
 	if err == nil {
+		return text, 0, nil
+	}
+	if gitWaitDelaySucceeded(cmd, ctx, err) {
 		return text, 0, nil
 	}
 	var exitErr *exec.ExitError
