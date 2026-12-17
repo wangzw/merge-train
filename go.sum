@@ -186,8 +186,8 @@ github.com/twitchyliquid64/golang-asm v0.15.1 h1:SU5vSMR7hnwNxj24w34ZyCi/FmDZTkS
 github.com/twitchyliquid64/golang-asm v0.15.1/go.mod h1:a1lVb/DtPvCB8fslRZhAngC2+aY1QWCk3Cedj/Gdt08=
 github.com/ugorji/go/codec v1.3.2 h1:zkEASHHyEClGeURfgNT9PJZVfAbs9oEX9QXggwWNJbc=
 github.com/ugorji/go/codec v1.3.2/go.mod h1:pRBVtBSKl77K30Bv8R2P+cLSGaTtex6fsA2Wjqmfxj4=
-github.com/wangzw/speed/pkg v0.0.0-20261217035943-9730d92ebf2b h1:kN8DjN3pmkHFzIUtvI1zNIqjXmuzRAgxDGFhqf+khyg=
-github.com/wangzw/speed/pkg v0.0.0-20261217035943-9730d92ebf2b/go.mod h1:11A6+wZM3asnLERN1INhOhp+p6sgSEMLVXwMQSs3QPo=
+github.com/wangzw/speed/pkg v0.0.0-20261217132558-5209ae06264a h1:JGtciU06KeTypPXaUPkd+LmCyVy5ZW1p6ahWKQKGcjw=
+github.com/wangzw/speed/pkg v0.0.0-20261217132558-5209ae06264a/go.mod h1:cqcEqBFOtIsfg3qG+qXsMxyxi1Oy+j8KyPJ/JnBW+qU=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
 github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
 github.com/yudai/gojsondiff v1.0.0 h1:27cbfqXLVEJ1o8I6v3y9lg8Ydm53EKqHXAOMxEGlCOA=
