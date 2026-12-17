@@ -3,6 +3,7 @@ package train
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strconv"
@@ -53,11 +54,14 @@ func (s *Service) Report(ctx context.Context, in ReportRequest) (ReportResponse,
 		}
 		response = buildReportResponse(in.Target, row, from, to, limit, data)
 		return nil
-	})
+	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		var pe *problem.Error
 		if errors.As(err, &pe) && pe != nil {
 			return ReportResponse{}, pe
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ReportResponse{}, contextProblem(s, ctxErr)
 		}
 		if isContextError(err) {
 			return ReportResponse{}, contextProblem(s, err)
