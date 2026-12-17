@@ -835,8 +835,8 @@ func TestTickPipelineWiring(t *testing.T) {
 	if hook.arb != env.svc.arb || hook.act != env.svc.act {
 		t.Errorf("hook components = arb:%p act:%p, want %p/%p", hook.arb, hook.act, env.svc.arb, env.svc.act)
 	}
-	if len(env.svc.extensions) != 3 {
-		t.Fatalf("extensions = %d, want 3", len(env.svc.extensions))
+	if len(env.svc.extensions) != 4 {
+		t.Fatalf("extensions = %d, want 4", len(env.svc.extensions))
 	}
 	if _, ok := env.svc.extensions[0].(*cleanupLoop); !ok {
 		t.Errorf("extensions[0] = %T, want *cleanupLoop", env.svc.extensions[0])
@@ -846,6 +846,9 @@ func TestTickPipelineWiring(t *testing.T) {
 	}
 	if _, ok := env.svc.extensions[2].(*capacityPoller); !ok {
 		t.Errorf("extensions[2] = %T, want *capacityPoller", env.svc.extensions[2])
+	}
+	if _, ok := env.svc.extensions[3].(*runFollower); !ok {
+		t.Errorf("extensions[3] = %T, want *runFollower", env.svc.extensions[3])
 	}
 	env.start(t)
 	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
@@ -859,6 +862,7 @@ func TestTickPipelineWiring(t *testing.T) {
 	waitForGoroutineGone(t, "(*Service).tickerLoop")
 	waitForGoroutineGone(t, "(*cleanupLoop).loop")
 	waitForGoroutineGone(t, "(*capacityPoller).loop")
+	waitForGoroutineGone(t, "(*runFollower).loop")
 	waitForGoroutineGone(t, "(*actionExecutor).workerLoop")
 }
 
@@ -982,6 +986,57 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 		defer cancel2()
 		if err := svc.WaitIdle(ctx2); err != nil {
 			t.Fatalf("WaitIdle after poller refresh: %v", err)
+		}
+	})
+
+	t.Run("run follower round", func(t *testing.T) {
+		env := newRunFollowupEnv(t, nil)
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/wait-idle-run", "head-wait-idle-run", "segment", "failed", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-20 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-10 * time.Minute))
+		})
+		run := env.seedRun(seg.ID, runRow{
+			GitHubRunID: 7991,
+			Started:     supportTimePtr(supportTestTime.Add(-15 * time.Minute)),
+		})
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var once sync.Once
+		unblock := func() { once.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+		env.client.setAttemptHook(func(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error, bool) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return github.WorkflowRun{}, ctx.Err(), true
+			case <-release:
+				return followupAttemptRun(7991, 1, "in_progress", "", supportTestTime.Add(-15*time.Minute), supportTestTime.Add(-15*time.Minute), run.URL), nil, true
+			}
+		})
+		roundDone := make(chan error, 1)
+		go func() { roundDone <- env.follower().runRound(context.Background()) }()
+		waitForSignal(t, started, "run follower WorkflowRunAttempt call")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		err := env.svc.WaitIdle(ctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("WaitIdle during run follower round = %v, want deadline exceeded", err)
+		}
+		unblock()
+		select {
+		case err := <-roundDone:
+			if err != nil {
+				t.Fatalf("run follower runRound() error = %v", err)
+			}
+		case <-time.After(testHangTimeout):
+			t.Fatal("run follower runRound did not return after release")
+		}
+		ctx2, cancel2 := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancel2()
+		if err := env.svc.WaitIdle(ctx2); err != nil {
+			t.Fatalf("WaitIdle after run follower round: %v", err)
 		}
 	})
 }

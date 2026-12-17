@@ -857,6 +857,58 @@ func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
 		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "CompareCommits")
 	})
 
+	t.Run("run follow-up", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		wrapper := &actorNetworkClient{next: env.gh, svc: env.svc}
+		env.svc.githubClient = wrapper
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/audit-followup", "head-audit-followup", "segment", "failed", nil, func(row *segmentRow) {
+			row.AcceptedAt = supportTestTime.Add(-20 * time.Minute)
+			row.Ended = supportTimePtr(supportTestTime.Add(-10 * time.Minute))
+		})
+		started := supportTestTime.Add(-15 * time.Minute)
+		ended := supportTestTime.Add(-5 * time.Minute)
+		run := runRow{
+			SegmentID: seg.ID, GitHubRunID: 9601, RunAttempt: 1,
+			URL: "https://example.test/runs/9601", Started: &started,
+		}
+		if err := env.st.insertRun(env.db, &run); err != nil {
+			t.Fatalf("inserting run: %v", err)
+		}
+		env.gh.setWorkflowRuns(github.WorkflowRun{
+			ID: 9601, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure",
+			RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: run.URL,
+		})
+		if err := newRunFollower(env.svc).runRound(context.Background()); err != nil {
+			t.Fatalf("runRound() error = %v", err)
+		}
+		calls, violations := wrapper.snapshot()
+		found := false
+		for _, call := range calls {
+			if call == "WorkflowRunAttempt" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("WorkflowRunAttempt was not called; calls = %v", calls)
+		}
+		for _, violation := range violations {
+			t.Errorf("GitHub call on actor goroutine: %s", violation)
+		}
+		if got := env.segment(seg.ID); got.State != "failed" {
+			t.Fatalf("segment state = %q, want failed", got.State)
+		}
+		var got runRow
+		if err := env.db.Table("runs").Where("id = ?", run.ID).Take(&got).Error; err != nil {
+			t.Fatalf("loading run row: %v", err)
+		}
+		got = canonicalRun(got)
+		if got.Ended == nil || !got.Ended.Equal(ended) {
+			t.Fatalf("run ended = %v, want %v", got.Ended, ended)
+		}
+	})
+
 	t.Run("landing", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		wrapper := installActorNetworkClient(env)

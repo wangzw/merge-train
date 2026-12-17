@@ -190,6 +190,7 @@ func (s *Service) wireRuntime() {
 		newCleanupLoop(s),
 		act,
 		newCapacityPoller(s, arb),
+		newRunFollower(s),
 	}
 }
 

@@ -292,11 +292,11 @@ func TestChecksSourcesPlanUnavailableProtection(t *testing.T) {
 		Body:     `{"message":"Resource not accessible by integration ` + secondTickMarker + `"}`,
 		Times:    1,
 	})
-	// tickerLoop and capacityPoller both arm After(poll-interval); cleanup uses
-	// a different interval, so two pending 1h timers mean the ticker re-armed.
+	// tickerLoop, capacityPoller and runFollower all arm After(poll-interval);
+	// cleanup uses a different interval, so three pending 1h timers mean the ticker re-armed.
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancelWait()
-	if err := h.Clock().WaitForPendingAfter(waitCtx, time.Hour, 2); err != nil {
+	if err := h.Clock().WaitForPendingAfter(waitCtx, time.Hour, 3); err != nil {
 		t.Fatalf("waiting for periodic ticker to re-arm: %v", err)
 	}
 	h.Clock().Advance(time.Hour)

@@ -2001,14 +2001,14 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 		return "periodic-head", nil, true
 	})
 
-	waitForClockTimerCount(t, env.clk, 3)
+	waitForClockTimerCount(t, env.clk, 4)
 	env.clk.Advance(env.cfg.PollInterval)
 	select {
 	case <-firstCall:
 	case <-time.After(testHangTimeout):
 		t.Fatal("periodic tick did not call BranchHead")
 	}
-	waitForClockTimerCount(t, env.clk, 3)
+	waitForClockTimerCount(t, env.clk, 4)
 	row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
 	if row.TargetHead != "" || row.ObservedAt != nil || row.InvalidAt != nil {
 		t.Errorf("failed periodic tick changed target: %+v", row)
@@ -2026,7 +2026,7 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 	case <-time.After(testHangTimeout):
 		t.Fatal("periodic retry did not call BranchHead")
 	}
-	waitForClockTimerCount(t, env.clk, 3)
+	waitForClockTimerCount(t, env.clk, 4)
 	row, _, _ = env.svc.store.targetByKey(env.db, env.repo, "main")
 	wantObserved := supportTestTime.Add(2 * env.cfg.PollInterval)
 	if row.TargetHead != "periodic-head" || row.NextBase != "periodic-head" || row.LastLandedHead != "periodic-head" {

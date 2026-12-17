@@ -158,8 +158,8 @@ func resourcesL1WaitForTimers(t *testing.T, h *testkit.Harness, interval time.Du
 	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	deadline := h.Clock().Now().Add(interval)
-	if err := h.Clock().WaitForWaiters(ctx, deadline, 2); err != nil {
-		t.Fatalf("waiting for ticker and capacity poller timers at %v: %v", deadline, err)
+	if err := h.Clock().WaitForWaiters(ctx, deadline, 3); err != nil {
+		t.Fatalf("waiting for ticker, capacity poller and run follower timers at %v: %v", deadline, err)
 	}
 }
 

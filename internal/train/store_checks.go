@@ -64,6 +64,35 @@ func (s *store) runByGitHubAttempt(db *gorm.DB, githubRunID int64, attempt int) 
 	return canonicalRun(row), true, nil
 }
 
+func (s *store) runByID(db *gorm.DB, id int64) (runRow, bool, error) {
+	var row runRow
+	err := s.handle(db).Table("runs").Where("id = ?", id).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return runRow{}, false, nil
+	}
+	if err != nil {
+		return runRow{}, false, err
+	}
+	return canonicalRun(row), true, nil
+}
+
+func (s *store) finishRun(tx *gorm.DB, id int64, ended time.Time, verdict, conclusion string) (bool, error) {
+	if id <= 0 {
+		return false, fmt.Errorf("finish run %d: invalid id", id)
+	}
+	res := s.handle(tx).Table("runs").
+		Where("id = ? AND ended IS NULL", id).
+		Updates(map[string]any{
+			"ended":      ended.UTC(),
+			"verdict":    verdict,
+			"conclusion": conclusion,
+		})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected > 0, nil
+}
+
 func (s *store) updateRun(db *gorm.DB, row runRow) error {
 	row = canonicalRun(row)
 	updates := map[string]any{

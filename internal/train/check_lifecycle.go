@@ -161,6 +161,11 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 			if found {
 				row.ID = existing.ID
 				row.SegmentID = existing.SegmentID
+				if existing.Ended != nil && !data.finished {
+					row.Ended = existing.Ended
+					row.Verdict = existing.Verdict
+					row.Conclusion = existing.Conclusion
+				}
 				if err := s.store.updateRun(tx, row); err != nil {
 					return err
 				}
