@@ -2874,15 +2874,7 @@
           }
         },
         "security": [],
-        "summary": "Stream target events as server-sent events",
-        "x-speed-mcp": {
-          "destructive": false,
-          "idempotent": true,
-          "read_only": true,
-          "servers": [
-            "train"
-          ]
-        }
+        "summary": "Stream target events as server-sent events"
       }
     }
   }

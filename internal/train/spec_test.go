@@ -24,23 +24,24 @@ type specOperationExpectation struct {
 	response400 any
 	response409 any
 	response410 any
+	exported    bool
 }
 
 // TestSpecDeclaresOperationsAndAnnotations checks operation declarations, paths, methods, annotations and MCP export hints.
 func TestSpecDeclaresOperationsAndAnnotations(t *testing.T) {
 	expected := map[string]specOperationExpectation{
-		"train.status": {http.MethodGet, pathStatus, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.submit": {http.MethodPost, pathSubmit, []int{200, 400, 404, 409, 415, 500, 502, 503}, false, true, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 415, 500}, false, true, false, nil, ConflictErrorBody{}, nil},
-		"train.retry":  {http.MethodPost, pathRetry, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
-		"train.accept": {http.MethodPost, pathAccept, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil},
-		"train.events": {http.MethodGet, pathEvents, []int{200, 400, 404, 410, 500}, true, false, true, EventsInvalidRequestErrorBody{}, nil, CursorExpiredErrorBody{}},
-		"train.watch":  {http.MethodGet, pathWatch, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil},
-		"train.report": {http.MethodGet, pathReport, []int{200, 400, 404, 500}, true, false, true, InvalidRequestErrorBody{}, nil, nil},
-		"train.sync":   {http.MethodPost, pathSync, []int{200, 400, 404, 409, 500, 502, 503, 504}, false, false, true, InvalidRequestErrorBody{}, nil, nil},
-		"train.pause":  {http.MethodPost, pathPause, []int{200, 400, 404, 415, 500}, false, false, true, InvalidRequestErrorBody{}, nil, nil},
-		"train.resume": {http.MethodPost, pathResume, []int{200, 400, 404, 409, 415, 500}, false, false, false, InvalidRequestErrorBody{}, nil, nil},
-		"train.config": {http.MethodGet, pathConfig, []int{200, 500}, true, false, true, nil, nil, nil},
+		"train.status": {http.MethodGet, pathStatus, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil, true},
+		"train.submit": {http.MethodPost, pathSubmit, []int{200, 400, 404, 409, 415, 500, 502, 503}, false, true, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil, true},
+		"train.cancel": {http.MethodPost, pathCancel, []int{200, 400, 404, 409, 415, 500}, false, true, false, nil, ConflictErrorBody{}, nil, true},
+		"train.retry":  {http.MethodPost, pathRetry, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil, true},
+		"train.accept": {http.MethodPost, pathAccept, []int{200, 400, 404, 409, 415, 500}, false, false, false, nil, nil, nil, true},
+		"train.events": {http.MethodGet, pathEvents, []int{200, 400, 404, 410, 500}, true, false, true, EventsInvalidRequestErrorBody{}, nil, CursorExpiredErrorBody{}, true},
+		"train.watch":  {http.MethodGet, pathWatch, []int{200, 400, 404, 409, 500, 502, 503}, true, false, true, InvalidRequestErrorBody{}, ConflictErrorBody{}, nil, false},
+		"train.report": {http.MethodGet, pathReport, []int{200, 400, 404, 500}, true, false, true, InvalidRequestErrorBody{}, nil, nil, true},
+		"train.sync":   {http.MethodPost, pathSync, []int{200, 400, 404, 409, 500, 502, 503, 504}, false, false, true, InvalidRequestErrorBody{}, nil, nil, true},
+		"train.pause":  {http.MethodPost, pathPause, []int{200, 400, 404, 415, 500}, false, false, true, InvalidRequestErrorBody{}, nil, nil, true},
+		"train.resume": {http.MethodPost, pathResume, []int{200, 400, 404, 409, 415, 500}, false, false, false, InvalidRequestErrorBody{}, nil, nil, true},
+		"train.config": {http.MethodGet, pathConfig, []int{200, 500}, true, false, true, nil, nil, nil, true},
 	}
 	if len(trainOperations) != len(expected) {
 		t.Fatalf("trainOperations has %d operations, want %d", len(trainOperations), len(expected))
@@ -66,7 +67,11 @@ func TestSpecDeclaresOperationsAndAnnotations(t *testing.T) {
 		if descriptor.Access != speedhttp.AccessPublic {
 			t.Errorf("%s access = %v, want public", descriptor.ID, descriptor.Access)
 		}
-		if descriptor.Tool == nil {
+		if !want.exported {
+			if descriptor.Tool != nil {
+				t.Errorf("%s exports a tool, want none", descriptor.ID)
+			}
+		} else if descriptor.Tool == nil {
 			t.Errorf("%s exports no tool", descriptor.ID)
 		} else {
 			if !slices.Equal(descriptor.Tool.Servers, []string{"train"}) {

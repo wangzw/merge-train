@@ -68,8 +68,8 @@ func TestToolsManifestEntries(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatalf("decoding the manifest: %v", err)
 	}
-	if len(manifest.Tools) != len(trainOperations) {
-		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), len(trainOperations))
+	if len(manifest.Tools) != len(trainOperations)-1 {
+		t.Fatalf("manifest has %d tools, want %d", len(manifest.Tools), len(trainOperations)-1)
 	}
 	expected := map[string]struct {
 		method      string
@@ -84,7 +84,6 @@ func TestToolsManifestEntries(t *testing.T) {
 		"train.retry":  {http.MethodPost, pathRetry, false, false, false},
 		"train.accept": {http.MethodPost, pathAccept, false, false, false},
 		"train.events": {http.MethodGet, pathEvents, true, false, true},
-		"train.watch":  {http.MethodGet, pathWatch, true, false, true},
 		"train.report": {http.MethodGet, pathReport, true, false, true},
 		"train.sync":   {http.MethodPost, pathSync, false, false, true},
 		"train.pause":  {http.MethodPost, pathPause, false, false, true},
@@ -126,15 +125,6 @@ func TestToolsManifestEntries(t *testing.T) {
 		if tool.InputSchema["additionalProperties"] != false {
 			t.Errorf("%s input schema additionalProperties = %v, want false", tool.Name, tool.InputSchema["additionalProperties"])
 		}
-		if tool.Name == "train.watch" {
-			if tool.OutputSchema != nil {
-				t.Errorf("train.watch carries an output schema")
-			}
-			if !slices.Equal(tool.SuccessMediaTypes, []string{"text/event-stream"}) {
-				t.Errorf("train.watch success media types = %v, want [text/event-stream]", tool.SuccessMediaTypes)
-			}
-			continue
-		}
 		if tool.OutputSchema == nil {
 			t.Errorf("%s carries no output schema", tool.Name)
 		}
@@ -145,6 +135,11 @@ func TestToolsManifestEntries(t *testing.T) {
 	for name := range expected {
 		if !seen[name] {
 			t.Errorf("tool %q is missing from the manifest", name)
+		}
+	}
+	for _, tool := range manifest.Tools {
+		if tool.Name == "train.watch" {
+			t.Errorf("manifest contains train.watch")
 		}
 	}
 }
@@ -420,7 +415,19 @@ func TestToolsManifestMatchesSpeedMCPToolsList(t *testing.T) {
 	}
 	listedByName := make(map[string]*mcpsdk.Tool, len(listed))
 	for _, tool := range listed {
+		if tool.Name == "train.watch" {
+			t.Errorf("speed MCP tools/list contains train.watch")
+		}
 		listedByName[tool.Name] = tool
+	}
+	manifestNames := make(map[string]bool, len(custom.Tools))
+	for _, entry := range custom.Tools {
+		manifestNames[entry.Name] = true
+	}
+	for _, tool := range listed {
+		if !manifestNames[tool.Name] {
+			t.Errorf("speed MCP tools/list returns tool %q absent from the generated manifest", tool.Name)
+		}
 	}
 	for _, entry := range custom.Tools {
 		listedTool, ok := listedByName[entry.Name]

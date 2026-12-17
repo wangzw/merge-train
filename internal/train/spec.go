@@ -252,7 +252,6 @@ var (
 			rateLimited(),
 		},
 		speedhttp.Public(),
-		trainTool(true, false, true),
 	)
 
 	trainReportOperation = speedhttp.NewOperation[ReportRequest, ReportResponse](

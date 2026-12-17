@@ -1969,34 +1969,6 @@
         ],
         "type": "object"
       }
-    },
-    {
-      "name": "train.watch",
-      "title": "Stream target events as server-sent events",
-      "description": "Opens a text/event-stream response that first sends a ready frame and then pushes every event committed for the target in order. New or invalid targets matching allowed-targets are registered by reading the remote target head from GitHub; existing valid targets stream from SQLite without GitHub calls. The stream ends on client disconnect, overflow, target removal, or service drain. Returns 400 invalid-request with target and allowed_targets when the target is not allowed, 404 not-found when the target or branch does not exist, 409 conflict with max_targets when the target limit is reached, 502 github-error or auth-error, 503 rate-limited before the stream starts, or 500 for an unexpected internal error.",
-      "method": "GET",
-      "path": "/trains/{target}/watch",
-      "annotations": {
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "readOnlyHint": true
-      },
-      "success_media_types": [
-        "text/event-stream"
-      ],
-      "inputSchema": {
-        "additionalProperties": false,
-        "properties": {
-          "target": {
-            "description": "Target branch name; a slash is written as ~ in the path.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target"
-        ],
-        "type": "object"
-      }
     }
   ]
 }
