@@ -457,9 +457,9 @@ type runtimePaths struct {
 
 ### 停机
 
-1. 第一次 `SIGTERM` 或 `SIGINT` 取消上下文；`serve` 的动作返回，驱动进入 `Stop`。
+1. 第一次 `SIGTERM` 或 `SIGINT` 取消上下文；`serve` 的动作返回，驱动进入 `Stop`。取消的上下文同时是 `train` 服务的上下文，正在执行的 tick 与网络读取在 HTTP 排空之前就已中断。
 2. HTTP 入口先收到 `Stop`：关闭监听器，等在途请求结束，时限为 `http.listeners.loopback.drain-timeout`。排空时限到期仍未结束的请求由系统切断，失败在 `Stop` 阶段报出。
-3. `observe` 收到 `Stop`，随后 `train` 收到 `Stop` 停止轮询、actor 与 watcher；之后 db 模块停止接受新的查询。该顺序由宿主按明确的停机顺序声明，不依赖模块的构造顺序。
+3. `observe` 收到 `Stop`，随后 `train` 收到 `Stop`：`train` 先中断正在执行的 tick 并等它结束，再停止 actor 与 watcher；之后 db 模块停止接受新的查询。该顺序由宿主按明确的停机顺序声明，不依赖模块的构造顺序。
 4. 全部 `Stop` 返回后进入 `Close`：db 模块关闭连接池，log 模块刷新缓冲并关闭文件，其余模块释放资源。
 5. 驱动返回后删除 `runtime.json`，释放 `daemon.lock`。释放锁放在最后，避免另一个实例在旧进程尚未关闭数据库时启动。
 6. 第二次信号直接退出，退出码 130。内核释放文件锁，日志缓冲可能丢失，`runtime.json` 可能残留。

@@ -440,7 +440,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 ## 并发与事务边界
 
 - `Client` 的方法允许多个 goroutine 并发调用。所有 target actor 共享一个底层客户端、一个连接池、一个 ETag 缓存、一个限流门与一个全局预算；每个 target 视图持有自己的 tick 计数。
-- 每个 target actor 在自己的 tick 内串行调用；不同 target 的 actor 并行。共享结构的读写由互斥锁与原子量保护，临界区只覆盖状态读取与更新，不覆盖 HTTP 往返。
+- 同一 target 的 tick 内串行调用；提交、动作执行器与 tick 可能同时调用。共享结构的读写由互斥锁与原子量保护，临界区只覆盖状态读取与更新，不覆盖 HTTP 往返。
 - 连接池：`MaxIdleConns` 64、`MaxIdleConnsPerHost` 32、`IdleConnTimeout` 90 秒、`TLSHandshakeTimeout` 10 秒、`ResponseHeaderTimeout` 15 秒。单次请求上限 20 秒，且不超过调用方 ctx 的截止时间。
 - 请求预算由全局令牌桶与每 tick 计数共同约束。全局令牌桶按主配额的 80% 补充，保留量取配额的 10% 与 200 中的较大者；每个 target 视图另有每个 tick 开始时重置的计数，上限 64，分页计入。请求按用途分档：落地 ref 更新、删除分支、取消 run 与关闭 check request 最高，创建 check request 与重跑次之，判定读（check-run、commit status、workflow run、job、required checks、compare）再次，发现读（runner 与 hosted 在跑 job）最低。保留量以下拒绝可选读取，返回 `rate-limited` 且不发送请求。
 - `InProgressJobs` 与 `Runners` 是仓库级发现读，由项目轮询器每个 `poll_interval` 取一次并缓存，所有 target 共用，不计入单个 target 的 64 次 tick 预算。`InProgressJobs` 按 `status=queued` 与 `status=in_progress` 分别分页列出 workflow run，再逐个 run 读取 job 并统计 queued 与 in_progress 数；单次最多读取 200 个 run，超过返回 `github-error` 并沿用上次缓存值。
