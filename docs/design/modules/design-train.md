@@ -253,7 +253,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 1. 写入 `segments` 行，`kind=segment`，状态 `accepted`，`accepted_at` 取当前时间。
 2. 更新 `targets.next_base` 为 `head`。
 3. 追加 `segment_accepted` 事件，payload 带 `segment_id`、`kind`、`branch`、`base`、`head`、`tag`、`requested_by`。
-4. 唤醒 target actor，按资源与顺序判断能否启动检查。operation 不等待检查启动。
+4. 事务提交之后，在该 target 的 actor 上排一次资源调度，规则与“一个 tick”的第 8 步相同，不读 GitHub，operation 不等它。没有启动的合并段由下一次 tick 调度。这次调度只使用已记录的 target 状态与容量快照，不执行“一个 tick”的第 1、2、7 步；外部改动、分支变化或断枝在 tick 观察到之前，合并段可能先启动一次检查。
 
 urgent 模式：
 
@@ -261,7 +261,7 @@ urgent 模式：
 2. 写入 `segments` 行，`kind=urgent`，状态 `accepted`，`accepted_at` 取当前时间。
 3. 更新 `targets.next_base` 为 `head`，因为插入点之后的合并段都已取消，urgent 合并段成为最后一个未落地合并段。
 4. 追加 `segment_accepted` 事件，payload 带 `segment_id`、`kind=urgent`、`branch`、`base`、`head`、`tag`、`requested_by`、`reason`、`voided_segments`。
-5. 唤醒 target actor。urgent 合并段可以立即进入检查，落地仍按 `segment_id` 顺序等待前面的合并段。
+5. 事务提交之后，在该 target 的 actor 上排一次资源调度，规则与“一个 tick”的第 8 步相同，不读 GitHub，operation 不等它。urgent 合并段可以立即进入检查，落地仍按 `segment_id` 顺序等待前面的合并段；没有启动的合并段由下一次 tick 调度。这次调度同样只使用已记录的 target 状态与容量快照，不执行“一个 tick”的第 1、2、7 步；外部改动或分支变化在 tick 观察到之前，urgent 合并段可能先启动一次检查。
 
 成功应答：
 
@@ -910,7 +910,7 @@ target actor 收到 tick 后按固定顺序执行：
 5. 处理失败动作：`failed` 合并段等待调用方选择 retry、accept 或 cancel；超过 `failure-timeout` 时按上文的作废清理作废该段与所有后续合并段，每段 `reason=timeout`，下一基点回退。
 6. 落地队首的 `passed` 合并段。target 暂停时不落地；确认所有 id 更小且未作废的合并段都已落地，且 target head 等于合并段 base 后，先写入或沿用 `land` 意图并写 `unknown_at`，再在推送时限内以 `force=false` 更新 ref。结果为未知时意图保持 pending，本轮不报错；确定失败时按“落地”一节的规则写入结果。成功后写 `landed`，清理资源，更新 `next_base` 与 `last_landed_head`；若 target 处于断枝，同时把 `fix_segment_id` 设为该合并段 id。
 7. 检查 target head 自身的 completed checks。失败时直接进入断枝，写入 `targets.broken_at`、`broken_head` 与失败详情，清除 `fix_segment_id`，暂停接收，追加 `target_breakage_opened` 事件；只有 target head 已从 `broken_head` 前进（期间有一次合并段落地）且新 head 的 required checks 全部完成并通过时关闭断枝，`fixed_by` 取最近落地段 `fix_segment_id` 与该 target head，追加 `target_breakage_closed` 事件并清除 `broken_head` 与 `fix_segment_id`。
-8. 调度检查：把待启动的 `accepted` 合并段提交给资源仲裁者；target 暂停时全部等待，target 断枝时只有 `kind=urgent` 的合并段参与准入，普通合并段等待断枝恢复。仲裁者按项目级容量与预约放行，被放行的段启动检查并改为 `checking`，未被放行的段保持 `accepted` 并记录资源阻塞。
+8. 调度检查：把待启动的 `accepted` 合并段提交给资源仲裁者；target 暂停时全部等待，target 断枝时只有 `kind=urgent` 的合并段参与准入，普通合并段等待断枝恢复。仲裁者按项目级容量与预约放行，被放行的段启动检查并改为 `checking`，未被放行的段保持 `accepted` 并记录资源阻塞。接收合并段之后单独执行这一步；恢复 target、接受合并段和取消合并段之后不执行。单独执行时只使用已记录的 target 状态与容量快照，不执行第 1、2、7 步；外部改动、分支变化或断枝在 tick 观察到之前，合并段可能先启动一次检查；断枝打开后，已在检查的普通合并段仍继续检查与落地。
 9. 提交事务，追加事件，刷新观测快照。
 10. 轮末清理：不属于第一个未落地且 `passed` 的合并段的 pending `land` 意图，段已 `landed` 的记 `done`，其余记 `failed`、`error_kind=segment-ended`；无法解析的意图同样记 `failed`、`segment-ended`。作废合并段时已在同一个事务里结束该段的 `land` 意图。
 
