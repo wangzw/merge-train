@@ -1168,8 +1168,8 @@ func TestEventsStoreRetentionBoundsAndAfter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("eventBounds integ: %v", err)
 	}
-	if oldestInteg != 5 || latestInteg != 7 {
-		t.Errorf("integ bounds = %d/%d, want 5/7", oldestInteg, latestInteg)
+	if oldestInteg != 0 || latestInteg != 7 {
+		t.Errorf("integ bounds = %d/%d, want 0/7", oldestInteg, latestInteg)
 	}
 	oldestEmpty, latestEmpty, err := st.eventBounds(db, "acme/app", "empty")
 	if err != nil {
@@ -1199,8 +1199,8 @@ func TestEventsStoreRetentionBoundsAndAfter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("eventBounds integ after main cleanup: %v", err)
 	}
-	if oldestInteg != 5 || latestInteg != 7 {
-		t.Errorf("integ bounds after main cleanup = %d/%d, want 5/7", oldestInteg, latestInteg)
+	if oldestInteg != 0 || latestInteg != 7 {
+		t.Errorf("integ bounds after main cleanup = %d/%d, want 0/7", oldestInteg, latestInteg)
 	}
 
 	if err := st.deleteEventsForTarget(db, "acme/app", "main"); err != nil {

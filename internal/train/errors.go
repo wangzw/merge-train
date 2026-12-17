@@ -70,7 +70,7 @@ func newCursorExpiredProblem(oldestSupported, latest int64) *problem.Error {
 		http.StatusGone,
 		errorCodeCursorExpired,
 		"cursor expired",
-		"the requested cursor is older than the retained events",
+		"events after the requested cursor have been cleaned up",
 		problem.Extensions{
 			"oldest_supported_cursor": oldestSupported,
 			"latest_cursor":           latest,

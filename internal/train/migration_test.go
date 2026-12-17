@@ -183,6 +183,7 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 		}{
 			{Module: ModuleName, File: "0001_init.sql"},
 			{Module: ModuleName, File: "0002_check_runs_segment.sql"},
+			{Module: ModuleName, File: "0003_targets_cleaned_event_id.sql"},
 		}
 		if !reflect.DeepEqual(records, wantRecords) {
 			t.Errorf("applied migration records = %+v, want %+v", records, wantRecords)
@@ -192,7 +193,7 @@ func TestMigrationCreatesTablesConstraintsAndIndexes(t *testing.T) {
 	wantColumns := map[string][]string{
 		"targets": {
 			"repo", "target", "target_head", "next_base", "last_landed_head", "last_cursor",
-			"observed_at", "invalid_at", "broken_at", "broken_head", "broken_detail",
+			"cleaned_event_id", "observed_at", "invalid_at", "broken_at", "broken_head", "broken_detail",
 			"broken_last_passed", "fix_segment_id", "paused", "paused_since", "paused_reason", "updated",
 		},
 		"segments": {
@@ -413,5 +414,124 @@ func TestMigration0002BackfillsCheckRunsSegment(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("check runs after segment delete = %d, want 0", remaining)
+	}
+}
+
+// TestMigration0003BackfillsCleanedEventID checks upgrading a 0002 database initializes each target conservatively from its retained events or last cursor.
+func TestMigration0003BackfillsCleanedEventID(t *testing.T) {
+	dsn := filepath.Join(t.TempDir(), "upgrade.db") + "?_pragma=foreign_keys(1)"
+	db, err := gorm.Open(sqlite.Dialector(dsn), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("opening upgrade database: %v", err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatalf("reaching upgrade pool: %v", err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+
+	resource := migrationsResource()
+	apply := func(name string) {
+		t.Helper()
+		raw, err := fs.ReadFile(resource.FS, "sqlite/"+name)
+		if err != nil {
+			t.Fatalf("reading migration %s: %v", name, err)
+		}
+		for _, statement := range strings.Split(string(raw), ";") {
+			statement = strings.TrimSpace(statement)
+			if statement == "" {
+				continue
+			}
+			if err := db.Exec(statement).Error; err != nil {
+				t.Fatalf("applying %s statement %q: %v", name, statement, err)
+			}
+		}
+	}
+	apply("0001_init.sql")
+	apply("0002_check_runs_segment.sql")
+
+	updated := "2026-12-14T09:00:00Z"
+	for _, row := range []struct {
+		target     string
+		lastCursor int64
+	}{
+		{target: "prior-clean", lastCursor: 9},
+		{target: "with-events", lastCursor: 7},
+		{target: "empty", lastCursor: 11},
+	} {
+		if err := db.Exec(`INSERT INTO targets (repo, target, last_cursor, updated) VALUES ('acme/app', ?, ?, ?)`,
+			row.target, row.lastCursor, updated).Error; err != nil {
+			t.Fatalf("inserting target %s: %v", row.target, err)
+		}
+	}
+	insertEvents := func(target string, count int) {
+		t.Helper()
+		for i := 0; i < count; i++ {
+			if err := db.Exec(`INSERT INTO events (repo, target, at, type, payload) VALUES ('acme/app', ?, ?, 'target_paused', '{}')`,
+				target, updated).Error; err != nil {
+				t.Fatalf("inserting event for %s: %v", target, err)
+			}
+		}
+	}
+	insertEvents("prior-clean", 5)
+	if err := db.Exec("DELETE FROM events WHERE repo = 'acme/app' AND target = 'prior-clean'").Error; err != nil {
+		t.Fatalf("cleaning prior-clean events: %v", err)
+	}
+	insertEvents("with-events", 2)
+	insertEvents("prior-clean", 2)
+	insertEvents("empty", 2)
+	if err := db.Exec("DELETE FROM events WHERE repo = 'acme/app' AND target = 'empty'").Error; err != nil {
+		t.Fatalf("cleaning empty-target events: %v", err)
+	}
+
+	apply("0003_targets_cleaned_event_id.sql")
+
+	columns := map[string]migrationTestColumn{}
+	for _, column := range migrationTestColumns(t, db, "targets") {
+		columns[column.Name] = column
+	}
+	cleanedColumn, ok := columns["cleaned_event_id"]
+	if !ok {
+		t.Fatal("targets.cleaned_event_id is missing after migration 0003")
+	}
+	if cleanedColumn.NotNull != 1 {
+		t.Errorf("targets.cleaned_event_id NotNull = %d, want 1", cleanedColumn.NotNull)
+	}
+
+	got := map[string]int64{}
+	rows, err := db.Raw("SELECT target, cleaned_event_id FROM targets WHERE target IN ('prior-clean', 'with-events', 'empty')").Rows()
+	if err != nil {
+		t.Fatalf("reading migrated cleaned_event_id values: %v", err)
+	}
+	for rows.Next() {
+		var target string
+		var cleaned int64
+		if err := rows.Scan(&target, &cleaned); err != nil {
+			_ = rows.Close()
+			t.Fatalf("scanning migrated cleaned_event_id: %v", err)
+		}
+		got[target] = cleaned
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatalf("closing migrated target rows: %v", err)
+	}
+	want := map[string]int64{
+		"prior-clean": 7,
+		"with-events": 5,
+		"empty":       11,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("migrated cleaned_event_id = %v, want %v", got, want)
+	}
+
+	if err := db.Exec(`INSERT INTO targets (repo, target, last_cursor, updated) VALUES ('acme/app', 'fresh', 0, ?)`, updated).Error; err != nil {
+		t.Fatalf("inserting target after migration: %v", err)
+	}
+	var fresh int64
+	if err := db.Raw("SELECT cleaned_event_id FROM targets WHERE target = 'fresh'").Row().Scan(&fresh); err != nil {
+		t.Fatalf("reading fresh target cleaned_event_id: %v", err)
+	}
+	if fresh != 0 {
+		t.Errorf("fresh target cleaned_event_id = %d, want 0", fresh)
 	}
 }

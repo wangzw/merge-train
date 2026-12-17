@@ -1049,7 +1049,7 @@ func TestHostLifecycleSetupTemplateAndPorts(t *testing.T) {
 		hostLifecycleRequireSQLiteIntegrity(t, dbPath)
 		hostLifecycleRequireTrainTables(t, dbPath)
 		records := hostLifecycleSQLiteMigrationRecords(t, dbPath)
-		for _, want := range []string{"train:0001_init.sql", "train:0002_check_runs_segment.sql"} {
+		for _, want := range []string{"train:0001_init.sql", "train:0002_check_runs_segment.sql", "train:0003_targets_cleaned_event_id.sql"} {
 			found := false
 			for _, got := range records {
 				if got == want {

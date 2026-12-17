@@ -1037,6 +1037,89 @@ func TestObserveChangesContract(t *testing.T) {
 			t.Errorf("boundary page events = %v, want cursors 3 and 4", events)
 		}
 	})
+
+	t.Run("second target first event is not cursor-expired", func(t *testing.T) {
+		h := observeTestStart(t,
+			testkit.WithConfigOverride("train.allowed-targets", []any{"main", "integ/*"}),
+			testkit.WithConfigOverride("train.poll-interval", "24h"),
+		)
+		observeTestRegisterTarget(t, h, "main")
+		observeTestPauseTarget(t, h, "main", "old pause")
+		observeTestResumeTarget(t, h, "main", "old resume")
+
+		wt := h.Repo().Worktree("observe-second-target")
+		base := wt.Commit("integ/release-1", map[string]string{"integ.txt": "1\n"})
+		wt.Push("integ/release-1")
+		secondStatus := observeTestRegisterTarget(t, h, "integ~release-1")
+		if got := observeTestInt(t, secondStatus, "cursor"); got != 0 {
+			t.Fatalf("second target status cursor = %d, want 0", got)
+		}
+
+		branch := "train/integ/release-1/seg"
+		head := wt.Commit(branch, map[string]string{"seg.txt": "1\n"})
+		wt.Push(branch)
+		submitted := observeTestSubmit(t, h, "integ/release-1", branch, head, base, "", "")
+		latest := observeTestInt(t, submitted, "cursor")
+		if latest != 3 {
+			t.Fatalf("second target submit cursor = %d, want 3", latest)
+		}
+
+		response := observeTestObserveGet(t, h, "/api/v1/observe/trains/"+observeTestObserveTarget("integ/release-1")+"/changes?cursor=0", nil)
+		observeTestRequireStatus(t, response, http.StatusOK)
+		page := observeTestDecode(t, response.body)
+		events := observeTestArray(t, page, "events")
+		if len(events) != 1 || observeTestInt(t, observeTestArrayObject(t, events, 0), "cursor") != latest {
+			t.Errorf("second target changes events = %v, want one event at cursor %d", events, latest)
+		}
+		if observeTestInt(t, page, "cursor") != 0 || observeTestInt(t, page, "next_cursor") != latest || observeTestField(t, page, "has_more") != false {
+			t.Errorf("second target changes page = %v, want next cursor %d", page, latest)
+		}
+	})
+
+	t.Run("cleanup gap before next event is not cursor-expired", func(t *testing.T) {
+		retention := 30 * 24 * time.Hour
+		h := observeTestStart(t,
+			testkit.WithConfigOverride("train.allowed-targets", []any{"main", "integ/*"}),
+			testkit.WithConfigOverride("train.poll-interval", "24h"),
+			testkit.WithConfigOverride("train.cleanup-interval", time.Minute),
+			testkit.WithConfigOverride("train.history-retention", retention),
+			testkit.WithConfigOverride("train.event-retention", retention),
+		)
+		observeTestRegisterTarget(t, h, "main")
+		wt := h.Repo().Worktree("observe-cleanup-gap")
+		wt.Commit("integ/release-1", map[string]string{"integ.txt": "1\n"})
+		wt.Push("integ/release-1")
+		observeTestRegisterTarget(t, h, "integ~release-1")
+
+		observeTestPauseTarget(t, h, "main", "old main pause")
+		observeTestResumeTarget(t, h, "main", "old main resume")
+		observeTestPauseTarget(t, h, "integ~release-1", "old integ pause")
+		observeTestResumeTarget(t, h, "integ~release-1", "old integ resume")
+
+		h.Clock().Advance(retention + 24*time.Hour)
+		observeTestPauseTarget(t, h, "main", "new main pause")
+		h.WaitCleanup()
+
+		response := observeTestObserveGet(t, h, "/api/v1/observe/trains/main/changes?cursor=2", nil)
+		observeTestRequireStatus(t, response, http.StatusOK)
+		page := observeTestDecode(t, response.body)
+		events := observeTestArray(t, page, "events")
+		if len(events) != 1 || observeTestInt(t, observeTestArrayObject(t, events, 0), "cursor") != 5 {
+			t.Errorf("post-cleanup changes events = %v, want one event at cursor 5", events)
+		}
+		if observeTestInt(t, page, "next_cursor") != 5 || observeTestField(t, page, "has_more") != false {
+			t.Errorf("post-cleanup changes page = %v, want next cursor 5", page)
+		}
+
+		expired := observeTestObserveGet(t, h, "/api/v1/observe/trains/main/changes?cursor=1", nil)
+		body := observeTestRequireProblem(t, expired, http.StatusGone, "urn:merge-train:cursor-expired")
+		if got := observeTestInt(t, body, "oldest_supported_cursor"); got != 2 {
+			t.Errorf("oldest_supported_cursor = %d, want 2", got)
+		}
+		if got := observeTestInt(t, body, "latest_cursor"); got != 5 {
+			t.Errorf("latest_cursor = %d, want 5", got)
+		}
+	})
 }
 
 func observeTestParseTime(t *testing.T, value any) time.Time {

@@ -615,8 +615,8 @@ type ConflictErrorBody struct {
 // CursorExpiredErrorBody is the 410 problem of train.events.
 type CursorExpiredErrorBody struct {
 	ErrorBody
-	// OldestSupportedCursor is the oldest cursor the retained events support.
-	OldestSupportedCursor int64 `json:"oldest_supported_cursor,omitempty" description:"Oldest cursor the retained events support."`
+	// OldestSupportedCursor is the smallest cursor that will not expire.
+	OldestSupportedCursor int64 `json:"oldest_supported_cursor,omitempty" description:"Smallest cursor that will not expire."`
 	// LatestCursor is the current latest cursor of the target.
 	LatestCursor int64 `json:"latest_cursor,omitempty" description:"Current latest cursor of the target."`
 }

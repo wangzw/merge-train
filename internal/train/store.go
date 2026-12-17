@@ -433,15 +433,51 @@ func (s *store) appendEvents(db *gorm.DB, repo, target string, drafts []EventDra
 }
 
 func (s *store) deleteEventsThrough(db *gorm.DB, repo, target string, maxID int64) error {
-	return s.handle(db).Table("events").
-		Where("repo = ? AND target = ? AND id <= ?", repo, target, maxID).
-		Delete(&eventRow{}).Error
+	return s.handle(db).Transaction(func(tx *gorm.DB) error {
+		var maximum sql.NullInt64
+		if err := tx.Table("events").
+			Select("MAX(id)").
+			Where("repo = ? AND target = ? AND id <= ?", repo, target, maxID).
+			Row().Scan(&maximum); err != nil {
+			return err
+		}
+		if !maximum.Valid {
+			return nil
+		}
+		if err := tx.Table("events").
+			Where("repo = ? AND target = ? AND id <= ?", repo, target, maxID).
+			Delete(&eventRow{}).Error; err != nil {
+			return err
+		}
+		return recordCleanedEvents(tx, repo, target, maximum.Int64)
+	})
 }
 
 func (s *store) deleteEventsForTarget(db *gorm.DB, repo, target string) error {
-	return s.handle(db).Table("events").
+	return s.handle(db).Transaction(func(tx *gorm.DB) error {
+		var maximum sql.NullInt64
+		if err := tx.Table("events").
+			Select("MAX(id)").
+			Where("repo = ? AND target = ?", repo, target).
+			Row().Scan(&maximum); err != nil {
+			return err
+		}
+		if !maximum.Valid {
+			return nil
+		}
+		if err := tx.Table("events").
+			Where("repo = ? AND target = ?", repo, target).
+			Delete(&eventRow{}).Error; err != nil {
+			return err
+		}
+		return recordCleanedEvents(tx, repo, target, maximum.Int64)
+	})
+}
+
+func recordCleanedEvents(tx *gorm.DB, repo, target string, maxDeletedID int64) error {
+	return tx.Table("targets").
 		Where("repo = ? AND target = ?", repo, target).
-		Delete(&eventRow{}).Error
+		UpdateColumn("cleaned_event_id", gorm.Expr("MAX(cleaned_event_id, ?)", maxDeletedID)).Error
 }
 
 func (s *store) eventsAfter(db *gorm.DB, repo, target string, after, until int64, limit int) ([]Event, error) {
@@ -470,23 +506,12 @@ func (s *store) eventsAfter(db *gorm.DB, repo, target string, after, until int64
 }
 
 func (s *store) eventBounds(db *gorm.DB, repo, target string) (oldestSupported, latest int64, err error) {
-	handle := s.handle(db)
-	row, ok, err := s.targetByKey(handle, repo, target)
+	row, ok, err := s.targetByKey(s.handle(db), repo, target)
 	if err != nil {
 		return 0, 0, err
 	}
-	if ok {
-		latest = row.LastCursor
+	if !ok {
+		return 0, 0, nil
 	}
-	var minimum sql.NullInt64
-	if err := handle.Table("events").
-		Select("MIN(id)").
-		Where("repo = ? AND target = ?", repo, target).
-		Row().Scan(&minimum); err != nil {
-		return 0, 0, err
-	}
-	if !minimum.Valid {
-		return latest, latest, nil
-	}
-	return minimum.Int64 - 1, latest, nil
+	return row.CleanedEventID, row.LastCursor, nil
 }

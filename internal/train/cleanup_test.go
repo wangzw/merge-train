@@ -442,8 +442,10 @@ func TestCleanupRetentionRemovesExpiredHistory(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("loading main target after cleanup: found=%v err=%v", found, err)
 	}
-	if !reflect.DeepEqual(mainAfter, mainBefore) {
-		t.Errorf("main target changed during cleanup: before=%+v after=%+v", mainBefore, mainAfter)
+	wantMain := mainBefore
+	wantMain.CleanedEventID = justExpiredEventID
+	if !reflect.DeepEqual(mainAfter, wantMain) {
+		t.Errorf("main target changed during cleanup: before=%+v after=%+v want cleaned=%d", mainBefore, mainAfter, justExpiredEventID)
 	}
 	integAfter, found, err := env.svc.store.targetByKey(env.db, repo, "integ")
 	if err != nil || !found {
@@ -510,6 +512,9 @@ func TestCleanupBatchesAtMost1000(t *testing.T) {
 	}
 	if row.LastCursor != 2502 {
 		t.Errorf("last_cursor after batch cleanup = %d, want 2502", row.LastCursor)
+	}
+	if row.CleanedEventID != lastEventID {
+		t.Errorf("cleaned_event_id after batch cleanup = %d, want %d", row.CleanedEventID, lastEventID)
 	}
 }
 
@@ -600,8 +605,148 @@ func TestCleanupFailureRetriesNextCycle(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("loading target after retry: found=%v err=%v", found, err)
 	}
-	if !reflect.DeepEqual(targetAfterRetry, targetBefore) {
-		t.Errorf("target changed after retry cleanup: before=%+v after=%+v", targetBefore, targetAfterRetry)
+	wantAfterRetry := targetBefore
+	wantAfterRetry.CleanedEventID = expiredEvents[0].ID
+	if !reflect.DeepEqual(targetAfterRetry, wantAfterRetry) {
+		t.Errorf("target changed after retry cleanup: before=%+v after=%+v want cleaned=%d", targetBefore, targetAfterRetry, expiredEvents[0].ID)
+	}
+}
+
+// TestCleanupEventDeletionAndCleanedPositionRollBackTogether checks deleting events and updating cleaned_event_id commit or roll back as one transaction.
+func TestCleanupEventDeletionAndCleanedPositionRollBackTogether(t *testing.T) {
+	env := newCleanupTestEnv(t, func(cfg *Config) {
+		cfg.HistoryRetention = 30 * 24 * time.Hour
+		cfg.EventRetention = 30 * 24 * time.Hour
+		cfg.CleanupInterval = time.Hour
+	})
+	repo := env.svc.repoKey()
+	storeTestSeedTarget(t, env.db, env.svc.store, repo, "main")
+	old := env.clk.Now().Add(-31 * 24 * time.Hour)
+	expiredEvents, _ := storeTestAppend(t, env.db, env.svc.store, repo, "main",
+		cleanupEventDraft(old, "expired-1"),
+		cleanupEventDraft(old.Add(time.Minute), "expired-2"),
+	)
+	if len(expiredEvents) != 2 {
+		t.Fatalf("seeded events = %d, want 2", len(expiredEvents))
+	}
+	targetBefore, found, err := env.svc.store.targetByKey(env.db, repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading target before cleanup: found=%v err=%v", found, err)
+	}
+	if err := env.db.Exec("CREATE TRIGGER cleanup_block_cleaned_event BEFORE UPDATE OF cleaned_event_id ON targets BEGIN SELECT RAISE(ABORT, 'injected cleaned update failure'); END").Error; err != nil {
+		t.Fatalf("creating cleaned_event_id trigger: %v", err)
+	}
+
+	loop := newCleanupLoop(env.svc)
+	if _, err := loop.runRound(context.Background()); err == nil {
+		t.Fatal("runRound succeeded while cleaned_event_id update was blocked")
+	}
+	for _, event := range expiredEvents {
+		cleanupRequireCount(t, env.db, "events", "id = ?", 1, event.ID)
+	}
+	targetAfterFailure, found, err := env.svc.store.targetByKey(env.db, repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading target after failed cleanup: found=%v err=%v", found, err)
+	}
+	if !reflect.DeepEqual(targetAfterFailure, targetBefore) {
+		t.Errorf("target changed after failed cleanup: before=%+v after=%+v", targetBefore, targetAfterFailure)
+	}
+
+	if err := env.db.Exec("DROP TRIGGER cleanup_block_cleaned_event").Error; err != nil {
+		t.Fatalf("dropping cleaned_event_id trigger: %v", err)
+	}
+	stats, err := loop.runRound(context.Background())
+	if err != nil {
+		t.Fatalf("runRound after dropping trigger: %v", err)
+	}
+	if stats.events != 2 {
+		t.Errorf("cleanup deleted %d events, want 2", stats.events)
+	}
+	cleanupRequireCount(t, env.db, "events", "", 0)
+	targetAfterRetry, found, err := env.svc.store.targetByKey(env.db, repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading target after retry cleanup: found=%v err=%v", found, err)
+	}
+	if targetAfterRetry.CleanedEventID != expiredEvents[1].ID {
+		t.Errorf("cleaned_event_id after retry = %d, want %d", targetAfterRetry.CleanedEventID, expiredEvents[1].ID)
+	}
+}
+
+// TestCleanupEventDeletionAndCleanedPositionMonotonic checks a later cleanup of a lower event id never lowers cleaned_event_id.
+func TestCleanupEventDeletionAndCleanedPositionMonotonic(t *testing.T) {
+	env := newCleanupTestEnv(t, func(cfg *Config) {
+		cfg.HistoryRetention = 30 * 24 * time.Hour
+		cfg.EventRetention = 30 * 24 * time.Hour
+		cfg.CleanupInterval = time.Hour
+	})
+	repo := env.svc.repoKey()
+	storeTestSeedTarget(t, env.db, env.svc.store, repo, "main")
+	now := env.clk.Now()
+	old := now.Add(-31 * 24 * time.Hour)
+	seeded, cursor := storeTestAppend(t, env.db, env.svc.store, repo, "main",
+		cleanupEventDraft(old, "old-1"),
+		cleanupEventDraft(old.Add(time.Minute), "old-2"),
+		cleanupEventDraft(now.Add(-time.Hour), "recent-3"),
+		cleanupEventDraft(old.Add(3*time.Minute), "old-4"),
+		cleanupEventDraft(old.Add(4*time.Minute), "old-5"),
+	)
+	if len(seeded) != 5 || seeded[0].ID != 1 || seeded[4].ID != 5 || cursor != 5 {
+		t.Fatalf("seeded events = %+v cursor=%d, want ids 1..5 cursor 5", seeded, cursor)
+	}
+
+	loop := newCleanupLoop(env.svc)
+	stats, err := loop.runRound(context.Background())
+	if err != nil {
+		t.Fatalf("first runRound: %v", err)
+	}
+	if stats.events != 4 {
+		t.Errorf("first cleanup deleted %d events, want 4", stats.events)
+	}
+	for _, id := range []int64{1, 2, 4, 5} {
+		cleanupRequireCount(t, env.db, "events", "id = ?", 0, id)
+	}
+	cleanupRequireCount(t, env.db, "events", "id = ?", 1, seeded[2].ID)
+	row, found, err := env.svc.store.targetByKey(env.db, repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading target after first cleanup: found=%v err=%v", found, err)
+	}
+	if row.CleanedEventID != 5 {
+		t.Fatalf("cleaned_event_id after first cleanup = %d, want 5", row.CleanedEventID)
+	}
+
+	env.clk.Advance(30 * 24 * time.Hour)
+	stats, err = loop.runRound(context.Background())
+	if err != nil {
+		t.Fatalf("second runRound: %v", err)
+	}
+	if stats.events != 1 {
+		t.Errorf("second cleanup deleted %d events, want 1", stats.events)
+	}
+	cleanupRequireCount(t, env.db, "events", "", 0)
+	row, found, err = env.svc.store.targetByKey(env.db, repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading target after second cleanup: found=%v err=%v", found, err)
+	}
+	if row.CleanedEventID != 5 {
+		t.Errorf("cleaned_event_id after lower id cleanup = %d, want 5", row.CleanedEventID)
+	}
+	_, err = env.svc.Events(context.Background(), EventsRequest{
+		Target: "main",
+		Since:  strconv.FormatInt(seeded[2].ID, 10),
+	})
+	code, status, ext := problemCode(t, err)
+	if code != "urn:merge-train:cursor-expired" || status != 410 {
+		t.Fatalf("since %d error = %s status %d, want cursor-expired 410", seeded[2].ID, code, status)
+	}
+	if ext["oldest_supported_cursor"] != int64(5) || ext["latest_cursor"] != int64(5) {
+		t.Errorf("since %d extensions = %v, want oldest 5 latest 5", seeded[2].ID, ext)
+	}
+	empty, err := env.svc.Events(context.Background(), EventsRequest{Target: "main", Since: "5"})
+	if err != nil {
+		t.Fatalf("Events at cursor 5: %v", err)
+	}
+	if len(empty.Events) != 0 || empty.NextCursor != 5 || empty.HasMore {
+		t.Errorf("Events at cursor 5 = %+v, want empty at 5", empty)
 	}
 }
 
@@ -775,6 +920,140 @@ func TestCursorExpiredAfterCleanup(t *testing.T) {
 	afterDelete, afterDeleteCursor := storeTestAppend(t, env.db, env.svc.store, repo, "main", cleanupEventDraft(env.clk.Now(), "post-delete"))
 	if afterDeleteCursor != 6 || len(afterDelete) != 1 || afterDelete[0].ID != 6 {
 		t.Errorf("event after full deletion = %+v cursor=%d, want id 6", afterDelete, afterDeleteCursor)
+	}
+}
+
+// TestCleanupGapBeforeNextEventNotCursorExpired checks cleanup keeps reading from the caller's last position when another target's events created an id gap.
+func TestCleanupGapBeforeNextEventNotCursorExpired(t *testing.T) {
+	env := newCleanupTestEnv(t, func(cfg *Config) {
+		cfg.HistoryRetention = 30 * 24 * time.Hour
+		cfg.EventRetention = 30 * 24 * time.Hour
+		cfg.CleanupInterval = time.Hour
+	})
+	repo := env.svc.repoKey()
+	storeTestSeedTarget(t, env.db, env.svc.store, repo, "main")
+	storeTestSeedTarget(t, env.db, env.svc.store, repo, "integ")
+
+	oldAt := env.clk.Now().Add(-2 * time.Hour)
+	mainOld, _ := storeTestAppend(t, env.db, env.svc.store, repo, "main",
+		cleanupEventDraft(oldAt, "old-main-1"),
+		cleanupEventDraft(oldAt.Add(time.Minute), "old-main-2"),
+	)
+	integDrafts := make([]EventDraft, 8)
+	for i := range integDrafts {
+		integDrafts[i] = cleanupEventDraft(oldAt.Add(time.Duration(i+2)*time.Minute), fmt.Sprintf("old-integ-%d", i+1))
+	}
+	integOld, _ := storeTestAppend(t, env.db, env.svc.store, repo, "integ", integDrafts...)
+	if len(mainOld) != 2 || mainOld[0].ID != 1 || mainOld[1].ID != 2 ||
+		len(integOld) != 8 || integOld[0].ID != 3 || integOld[7].ID != 10 {
+		t.Fatalf("seeded old events = main %+v, integ %+v, want ids 1,2 and 3..10", mainOld, integOld)
+	}
+
+	env.clk.Advance(31 * 24 * time.Hour)
+	now := env.clk.Now()
+	mainNew, mainNewCursor := storeTestAppend(t, env.db, env.svc.store, repo, "main", cleanupEventDraft(now, "new-main"))
+	if len(mainNew) != 1 || mainNew[0].ID != 11 || mainNewCursor != 11 {
+		t.Fatalf("new main event = %+v cursor=%d, want id 11", mainNew, mainNewCursor)
+	}
+
+	loop := newCleanupLoop(env.svc)
+	stats, err := loop.runRound(context.Background())
+	if err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if stats.events != 10 {
+		t.Errorf("cleanup deleted %d events, want 10", stats.events)
+	}
+
+	page, err := env.svc.Events(context.Background(), EventsRequest{Target: "main", Since: "2"})
+	if err != nil {
+		t.Fatalf("Events at last read cursor 2: %v", err)
+	}
+	if got, want := eventsIDs(page.Events), []int64{11}; !reflect.DeepEqual(got, want) {
+		t.Errorf("events since 2 = %v, want %v", got, want)
+	}
+	if page.NextCursor != 11 || page.HasMore {
+		t.Errorf("since 2 next_cursor=%d has_more=%v, want 11 false", page.NextCursor, page.HasMore)
+	}
+
+	_, err = env.svc.Events(context.Background(), EventsRequest{Target: "main", Since: "0"})
+	code, status, ext := problemCode(t, err)
+	if code != "urn:merge-train:cursor-expired" || status != 410 {
+		t.Fatalf("since 0 error = %s status %d, want cursor-expired 410", code, status)
+	}
+	if ext["oldest_supported_cursor"] != int64(2) || ext["latest_cursor"] != int64(11) {
+		t.Errorf("since 0 extensions = %v, want oldest 2 latest 11", ext)
+	}
+
+	for target, want := range map[string]int64{"main": 2, "integ": 10} {
+		var cleaned int64
+		if err := env.db.Raw("SELECT cleaned_event_id FROM targets WHERE repo = ? AND target = ?", repo, target).
+			Row().Scan(&cleaned); err != nil {
+			t.Fatalf("reading cleaned_event_id for %s: %v", target, err)
+		}
+		if cleaned != want {
+			t.Errorf("cleaned_event_id for %s = %d, want %d", target, cleaned, want)
+		}
+	}
+}
+
+// TestCleanupEventsUpdatesCleanedAcrossBatchesAndTargets checks each cleanup batch advances the cleaned position for every affected repo and target.
+func TestCleanupEventsUpdatesCleanedAcrossBatchesAndTargets(t *testing.T) {
+	env := newCleanupTestEnv(t, func(cfg *Config) {
+		cfg.HistoryRetention = 30 * 24 * time.Hour
+		cfg.EventRetention = 30 * 24 * time.Hour
+		cfg.CleanupInterval = time.Hour
+	})
+	repo := env.svc.repoKey()
+	type targetKey struct {
+		repo   string
+		target string
+	}
+	keys := []targetKey{
+		{repo: repo, target: "main"},
+		{repo: repo, target: "integ"},
+		{repo: "other/app", target: "main"},
+	}
+	for _, key := range keys {
+		storeTestSeedTarget(t, env.db, env.svc.store, key.repo, key.target)
+	}
+
+	oldAt := env.clk.Now().Add(-2 * time.Hour)
+	lastDeleted := make(map[targetKey]int64, len(keys))
+	nextID := int64(0)
+	for _, key := range keys {
+		const count = 335
+		drafts := make([]EventDraft, count)
+		for i := range drafts {
+			drafts[i] = cleanupEventDraft(oldAt.Add(time.Duration(i)*time.Second), fmt.Sprintf("%s-%s-%d", key.repo, key.target, i+1))
+		}
+		nextID += count
+		lastDeleted[key] = nextID
+		_, cursor := storeTestAppend(t, env.db, env.svc.store, key.repo, key.target, drafts...)
+		if cursor != nextID {
+			t.Fatalf("cursor for %s/%s = %d, want %d", key.repo, key.target, cursor, nextID)
+		}
+	}
+
+	env.clk.Advance(31 * 24 * time.Hour)
+	loop := newCleanupLoop(env.svc)
+	stats, err := loop.runRound(context.Background())
+	if err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if stats.events != 1005 || stats.batches != 2 {
+		t.Errorf("cleanup stats = events %d batches %d, want 1005 events in 2 batches", stats.events, stats.batches)
+	}
+	cleanupRequireCount(t, env.db, "events", "", 0)
+	for _, key := range keys {
+		var cleaned int64
+		if err := env.db.Raw("SELECT cleaned_event_id FROM targets WHERE repo = ? AND target = ?", key.repo, key.target).
+			Row().Scan(&cleaned); err != nil {
+			t.Fatalf("reading cleaned_event_id for %s/%s: %v", key.repo, key.target, err)
+		}
+		if cleaned != lastDeleted[key] {
+			t.Errorf("cleaned_event_id for %s/%s = %d, want %d", key.repo, key.target, cleaned, lastDeleted[key])
+		}
 	}
 }
 

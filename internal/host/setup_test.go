@@ -500,7 +500,7 @@ func TestSetupNewProjectCreatesLayoutConfigDatabaseFingerprintAndMCP(t *testing.
 			applied[record.File] = true
 		}
 	}
-	for _, file := range []string{"0001_init.sql", "0002_check_runs_segment.sql"} {
+	for _, file := range []string{"0001_init.sql", "0002_check_runs_segment.sql", "0003_targets_cleaned_event_id.sql"} {
 		if !applied[file] {
 			t.Errorf("db_migrations = %+v, missing train file %q", records, file)
 		}

@@ -231,7 +231,7 @@
             "type": "integer"
           },
           "oldest_supported_cursor": {
-            "description": "Oldest cursor the retained events support.",
+            "description": "Smallest cursor that will not expire.",
             "format": "int64",
             "type": "integer"
           },
@@ -2107,7 +2107,7 @@
     },
     "/trains/{target}/events": {
       "get": {
-        "description": "Reads events after since in ascending id order, optionally long-polling up to wait seconds and stopping at until or the current latest cursor. The page is bounded by limit and a 512 KiB encoded byte budget and reports next_cursor and has_more. It reads only SQLite and performs no GitHub call. Returns 400 invalid-request with target and allowed_targets for a disallowed target or latest_cursor for an out-of-range since, 404 not-found when the target is not registered or is invalid, and 410 cursor-expired with oldest_supported_cursor and latest_cursor when since is before retained events, or 500 for an unexpected internal error.",
+        "description": "Reads events after since in ascending id order, optionally long-polling up to wait seconds and stopping at until or the current latest cursor. The page is bounded by limit and a 512 KiB encoded byte budget and reports next_cursor and has_more. It reads only SQLite and performs no GitHub call. Returns 400 invalid-request with target and allowed_targets for a disallowed target or latest_cursor for an out-of-range since, 404 not-found when the target is not registered or is invalid, and 410 cursor-expired with oldest_supported_cursor and latest_cursor when events after since have been cleaned up, or 500 for an unexpected internal error.",
         "operationId": "train.events",
         "parameters": [
           {
@@ -2191,7 +2191,7 @@
                 }
               }
             },
-            "description": "The requested since cursor is older than retained events"
+            "description": "Events after the requested since cursor have been cleaned up"
           },
           "500": {
             "content": {

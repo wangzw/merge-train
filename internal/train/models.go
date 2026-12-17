@@ -9,6 +9,7 @@ type targetRow struct {
 	NextBase         string     `gorm:"column:next_base"`
 	LastLandedHead   string     `gorm:"column:last_landed_head"`
 	LastCursor       int64      `gorm:"column:last_cursor"`
+	CleanedEventID   int64      `gorm:"column:cleaned_event_id"`
 	ObservedAt       *time.Time `gorm:"column:observed_at"`
 	InvalidAt        *time.Time `gorm:"column:invalid_at"`
 	BrokenAt         *time.Time `gorm:"column:broken_at"`

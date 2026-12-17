@@ -655,7 +655,7 @@
             ]
           },
           "oldest_supported_cursor": {
-            "description": "The oldest event cursor still retained",
+            "description": "Smallest event cursor that will not expire",
             "type": [
               "null",
               "integer"
@@ -1604,7 +1604,7 @@
                 }
               }
             },
-            "description": "The event cursor is earlier than the retained event range"
+            "description": "Events after the requested event cursor have been cleaned up"
           },
           "500": {
             "content": {

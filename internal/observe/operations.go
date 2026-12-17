@@ -81,7 +81,7 @@ type unsupportedAcceptProblem struct {
 
 type cursorExpiredProblem struct {
 	speedhttp.ProblemDocument
-	OldestSupportedCursor *int64 `json:"oldest_supported_cursor" nullable:"true" description:"The oldest event cursor still retained"`
+	OldestSupportedCursor *int64 `json:"oldest_supported_cursor" nullable:"true" description:"Smallest event cursor that will not expire"`
 	LatestCursor          *int64 `json:"latest_cursor" nullable:"true" description:"The target's latest event cursor"`
 }
 
@@ -186,7 +186,7 @@ func observeNotAcceptableResponse() speedhttp.Response {
 func observeCursorExpiredResponse() speedhttp.Response {
 	return observeErrorResponse(
 		http.StatusGone,
-		"The event cursor is earlier than the retained event range",
+		"Events after the requested event cursor have been cleaned up",
 		cursorExpiredProblem{},
 		problem.ProblemTypePrefix+observeCursorExpiredType,
 	)

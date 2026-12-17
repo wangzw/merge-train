@@ -1347,6 +1347,70 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 }
 
+// TestIntegrationEventsCursorForNewTarget checks a target whose first event follows another target's events is readable from cursor zero.
+func TestIntegrationEventsCursorForNewTarget(t *testing.T) {
+	fixture := newSubmitGitFixture(t)
+	head := fixture.CommitBranch(fixture.base, "train/integ/release-1/1", "seg")
+	project := fixture.CloneProject()
+	gh := newFakeGitHub()
+	gh.setBranch("main", fixture.base)
+	gh.setBranch("integ/release-1", fixture.base)
+	gh.setBranch("train/integ/release-1/1", head)
+	cfg := supportTestConfig()
+	cfg.PollInterval = time.Hour
+	h := newIntegrationHarness(t, cfg, gh, newTestClock(supportTestTime), project)
+
+	repo := h.svc.repoKey()
+	for i := 0; i < 3; i++ {
+		at := supportTestTime.Add(time.Duration(i) * time.Second)
+		storeTestAppend(t, h.db, h.svc.store, repo, "main", EventDraft{
+			Type: "target_paused",
+			At:   at,
+			Payload: TargetPausedPayload{
+				Target:        "main",
+				SchemaVersion: storeEventSchemaVersion,
+				Since:         at,
+				Reason:        "seed",
+				RequestedBy:   "ops",
+			},
+		})
+	}
+
+	statusHTTP := h.get(t, "/api/v1/trains/integ~release-1/status")
+	statusHTTP.expectStatus(t, http.StatusOK)
+	var statusOut StatusResponse
+	statusHTTP.decodeJSON(t, &statusOut)
+	if statusOut.Cursor != 0 {
+		t.Fatalf("new target cursor = %d, want 0", statusOut.Cursor)
+	}
+
+	submitHTTP := h.postJSON(t, "/api/v1/trains/submit", SubmitRequest{
+		Target:      "integ/release-1",
+		Branch:      "train/integ/release-1/1",
+		Head:        head,
+		Base:        fixture.base,
+		RequestedBy: "dev",
+	})
+	submitHTTP.expectStatus(t, http.StatusOK)
+	var submitOut SubmitResponse
+	submitHTTP.decodeJSON(t, &submitOut)
+	if submitOut.Cursor != 4 {
+		t.Fatalf("second target submit cursor = %d, want 4", submitOut.Cursor)
+	}
+
+	eventsHTTP := h.get(t, "/api/v1/trains/integ~release-1/events?since=0")
+	eventsHTTP.expectStatus(t, http.StatusOK)
+	var page EventsResponse
+	eventsHTTP.decodeJSON(t, &page)
+	if len(page.Events) != 1 || page.Events[0].ID != 4 || page.Events[0].Type != "segment_accepted" ||
+		page.Events[0].Target != "integ/release-1" {
+		t.Errorf("second target events = %+v, want segment_accepted id 4", page.Events)
+	}
+	if page.NextCursor != 4 || page.HasMore {
+		t.Errorf("second target next_cursor=%d has_more=%v, want 4 false", page.NextCursor, page.HasMore)
+	}
+}
+
 // TestIntegrationTildeTargetDecoding checks that target path parameters restore
 // ~ to / at every handler entry.
 func TestIntegrationTildeTargetDecoding(t *testing.T) {

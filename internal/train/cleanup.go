@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -248,7 +249,17 @@ func (l *cleanupLoop) runRound(ctx context.Context) (cleanupStats, error) {
 	}
 
 	for _, step := range steps {
-		deleted, batches, maxBatch, err := l.deleteInBatches(ctx, step.table, step.where, step.args...)
+		var (
+			deleted  int64
+			batches  int
+			maxBatch int
+			err      error
+		)
+		if step.table == "events" {
+			deleted, batches, maxBatch, err = l.deleteEventsInBatches(ctx, step.where, step.args...)
+		} else {
+			deleted, batches, maxBatch, err = l.deleteInBatches(ctx, step.table, step.where, step.args...)
+		}
 		if err != nil {
 			return stats, fmt.Errorf("delete expired %s: %w", step.table, err)
 		}
@@ -300,6 +311,87 @@ func (l *cleanupLoop) deleteInBatches(ctx context.Context, table, where string, 
 			maxBatch = len(ids)
 		}
 		if len(ids) < cleanupBatchSize {
+			return deleted, batches, maxBatch, nil
+		}
+	}
+}
+
+type cleanupEventRef struct {
+	ID     int64  `gorm:"column:id"`
+	Repo   string `gorm:"column:repo"`
+	Target string `gorm:"column:target"`
+}
+
+type cleanupTargetKey struct {
+	repo   string
+	target string
+}
+
+func (l *cleanupLoop) deleteEventsInBatches(ctx context.Context, where string, args ...any) (int64, int, int, error) {
+	var deleted int64
+	var batches int
+	var maxBatch int
+	for {
+		if err := ctx.Err(); err != nil {
+			return deleted, batches, maxBatch, err
+		}
+		var rows []cleanupEventRef
+		err := l.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Table("events").
+				Select("id, repo, target").
+				Where(where, args...).
+				Order("id ASC").
+				Limit(cleanupBatchSize).
+				Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				return nil
+			}
+			ids := make([]int64, 0, len(rows))
+			maxima := make(map[cleanupTargetKey]int64)
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+				key := cleanupTargetKey{repo: row.Repo, target: row.Target}
+				if row.ID > maxima[key] {
+					maxima[key] = row.ID
+				}
+			}
+			if err := tx.Exec("DELETE FROM events WHERE id IN ?", ids).Error; err != nil {
+				return err
+			}
+			keys := make([]cleanupTargetKey, 0, len(maxima))
+			for key := range maxima {
+				keys = append(keys, key)
+			}
+			sort.Slice(keys, func(i, j int) bool {
+				if keys[i].repo != keys[j].repo {
+					return keys[i].repo < keys[j].repo
+				}
+				return keys[i].target < keys[j].target
+			})
+			for _, key := range keys {
+				if err := tx.Exec(
+					"UPDATE targets SET cleaned_event_id = MAX(cleaned_event_id, ?) WHERE repo = ? AND target = ?",
+					maxima[key], key.repo, key.target,
+				).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return deleted, batches, maxBatch, err
+		}
+		if len(rows) == 0 {
+			return deleted, batches, maxBatch, nil
+		}
+		deleted += int64(len(rows))
+		batches++
+		if len(rows) > maxBatch {
+			maxBatch = len(rows)
+		}
+		if len(rows) < cleanupBatchSize {
 			return deleted, batches, maxBatch, nil
 		}
 	}

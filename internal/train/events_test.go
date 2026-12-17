@@ -587,6 +587,86 @@ func TestEventsCursorExpired(t *testing.T) {
 	}
 }
 
+// TestEventsCleanedCursorPreservedAcrossTargetInvalidation checks invalidating and restoring a target keeps its cleaned event position.
+func TestEventsCleanedCursorPreservedAcrossTargetInvalidation(t *testing.T) {
+	env := newEventsTestEnv(t, nil)
+	storeTestSeedTarget(t, env.db, env.svc.store, env.repo, "other")
+
+	mainOld, _ := storeTestAppend(t, env.db, env.svc.store, env.repo, "main",
+		eventsDraft(env.now, "main-1"),
+		eventsDraft(env.now.Add(time.Second), "main-2"),
+	)
+	otherDrafts := make([]EventDraft, 3)
+	for i := range otherDrafts {
+		otherDrafts[i] = eventsDraft(env.now.Add(time.Duration(i+2)*time.Second), fmt.Sprintf("other-%d", i+1))
+	}
+	otherEvents, _ := storeTestAppend(t, env.db, env.svc.store, env.repo, "other", otherDrafts...)
+	mainNew, _ := storeTestAppend(t, env.db, env.svc.store, env.repo, "main",
+		eventsDraft(env.now.Add(5*time.Second), "main-3"))
+	if len(mainOld) != 2 || mainOld[1].ID != 2 || len(otherEvents) != 3 || otherEvents[2].ID != 5 ||
+		len(mainNew) != 1 || mainNew[0].ID != 6 {
+		t.Fatalf("seeded events = main old %+v, other %+v, main new %+v, want ids 1,2 / 3,4,5 / 6",
+			mainOld, otherEvents, mainNew)
+	}
+	supportDeleteEventsThrough(t, env.db, env.svc.store, env.repo, "main", mainOld[1].ID)
+
+	env.gh.removeBranch("main")
+	if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+		t.Fatalf("TickNow marking target missing: %v", err)
+	}
+	invalidRow, found, err := env.svc.store.targetByKey(env.db, env.repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading invalid target: found=%v err=%v", found, err)
+	}
+	if invalidRow.InvalidAt == nil || invalidRow.CleanedEventID != mainOld[1].ID {
+		t.Errorf("invalid target row = %+v, want invalid_at set and cleaned_event_id %d", invalidRow, mainOld[1].ID)
+	}
+	_, err = env.svc.Events(context.Background(), EventsRequest{Target: "main", Since: "2"})
+	if code, status, _ := problemCode(t, err); code != "urn:merge-train:not-found" || status != 404 {
+		t.Fatalf("Events for invalid target error = %s status %d, want not-found 404", code, status)
+	}
+
+	env.gh.setBranch("main", "restored-head")
+	restored, err := env.svc.Sync(context.Background(), SyncRequest{Target: "main"})
+	if err != nil {
+		t.Fatalf("Sync restoring target: %v", err)
+	}
+	restoredRow, found, err := env.svc.store.targetByKey(env.db, env.repo, "main")
+	if err != nil || !found {
+		t.Fatalf("loading restored target: found=%v err=%v", found, err)
+	}
+	if restoredRow.InvalidAt != nil || restoredRow.CleanedEventID != mainOld[1].ID {
+		t.Errorf("restored target row = %+v, want invalid_at nil and cleaned_event_id %d", restoredRow, mainOld[1].ID)
+	}
+	if restored.Cursor != restoredRow.LastCursor {
+		t.Errorf("Sync cursor = %d, want %d", restored.Cursor, restoredRow.LastCursor)
+	}
+
+	page, err := env.svc.Events(context.Background(), EventsRequest{Target: "main", Since: "2"})
+	if err != nil {
+		t.Fatalf("Events at cursor 2 after restore: %v", err)
+	}
+	if len(page.Events) != 2 || page.Events[0].ID != mainNew[0].ID || page.Events[1].Type != "target_missing" {
+		t.Errorf("events since 2 after restore = %+v, want event %d then target_missing", page.Events, mainNew[0].ID)
+	}
+	if page.NextCursor != restoredRow.LastCursor || page.HasMore {
+		t.Errorf("after restore next_cursor=%d has_more=%v, want %d false", page.NextCursor, page.HasMore, restoredRow.LastCursor)
+	}
+	for _, since := range []int64{0, 1} {
+		_, err = env.svc.Events(context.Background(), EventsRequest{
+			Target: "main",
+			Since:  strconv.FormatInt(since, 10),
+		})
+		code, status, ext := problemCode(t, err)
+		if code != "urn:merge-train:cursor-expired" || status != 410 {
+			t.Fatalf("since %d error = %s status %d, want cursor-expired 410", since, code, status)
+		}
+		if ext["oldest_supported_cursor"] != int64(2) || ext["latest_cursor"] != restoredRow.LastCursor {
+			t.Errorf("since %d extensions = %v, want oldest 2 latest %d", since, ext, restoredRow.LastCursor)
+		}
+	}
+}
+
 // TestEventsWaitTimeoutAndMeter checks that long polling ends on the injected timeout and records the wait duration.
 func TestEventsWaitTimeoutAndMeter(t *testing.T) {
 	env := newEventsTestEnv(t, nil)
