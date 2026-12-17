@@ -626,6 +626,74 @@ func TestSubmitBranchValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("head mismatch carries branch_in_flight for open segment", func(t *testing.T) {
+		gh := newFakeGitHub()
+		svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, "")
+		submitRegisterTarget(t, svc, gh, "main", targetHead)
+		open := segmentRow{
+			Repo: svc.repoKey(), Target: "main", Branch: "train/main/seg",
+			Kind: "segment", Base: targetHead, Head: requestedHead, State: "accepted",
+			RequestedBy: "dev", AcceptedAt: supportTestTime,
+		}
+		if err := svc.store.insertSegment(db, &open); err != nil {
+			t.Fatalf("seeding open segment: %v", err)
+		}
+		gh.setBranch("train/main/seg", actualHead)
+		_, err := svc.Submit(context.Background(), SubmitRequest{
+			Target: "main", Branch: "train/main/seg", Head: requestedHead, Base: targetHead, RequestedBy: "dev",
+		})
+		perr := submitCheckProblem(t, err, 409, "conflict")
+		if got := submitExtString(t, perr.Ext, "actual_head"); got != actualHead {
+			t.Errorf("actual_head = %q, want %q", got, actualHead)
+		}
+		if got := submitExtInt64(t, perr.Ext, "branch_in_flight"); got != open.ID {
+			t.Errorf("branch_in_flight = %d, want %d", got, open.ID)
+		}
+	})
+
+	t.Run("missing branch carries branch_in_flight for open segment", func(t *testing.T) {
+		gh := newFakeGitHub()
+		svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, "")
+		submitRegisterTarget(t, svc, gh, "main", targetHead)
+		open := segmentRow{
+			Repo: svc.repoKey(), Target: "main", Branch: "train/main/missing",
+			Kind: "segment", Base: targetHead, Head: requestedHead, State: "accepted",
+			RequestedBy: "dev", AcceptedAt: supportTestTime,
+		}
+		if err := svc.store.insertSegment(db, &open); err != nil {
+			t.Fatalf("seeding open segment: %v", err)
+		}
+		_, err := svc.Submit(context.Background(), SubmitRequest{
+			Target: "main", Branch: "train/main/missing", Head: requestedHead, Base: targetHead, RequestedBy: "dev",
+		})
+		perr := submitCheckProblem(t, err, 404, "not-found")
+		if got := submitExtInt64(t, perr.Ext, "branch_in_flight"); got != open.ID {
+			t.Errorf("branch_in_flight = %d, want %d", got, open.ID)
+		}
+	})
+
+	t.Run("prefix rejection carries branch_in_flight for open segment", func(t *testing.T) {
+		gh := newFakeGitHub()
+		svc, db, _ := newSubmitTestEnv(t, supportTestConfig(), gh, "")
+		submitRegisterTarget(t, svc, gh, "main", targetHead)
+		open := segmentRow{
+			Repo: svc.repoKey(), Target: "main", Branch: "feature/whatever",
+			Kind: "segment", Base: targetHead, Head: requestedHead, State: "accepted",
+			RequestedBy: "dev", AcceptedAt: supportTestTime,
+		}
+		if err := svc.store.insertSegment(db, &open); err != nil {
+			t.Fatalf("seeding open segment: %v", err)
+		}
+		gh.setBranch("feature/whatever", requestedHead)
+		_, err := svc.Submit(context.Background(), SubmitRequest{
+			Target: "main", Branch: "feature/whatever", Head: requestedHead, Base: targetHead, RequestedBy: "dev",
+		})
+		perr := submitCheckProblem(t, err, 400, "invalid-request")
+		if got := submitExtInt64(t, perr.Ext, "branch_in_flight"); got != open.ID {
+			t.Errorf("branch_in_flight = %d, want %d", got, open.ID)
+		}
+	})
+
 	prefixCases := []struct {
 		name   string
 		branch string

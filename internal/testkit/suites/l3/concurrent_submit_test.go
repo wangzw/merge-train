@@ -388,6 +388,10 @@ func TestConcurrentSubmitStaleBaseLinearAndBranchInvariants(t *testing.T) {
 		if got := doc["actual_head"]; got != head2 {
 			t.Fatalf("actual_head = %v, want %s", got, head2)
 		}
+		firstID := before.Segments[0].SegmentID
+		if got := concurrentIntField(t, doc, "branch_in_flight"); got != firstID {
+			t.Fatalf("head mismatch branch_in_flight = %d, want %d", got, firstID)
+		}
 		afterHeadMismatch := api.status("main")
 		if afterHeadMismatch.Cursor != before.Cursor || len(afterHeadMismatch.Segments) != 1 {
 			t.Fatalf("status changed after head mismatch: before=%+v after=%+v", before, afterHeadMismatch)
@@ -404,7 +408,6 @@ func TestConcurrentSubmitStaleBaseLinearAndBranchInvariants(t *testing.T) {
 		if doc["title"] != "branch is already in flight" || doc["detail"] != "branch already has an open segment" {
 			t.Fatalf("branch in flight problem = %v, want branch in flight conflict", doc)
 		}
-		firstID := before.Segments[0].SegmentID
 		if got := concurrentIntField(t, doc, "branch_in_flight"); got != firstID {
 			t.Fatalf("branch_in_flight = %d, want %d", got, firstID)
 		}

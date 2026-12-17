@@ -112,20 +112,24 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		return SubmitResponse{}, newStoreProblem(s, "loading submit facts", err)
 	}
 	if !facts.Found {
-		return SubmitResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
+		return SubmitResponse{}, addSubmitBranchInFlight(newNotFoundProblem("target not found", "target is not registered or is invalid"), facts)
 	}
 	if branchErr != nil {
 		if perr := submitTimeLimitProblem(ctx, s, branchErr); perr != nil {
 			return SubmitResponse{}, perr
 		}
-		return SubmitResponse{}, submitBranchHeadProblem(s, branchErr, "branch not found", "segment branch does not exist")
+		return SubmitResponse{}, addSubmitBranchInFlight(submitBranchHeadProblem(s, branchErr, "branch not found", "segment branch does not exist"), facts)
 	}
 	if actualHead != req.Head {
-		ext := submitConflictFields(mode, facts.Target, facts.Open, problem.Extensions{"actual_head": actualHead})
+		fields := problem.Extensions{"actual_head": actualHead}
+		if facts.SameBranch != nil {
+			fields["branch_in_flight"] = facts.SameBranch.ID
+		}
+		ext := submitConflictFields(mode, facts.Target, facts.Open, fields)
 		return SubmitResponse{}, newConflictProblem("head mismatch", "submitted head does not match the remote branch head", ext)
 	}
 	if !strings.HasPrefix(req.Branch, "train/"+req.Target+"/") || req.Branch == req.Target {
-		return SubmitResponse{}, newInvalidRequestProblem("branch must start with train/<target>/ and must not be the target", nil)
+		return SubmitResponse{}, newInvalidRequestProblem("branch must start with train/<target>/ and must not be the target", submitBranchInFlightFields(facts))
 	}
 	plan, perr := decideSubmit(facts.Target, facts.Open, facts.SameBranch, facts.Undecided, req, mode, s.cfg.TrainCapacity)
 	if perr != nil {
@@ -584,6 +588,26 @@ func submitInsertPoints(target targetRow, open []segmentRow) []string {
 		points = append(points, seg.Head)
 	}
 	return points
+}
+
+func submitBranchInFlightFields(facts submitFacts) problem.Extensions {
+	if facts.SameBranch == nil {
+		return nil
+	}
+	return problem.Extensions{"branch_in_flight": facts.SameBranch.ID}
+}
+
+func addSubmitBranchInFlight(perr *problem.Error, facts submitFacts) *problem.Error {
+	if perr == nil || facts.SameBranch == nil {
+		return perr
+	}
+	ext := make(problem.Extensions, len(perr.Ext)+1)
+	for key, value := range perr.Ext {
+		ext[key] = value
+	}
+	ext["branch_in_flight"] = facts.SameBranch.ID
+	perr.Ext = ext
+	return perr
 }
 
 func submitConflictFields(mode string, target targetRow, open []segmentRow, fields problem.Extensions) problem.Extensions {
