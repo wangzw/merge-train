@@ -508,7 +508,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 `GET /api/v1/trains/{target}/report?since=<时间>&limit=<条数>`。`since` 为 RFC3339 时间；省略时取当前时间减 30 天；早于 30 天前或晚于当前时间返回 `invalid-request`。`limit` 默认 200、最大 1000，限制 `landed`、`voided`、`breakages` 每个列表返回的最近条目数；应答的 `has_more` 对象分别标记各列表是否被截断，聚合指标仍按完整窗口计算。返回已结束合并段的历史与指标，应答是 JSON，不提供 Markdown 渲染。
 
-字段包括 `target`、`from`、`to`、`landed`、`voided`、`checks`、`rates`、`breakages`、`retries`、`urgent_inserts`、`performance` 与 `has_more`。`landed` 每项含 `segment_id`、`base`、`head`、`landed_at`、`duration_seconds`，`base..head` 是落地提交范围；`voided` 每项含 `segment_id`、`reason`（枚举）、`reason_detail`（自由文本）、`voided_at`；`breakages` 每项含 `since`、`failing`，已关闭时含 `closed_at`。
+字段包括 `target`、`from`、`to`、`landed`、`voided`、`checks`、`rates`、`breakages`、`retries`、`urgent_inserts`、`performance` 与 `has_more`。`landed` 每项含 `segment_id`、`tag`、`base`、`head`、`landed_at`、`duration_seconds`，`base..head` 是落地提交范围；`voided` 每项含 `segment_id`、`tag`、`reason`（枚举）、`reason_detail`（自由文本）、`voided_at`；`breakages` 每项含 `since`、`failing`，已关闭时含 `closed_at`。`tag` 取提交时传给 `train.submit` 的 `tag` 原值，不截断也不转换，长度不设上限，很长的 `tag` 会让应答变大；MCP 调用超过 `mcp.max-result-bytes` 时，用 `limit` 或 `since` 缩小范围。提交时未提供 `tag`，或已作废的合并段记录已按 `train.history-retention` 清理时，`tag` 为空字符串，字段不省略，也不返回 `null`；记录已清理只在保留期边界上出现：`train.history-retention` 最短 30 天，与报告窗口相同。已作废的合并段记录缺失时，该作废条目仍照常返回。
 
 统计口径：`checks.runs` 是窗口内结束的检查运行数；`checks.passed` 与 `checks.failed` 按首次判定结果计数；`checks.median_run_seconds` 是这些运行 `ended_at - started_at` 的中位数。`landed[].duration_seconds = landed_at - accepted_at`，向下取整到秒。`rates.first_pass = first_pass_numerator / first_pass_denominator`，其中分母是窗口内已落地的合并段数，分子是其中第一次检查运行即通过、未发生 retry 或 accept 的合并段数；没有已落地段时两个字段为 0，`first_pass` 省略。`rates.median_time_to_land_seconds` 是已落地 `duration_seconds` 的中位数，偶数取中间两值平均并向下取整。`retries` 是窗口内 `train.retry` 操作接受的次数，按 `segment_retry_requested` 事件计数；一次操作重跑多个 run 仍计一次。`urgent_inserts` 是窗口内 `kind=urgent` 合并段的接收数，按 `segment_accepted` 事件计数。计数与直方图按事件发生时间或检查完成时间落在 `[from, to]` 统计。
 
@@ -527,6 +527,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
   "landed": [
     {
       "segment_id": 41,
+      "tag": "issue-61",
       "base": "8da2e6120975e75b0934c9b8b9c9fb6efcbcfb2a",
       "head": "4b1d0e9c2a7f63e815d40c9b7a2e1f0d3c5b6a78",
       "landed_at": "2026-12-14T09:40:02Z",
@@ -536,6 +537,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
   "voided": [
     {
       "segment_id": 42,
+      "tag": "issue-66",
       "reason": "cancelled",
       "reason_detail": "cancelled by caller",
       "voided_at": "2026-12-14T09:45:00Z"

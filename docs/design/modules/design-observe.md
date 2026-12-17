@@ -246,8 +246,8 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `target` | string | target 分支名 |
-| `landed` | array | 每项含 `segment_id`、`base`、`head`、`landed_at`、`duration_seconds` |
-| `voided` | array | 每项含 `segment_id`、`reason`、`reason_detail`、`voided_at` |
+| `landed` | array | 每项含 `segment_id`、`tag`、`base`、`head`、`landed_at`、`duration_seconds` |
+| `voided` | array | 每项含 `segment_id`、`tag`、`reason`、`reason_detail`、`voided_at` |
 | `checks` | object | `runs`、`passed`、`failed`、`median_run_seconds` |
 | `rates` | object | `first_pass`、`first_pass_numerator`、`first_pass_denominator`、`median_time_to_land_seconds` |
 | `breakages` | array | 每项含 `since`、`failing`；已关闭时含 `closed_at` |
@@ -255,6 +255,8 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | `urgent_inserts` | integer | 窗口内 `kind=urgent` 合并段的接收数 |
 | `performance` | object | `histograms` 与 `jobs`，原样复制 `train.report`；`jobs` 按 required check 名称分组 |
 | `has_more` | object | 各列表是否因 train.report 的 limit 截断，原样复制 |
+
+`landed`、`voided` 的 `tag` 由 `train.report` 原样转来，没有时为空字符串；取值见 [train 模块](design-train.md)的 `train.report` 一节。
 
 `ReportTotals`：
 
