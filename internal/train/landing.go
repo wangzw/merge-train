@@ -111,13 +111,6 @@ func stageLanding(ctx context.Context, s *Service, arb *arbiter, act *actionExec
 	if head != seg.Base {
 		return nil
 	}
-	conflicted, err := hasConflictLandFailure(s, s.db, repo, a.target, seg.ID, seg.Head)
-	if err != nil {
-		return err
-	}
-	if conflicted {
-		return nil
-	}
 	attemptStart := s.clockNow()
 	attempt, err := ensureLandIntent(ctx, s, act, a, repo, a.target, seg, attemptStart)
 	if err != nil {
@@ -304,30 +297,6 @@ func findPendingLandAction(s *Service, db *gorm.DB, repo, target string, segment
 		}
 	}
 	return nil, nil
-}
-
-func hasConflictLandFailure(s *Service, db *gorm.DB, repo, target string, segmentID int64, head string) (bool, error) {
-	rows, err := listLandActions(s, db, repo, target)
-	if err != nil {
-		return false, err
-	}
-	for i := len(rows) - 1; i >= 0; i-- {
-		row := rows[i]
-		if row.Status != string(actionFailed) {
-			continue
-		}
-		intent, err := decodeActionIntent(row)
-		if err != nil {
-			continue
-		}
-		if !landIntentMatches(intent, segmentID, head) {
-			continue
-		}
-		if storedActionResult(row.Result).ErrorKind == "conflict" {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func landIntentMatches(intent actionIntent, segmentID int64, head string) bool {

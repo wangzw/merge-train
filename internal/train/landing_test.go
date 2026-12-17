@@ -695,7 +695,7 @@ func TestLandingIntentPersistedBeforeRemote(t *testing.T) {
 	}
 }
 
-// TestLandingNonFastForwardConflict checks a 422 conflict leaves the target untouched and does not retry the same intent.
+// TestLandingNonFastForwardConflict checks a 422 conflict leaves the target untouched and writes a new intent on the next tick.
 func TestLandingNonFastForwardConflict(t *testing.T) {
 	env := newLandingTestEnv(t, nil)
 	env.gh.setBranch("main", "base-0")
@@ -739,17 +739,139 @@ func TestLandingNonFastForwardConflict(t *testing.T) {
 	if err := env.svc.TickNow(context.Background(), "main"); err != nil {
 		t.Fatalf("second TickNow: %v", err)
 	}
-	if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
-		t.Errorf("UpdateRef attempts after second tick = %d, want 1 (no retry)", len(attempts))
+	if attempts := env.gh.updateRefAttempts(); len(attempts) != 2 {
+		t.Errorf("UpdateRef attempts after second tick = %d, want 2", len(attempts))
 	}
-	if lands := landingActionsByKind(env.actionRows(t, "main"), "land"); len(lands) != 1 {
-		t.Errorf("land actions after second tick = %+v, want no new intent", lands)
+	lands = landingActionsByKind(env.actionRows(t, "main"), "land")
+	if len(lands) != 2 || lands[1].Status != string(actionFailed) {
+		t.Errorf("land actions after second tick = %+v, want two failed", lands)
 	}
 	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
 		t.Errorf("segment after second tick = state %q ended %v, want passed", got.State, got.Ended)
 	}
 	if events := env.events(t, "main"); len(events) != 0 {
 		t.Errorf("events after second tick = %+v, want none", events)
+	}
+}
+
+// TestLandingConflictRetriesWhenTargetReturnsToBase checks a conflict is retried when the next tick still reads the base as target head.
+func TestLandingConflictRetriesWhenTargetReturnsToBase(t *testing.T) {
+	env := newLandingTestEnv(t, nil)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", nil)
+	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+	var mu sync.Mutex
+	attempts := 0
+	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n == 1 {
+			return &github.Error{Kind: github.Conflict, Status: 422, Message: "Update is not a fast forward", CurrentHead: "remote-head"}
+		}
+		return nil
+	})
+
+	requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+	first := landingActionsByKind(env.actionRows(t, "main"), "land")
+	if len(first) != 1 || first[0].Status != string(actionFailed) {
+		t.Fatalf("land actions after conflict = %+v, want one failed", first)
+	}
+	if res := landingActionResult(t, first[0]); res.ErrorKind != "conflict" || res.ConflictHead != "remote-head" {
+		t.Fatalf("conflict result = %+v, want conflict remote-head", res)
+	}
+	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
+		t.Fatalf("segment after conflict = state %q ended %v, want passed", got.State, got.Ended)
+	}
+
+	requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+	if got := env.loadSegment(t, seg.ID); got.State != "landed" || got.Ended == nil {
+		t.Fatalf("segment after retry = %+v, want landed", got)
+	}
+	if attempts := env.gh.updateRefAttempts(); len(attempts) != 2 {
+		t.Errorf("UpdateRef attempts = %d, want 2", len(attempts))
+	}
+	landedEvents := 0
+	events := env.events(t, "main")
+	for _, event := range events {
+		if event.Type == "segment_landed" {
+			landedEvents++
+		}
+	}
+	if landedEvents != 1 {
+		t.Errorf("segment_landed events = %d, all events = %+v, want exactly one", landedEvents, events)
+	}
+}
+
+// TestLandingConflictWithExternalHeadVoidsInsteadOfRetry checks an external target head on the next tick voids the segment without another push.
+func TestLandingConflictWithExternalHeadVoidsInsteadOfRetry(t *testing.T) {
+	env := newLandingTestEnv(t, nil)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", nil)
+	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+	var mu sync.Mutex
+	attempts := 0
+	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		mu.Lock()
+		attempts++
+		n := attempts
+		mu.Unlock()
+		if n == 1 {
+			return &github.Error{Kind: github.Conflict, Status: 422, Message: "Update is not a fast forward", CurrentHead: "remote-head"}
+		}
+		return nil
+	})
+
+	requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+	env.gh.setBranch("main", "remote-head")
+	requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+
+	if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
+		t.Errorf("UpdateRef attempts = %d, want 1 when target moved externally", len(attempts))
+	}
+	if got := env.loadSegment(t, seg.ID); got.State != "voided" {
+		t.Errorf("segment after external head = %q, want voided", got.State)
+	}
+	var voided *Event
+	events := env.events(t, "main")
+	for i := range events {
+		if events[i].Type == "segment_voided" && events[i].SegmentID == seg.ID {
+			voided = &events[i]
+		}
+	}
+	if voided == nil || voided.Reason != "target_changed" {
+		t.Errorf("segment_voided = %+v, want reason target_changed; events = %+v", voided, events)
+	}
+}
+
+// TestLandingLegacyConflictRecordAtBaseRetries checks an old conflict record does not block pushing when target head equals base.
+func TestLandingLegacyConflictRecordAtBaseRetries(t *testing.T) {
+	env := newLandingTestEnv(t, nil)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", nil)
+	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+	landingSeedLandAction(t, env, seg, string(actionFailed), actionResult{
+		Error:        "Update is not a fast forward",
+		ErrorKind:    "conflict",
+		ConflictHead: "remote-head",
+	})
+
+	requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
+	if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
+		t.Errorf("UpdateRef attempts = %d, want 1", len(attempts))
+	}
+	if got := env.loadSegment(t, seg.ID); got.State != "landed" || got.Ended == nil {
+		t.Errorf("segment after retry = %+v, want landed", got)
+	}
+	landedEvents := 0
+	for _, event := range env.events(t, "main") {
+		if event.Type == "segment_landed" {
+			landedEvents++
+		}
+	}
+	if landedEvents != 1 {
+		t.Errorf("segment_landed events = %d, want 1", landedEvents)
 	}
 }
 

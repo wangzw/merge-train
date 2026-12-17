@@ -369,7 +369,7 @@ func TestRecordPushResultDeterminateFailuresAndRetries(t *testing.T) {
 		})
 	}
 
-	t.Run("conflict with external head blocks later landing", func(t *testing.T) {
+	t.Run("conflict with external head retries on later landing", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		env.gh.setBranch("main", "base-0")
 		env.seedTarget(t, "main", "base-0", nil)
@@ -386,8 +386,11 @@ func TestRecordPushResultDeterminateFailuresAndRetries(t *testing.T) {
 			t.Errorf("result = %+v, want conflict remote-head", res)
 		}
 		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
-		if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
-			t.Errorf("UpdateRef attempts = %d, want 1 (conflict blocks retry)", len(attempts))
+		if attempts := env.gh.updateRefAttempts(); len(attempts) != 2 {
+			t.Errorf("UpdateRef attempts = %d, want 2", len(attempts))
+		}
+		if lands := landActions(t, env); len(lands) != 2 {
+			t.Errorf("land actions = %+v, want two", lands)
 		}
 	})
 }

@@ -720,7 +720,7 @@ func TestActionLandReconcileHeadChecksAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("conflict response records conflict head and blocks retry", func(t *testing.T) {
+	t.Run("conflict response records conflict head and retries later", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
 		env.gh.setBranch("main", "base-0")
 		env.seedTarget(t, "main", "base-0", nil)
@@ -742,8 +742,11 @@ func TestActionLandReconcileHeadChecksAndErrors(t *testing.T) {
 		}
 		env.clk.Advance(time.Hour)
 		requireTickNoError(t, env.svc.TickNow(context.Background(), "main"))
-		if attempts := env.gh.updateRefAttempts(); len(attempts) != 1 {
-			t.Fatalf("UpdateRef attempts after conflict = %+v, want 1", attempts)
+		if attempts := env.gh.updateRefAttempts(); len(attempts) != 2 {
+			t.Fatalf("UpdateRef attempts after conflict = %+v, want 2", attempts)
+		}
+		if lands := landActions(t, env); len(lands) != 2 {
+			t.Fatalf("land actions after second tick = %+v, want two", lands)
 		}
 	})
 
