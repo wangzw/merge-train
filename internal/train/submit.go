@@ -2,6 +2,7 @@ package train
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -63,17 +64,76 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 	if strings.HasPrefix(req.Target, "train/") {
 		return SubmitResponse{}, newInvalidRequestProblem("target must not start with train/", nil)
 	}
-	actor, perr := s.actorFor(ctx, req.Target, targetAutoRegister)
+	if _, perr := s.actorFor(ctx, req.Target, targetAutoRegister); perr != nil {
+		return SubmitResponse{}, perr
+	}
+	if err := ctxErr(ctx); err != nil {
+		return SubmitResponse{}, contextProblem(s, err)
+	}
+	gh := s.githubFor(req.Target)
+	if gh == nil {
+		return SubmitResponse{}, newProblemError(http.StatusBadGateway, errorCodeGitHubError, "GitHub request failed", "GitHub client is not configured", nil, nil)
+	}
+	if _, err := gh.BranchHead(ctx, req.Target); err != nil {
+		return SubmitResponse{}, submitBranchHeadProblem(s, err, "target not found", "target branch does not exist")
+	}
+	actualHead, branchErr := gh.BranchHead(ctx, req.Branch)
+
+	var facts submitFacts
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var loadErr error
+		facts, loadErr = s.loadSubmitFacts(tx, req.Target, req.Branch)
+		return loadErr
+	}, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		if isContextError(err) {
+			return SubmitResponse{}, contextProblem(s, err)
+		}
+		return SubmitResponse{}, newStoreProblem(s, "loading submit facts", err)
+	}
+	if !facts.Found {
+		return SubmitResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
+	}
+	if branchErr != nil {
+		return SubmitResponse{}, submitBranchHeadProblem(s, branchErr, "branch not found", "segment branch does not exist")
+	}
+	if actualHead != req.Head {
+		ext := submitConflictFields(mode, facts.Target, facts.Open, problem.Extensions{"actual_head": actualHead})
+		return SubmitResponse{}, newConflictProblem("head mismatch", "submitted head does not match the remote branch head", ext)
+	}
+	if !strings.HasPrefix(req.Branch, "train/"+req.Target+"/") || req.Branch == req.Target {
+		return SubmitResponse{}, newInvalidRequestProblem("branch must start with train/<target>/ and must not be the target", nil)
+	}
+	plan, perr := decideSubmit(facts.Target, facts.Open, facts.SameBranch, facts.Undecided, req, mode, s.cfg.TrainCapacity)
 	if perr != nil {
 		return SubmitResponse{}, perr
 	}
-	var resp SubmitResponse
-	err := actor.run(ctx, func() error {
-		var runErr error
-		resp, runErr = s.submitInActor(ctx, actor, req, mode)
-		return runErr
-	})
-	if err != nil {
+	if plan.Replay != nil {
+		return submitReplayResponse(facts.Target, facts.Open, *plan.Replay), nil
+	}
+	if err := s.gitRepo().validateLinear(ctx, req.Base, req.Head); err != nil {
+		if isContextError(err) {
+			return SubmitResponse{}, contextProblem(s, err)
+		}
+		ext := submitConflictFields(mode, facts.Target, facts.Open, nil)
+		switch {
+		case errors.Is(err, errNotDescendant):
+			return SubmitResponse{}, newConflictProblem("head is not a linear descendant of base", "base must be an ancestor of head", ext)
+		case errors.Is(err, errMergeCommit):
+			return SubmitResponse{}, newConflictProblem("history contains a merge commit", "base..head must not contain merge commits", ext)
+		default:
+			return SubmitResponse{}, newConflictProblem("linear validation failed", "could not validate linear history", ext)
+		}
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		resp, err := s.submitWriteAttempt(ctx, req, mode)
+		if err == nil {
+			return resp, nil
+		}
+		if errors.Is(err, errActorStopped) {
+			continue
+		}
 		var perr *problem.Error
 		if errors.As(err, &perr) && perr != nil {
 			return SubmitResponse{}, perr
@@ -83,7 +143,7 @@ func (s *Service) Submit(ctx context.Context, in SubmitRequest) (SubmitResponse,
 		}
 		return SubmitResponse{}, newStoreProblem(s, "submitting segment", err)
 	}
-	return resp, nil
+	return SubmitResponse{}, newStoreProblem(s, "submitting segment", errActorStopped)
 }
 
 func submitNormalizeRequest(req *SubmitRequest) (string, *problem.Error) {
@@ -134,70 +194,44 @@ func submitIsSHA(value string) bool {
 	return true
 }
 
-func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitRequest, mode string) (SubmitResponse, error) {
-	if err := ctxErr(ctx); err != nil {
-		return SubmitResponse{}, contextProblem(s, err)
-	}
-	gh := s.githubFor(req.Target)
-	if gh == nil {
-		return SubmitResponse{}, newProblemError(http.StatusBadGateway, errorCodeGitHubError, "GitHub request failed", "GitHub client is not configured", nil, nil)
-	}
-
-	if _, err := gh.BranchHead(ctx, req.Target); err != nil {
-		return SubmitResponse{}, submitBranchHeadProblem(s, err, "target not found", "target branch does not exist")
-	}
-
-	facts, err := s.loadSubmitFacts(s.db, req.Target, req.Branch)
-	if err != nil {
-		return SubmitResponse{}, newStoreProblem(s, "loading submit facts", err)
-	}
-	if !facts.Found {
-		return SubmitResponse{}, newNotFoundProblem("target not found", "target is not registered or is invalid")
-	}
-
-	actualHead, err := gh.BranchHead(ctx, req.Branch)
-	if err != nil {
-		return SubmitResponse{}, submitBranchHeadProblem(s, err, "branch not found", "segment branch does not exist")
-	}
-	if actualHead != req.Head {
-		ext := submitConflictFields(mode, facts.Target, facts.Open, problem.Extensions{"actual_head": actualHead})
-		return SubmitResponse{}, newConflictProblem("head mismatch", "submitted head does not match the remote branch head", ext)
-	}
-
-	if !strings.HasPrefix(req.Branch, "train/"+req.Target+"/") || req.Branch == req.Target {
-		return SubmitResponse{}, newInvalidRequestProblem("branch must start with train/<target>/ and must not be the target", nil)
-	}
-
-	plan, perr := decideSubmit(facts.Target, facts.Open, facts.SameBranch, facts.Undecided, req, mode, s.cfg.TrainCapacity)
+func (s *Service) submitWriteAttempt(ctx context.Context, req SubmitRequest, mode string) (SubmitResponse, error) {
+	actor, perr := s.actorFor(ctx, req.Target, targetExistingOnly)
 	if perr != nil {
 		return SubmitResponse{}, perr
 	}
-	if plan.Replay != nil {
-		return submitReplayResponse(facts.Target, facts.Open, *plan.Replay), nil
-	}
-
-	if err := s.gitRepo().validateLinear(ctx, req.Base, req.Head); err != nil {
-		if isContextError(err) {
-			return SubmitResponse{}, contextProblem(s, err)
+	repo := s.repoKey()
+	var (
+		resp          SubmitResponse
+		replayed      bool
+		inserted      bool
+		latestFacts   submitFacts
+		voidedOutcome voidOutcome
+	)
+	commitFn := func(tx *gorm.DB, b *eventBatch) error {
+		if actor.isStopping() {
+			return errActorStopped
 		}
-		ext := submitConflictFields(mode, facts.Target, facts.Open, nil)
-		switch {
-		case errors.Is(err, errNotDescendant):
-			return SubmitResponse{}, newConflictProblem("head is not a linear descendant of base", "base must be an ancestor of head", ext)
-		case errors.Is(err, errMergeCommit):
-			return SubmitResponse{}, newConflictProblem("history contains a merge commit", "base..head must not contain merge commits", ext)
-		default:
-			return SubmitResponse{}, newConflictProblem("linear validation failed", "could not validate linear history", ext)
+		now := s.clockNow()
+		facts, err := s.loadSubmitFacts(tx, req.Target, req.Branch)
+		if err != nil {
+			return err
 		}
-	}
-
-	var resp SubmitResponse
-	if mode == submitModeNormal {
-		inserted := false
-		result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
-			now := s.clockNow()
+		latestFacts = facts
+		if !facts.Found {
+			return newNotFoundProblem("target not found", "target is not registered or is invalid")
+		}
+		plan, perr := decideSubmit(facts.Target, facts.Open, facts.SameBranch, facts.Undecided, req, mode, s.cfg.TrainCapacity)
+		if perr != nil {
+			return perr
+		}
+		if plan.Replay != nil {
+			resp = submitReplayResponse(facts.Target, facts.Open, *plan.Replay)
+			replayed = true
+			return nil
+		}
+		if mode == submitModeNormal {
 			seg := segmentRow{
-				Repo:        a.repo,
+				Repo:        repo,
 				Target:      req.Target,
 				Branch:      req.Branch,
 				Kind:        "segment",
@@ -209,7 +243,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				AcceptedAt:  now,
 			}
 			if err := s.store.insertSegment(tx, &seg); err != nil {
-				return submitInsertError(tx, a.repo, req.Branch, err)
+				return submitInsertError(tx, repo, req.Branch, err)
 			}
 			inserted = true
 			updated := facts.Target
@@ -242,27 +276,10 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				VoidedSegments: []int64{},
 			}
 			return nil
-		}, func(hookCtx context.Context, _ commitResult) error {
-			if inserted {
-				s.queueSchedule(hookCtx, a, resp.SegmentID)
-			}
-			return nil
-		})
-		if err != nil {
-			return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, facts.Target, facts.Open, req, err)
 		}
-		resp.Cursor = result.Cursor
-		return resp, nil
-	}
-
-	remaining := submitRemainingAfterVoid(facts.Open, plan.VoidFromID)
-	var voidedOutcome voidOutcome
-	inserted := false
-	result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
-		now := s.clockNow()
 		voided := []int64{}
 		if plan.VoidFromID > 0 {
-			outcome, err := voidSegmentsTx(ctx, tx, s.store, a.repo, b, voidRequest{
+			outcome, err := voidSegmentsTx(ctx, tx, s.store, repo, b, voidRequest{
 				Target:        facts.Target,
 				FromID:        plan.VoidFromID,
 				VoidedAt:      now,
@@ -282,7 +299,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			}
 		}
 		seg := segmentRow{
-			Repo:        a.repo,
+			Repo:        repo,
 			Target:      req.Target,
 			Branch:      req.Branch,
 			Kind:        "urgent",
@@ -294,7 +311,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			AcceptedAt:  now,
 		}
 		if err := s.store.insertSegment(tx, &seg); err != nil {
-			return submitInsertError(tx, a.repo, req.Branch, err)
+			return submitInsertError(tx, repo, req.Branch, err)
 		}
 		inserted = true
 		updated := facts.Target
@@ -320,6 +337,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				VoidedSegments: voided,
 			},
 		})
+		remaining := submitRemainingAfterVoid(facts.Open, plan.VoidFromID)
 		updatedOpen := append(append([]segmentRow(nil), remaining...), seg)
 		resp = SubmitResponse{
 			SegmentID:      seg.ID,
@@ -329,15 +347,28 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			VoidedSegments: voided,
 		}
 		return nil
-	}, func(hookCtx context.Context, _ commitResult) error {
-		_ = s.runVoidHooks(hookCtx, req.Target, voidedOutcome)
+	}
+	post := func(hookCtx context.Context, _ commitResult) error {
+		if replayed {
+			return nil
+		}
+		if mode == submitModeUrgent {
+			_ = s.runVoidHooks(hookCtx, req.Target, voidedOutcome)
+		}
 		if inserted {
-			s.queueSchedule(hookCtx, a, resp.SegmentID)
+			s.queueSchedule(hookCtx, actor, resp.SegmentID)
 		}
 		return nil
-	})
+	}
+	result, err := actor.commitWithHooks(ctx, commitFn, post)
 	if err != nil {
-		return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, facts.Target, facts.Open, req, err)
+		if errors.Is(err, errActorStopped) {
+			return SubmitResponse{}, err
+		}
+		return SubmitResponse{}, submitCommitProblem(s, repo, mode, latestFacts.Target, latestFacts.Open, req, err)
+	}
+	if replayed {
+		return resp, nil
 	}
 	resp.Cursor = result.Cursor
 	return resp, nil

@@ -95,8 +95,6 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			})
 			done <- submitResult{resp: resp, err: err}
 		}()
-		waitForActorPending(t, u.actor, 2)
-		u.releasePush()
 		var result submitResult
 		select {
 		case result = <-done:
@@ -104,6 +102,7 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			t.Fatal("timed out waiting for queued urgent submit")
 		}
 		requireUrgentLandingUnknownProblem(t, result.err, u.seg.ID)
+		u.releasePush()
 		select {
 		case err := <-tickDone:
 			if err != nil {
