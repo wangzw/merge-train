@@ -131,7 +131,7 @@ func (c *testClock) waitForAfter(t *testing.T) {
 	t.Helper()
 	select {
 	case <-c.afterCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for clock.After")
 	}
 }

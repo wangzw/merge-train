@@ -136,7 +136,7 @@ func newCheckLifecycleEnv(t *testing.T, configure func(*Config, *checkLifecycleF
 		actor:  actor,
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = act.Stop(ctx)
 		_ = svc.Stop(ctx)
@@ -208,7 +208,7 @@ func (e *checkLifecycleEnv) schedule() error {
 
 func (e *checkLifecycleEnv) waitIdle() {
 	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := e.act.WaitIdle(ctx); err != nil {
 		e.t.Fatalf("waiting for action executor idle: %v", err)
@@ -2438,7 +2438,7 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 		}
 	})
 
-	ctxA, cancelA := context.WithTimeout(context.Background(), 2*time.Second)
+	ctxA, cancelA := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelA()
 	resA := make(chan error, 1)
 	go func() { resA <- env.svc.TickNow(ctxA, mainTarget.Target) }()
@@ -2454,7 +2454,7 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 		t.Fatalf("main actor pending = %d before second tick, want 1 running tick", pendingBefore)
 	}
 
-	ctxB, cancelB := context.WithTimeout(context.Background(), 2*time.Second)
+	ctxB, cancelB := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelB()
 	resB := make(chan error, 1)
 	go func() { resB <- env.svc.TickNow(ctxB, targetB.Target) }()
@@ -2476,7 +2476,7 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 		select {
 		case err := <-ch:
 			return err
-		case <-time.After(4 * time.Second):
+		case <-time.After(testHangTimeout):
 			return fmt.Errorf("tick for %s did not finish", target)
 		}
 	}
@@ -2487,7 +2487,7 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 	}
 
 	waitActorIdle := func(actor *targetActor) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		if err := actor.run(ctx, func() error { return nil }); err != nil {
 			t.Fatalf("actor %s did not become responsive: %v", actor.target, err)
@@ -2782,7 +2782,7 @@ func TestCheckLifecyclePendingExpiryBlockedCreate(t *testing.T) {
 	}
 	select {
 	case <-gate.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for blocked EnsureCheckRequest")
 	}
 	if got := env.segment(first.ID); got.State != "checking" || got.CheckPR != nil {

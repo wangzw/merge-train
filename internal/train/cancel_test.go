@@ -943,7 +943,7 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("cancel transaction did not reach update callback")
 	}
 	select {
@@ -956,7 +956,7 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 	var err error
 	select {
 	case err = <-cancelDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("Cancel did not return after the transaction finished")
 	}
 	if err != nil {
@@ -974,11 +974,11 @@ func TestCancelHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T)
 		select {
 		case obs := <-observations:
 			got = append(got, obs)
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatalf("hooks did not run twice after committed cancel, got %d observations", len(got))
 		}
 	}
-	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 2*time.Second)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelIdle()
 	if err := env.svc.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("WaitIdle after committed cancel: %v", err)

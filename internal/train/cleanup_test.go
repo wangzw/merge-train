@@ -60,7 +60,7 @@ func newCleanupTestEnv(t *testing.T, configure func(*Config)) *cleanupTestEnv {
 		t.Fatalf("creating cleanup test service: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -203,7 +203,7 @@ func cleanupRequireCount(t *testing.T, db *gorm.DB, table, where string, want in
 
 func cleanupWaitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for {
 		if cond() {
 			return
@@ -553,7 +553,7 @@ func TestCleanupFailureRetriesNextCycle(t *testing.T) {
 		t.Fatalf("starting cleanup loop: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = loop.Stop(ctx)
 	})
@@ -783,7 +783,7 @@ func TestCleanupLoopStopsWithoutLeak(t *testing.T) {
 		return segments == 0 && events == 0
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := loop.Stop(ctx); err != nil {
 		t.Fatalf("stopping cleanup loop: %v", err)
@@ -792,7 +792,7 @@ func TestCleanupLoopStopsWithoutLeak(t *testing.T) {
 	if err := loop.Stop(ctx); err != nil {
 		t.Errorf("second Stop: %v, want nil", err)
 	}
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer waitCancel()
 	if err := loop.WaitIdle(waitCtx); err != nil {
 		t.Errorf("WaitIdle after Stop: %v", err)

@@ -33,7 +33,7 @@ func setWatchTestGinMode() {
 
 func watchTestContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	t.Cleanup(cancel)
 	return ctx, cancel
 }
@@ -228,7 +228,7 @@ func waitForWatchDone(t *testing.T, ch <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for watch handler to finish")
 	}
 }
@@ -259,7 +259,7 @@ func actorWatchCount(actor *targetActor) int {
 
 func waitForActorWatchCount(t *testing.T, actor *targetActor, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for {
 		actor.mu.Lock()
 		got := len(actor.watchers)
@@ -282,7 +282,7 @@ func waitForActorWatchCount(t *testing.T, actor *targetActor, want int) {
 
 func waitForGoroutineGone(t *testing.T, frame string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for {
 		if goroutineFrameCount(frame) == 0 {
 			return
@@ -498,7 +498,7 @@ func (w *blockingResponseWriter) waitBlocked(t *testing.T) {
 	t.Helper()
 	select {
 	case <-w.blockedCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for watch write to block")
 	}
 }
@@ -508,7 +508,7 @@ func (w *blockingResponseWriter) waitWrites(t *testing.T, want int) {
 	for i := 0; i < want; i++ {
 		select {
 		case <-w.wroteCh:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatalf("timed out waiting for write %d", i+1)
 		}
 	}
@@ -873,7 +873,7 @@ func TestWatchBaselineCommitBeforeSubscribeNotPushed(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("blocking actor task did not start")
 	}
 
@@ -958,7 +958,7 @@ func TestWatchSubscribeBeforeCommitDeliveredAfterReady(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("blocking actor task did not start")
 	}
 
@@ -1377,7 +1377,7 @@ func TestWatchSubscribeCancelRaceDoesNotLeakWatcher(t *testing.T) {
 	}()
 	select {
 	case <-ctx.called:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("subscribeWatch did not start")
 	}
 	cancel()
@@ -1385,14 +1385,14 @@ func TestWatchSubscribeCancelRaceDoesNotLeakWatcher(t *testing.T) {
 	var ok bool
 	select {
 	case ok = <-resultCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("subscribeWatch did not return after cancellation")
 	}
 	if ok {
 		t.Fatal("subscribeWatch reported success for a canceled context")
 	}
 
-	idleCtx, cancelIdle := context.WithTimeout(context.Background(), time.Second)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelIdle()
 	if err := env.svc.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("WaitIdle after canceled subscribe: %v", err)

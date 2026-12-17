@@ -54,7 +54,7 @@ func syncTestWaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
@@ -64,7 +64,7 @@ func syncTestWaitResult(t *testing.T, ch <-chan syncTestCallResult) syncTestCall
 	select {
 	case result := <-ch:
 		return result
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for Sync to return")
 		return syncTestCallResult{}
 	}
@@ -198,7 +198,7 @@ func TestSyncTimeoutReturns504AndKeepsState(t *testing.T) {
 	}
 
 	releaseHook()
-	idleCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	idleCtx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("WaitIdle after releasing tick: %v", err)

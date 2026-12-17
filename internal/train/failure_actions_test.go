@@ -76,7 +76,7 @@ func newFailureActionsEnv(t *testing.T, configure func(*Config, *actionsFakeGitH
 		actor:  actor,
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = act.Stop(ctx)
 		_ = svc.Stop(ctx)
@@ -256,7 +256,7 @@ func (e *failureActionsEnv) tickStateAt(now time.Time) *tickState {
 
 func (e *failureActionsEnv) waitIdle() {
 	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := e.act.WaitIdle(ctx); err != nil {
 		e.t.Fatalf("waiting for action executor idle: %v", err)
@@ -1283,7 +1283,7 @@ func TestActionRetryTimestampsSampledAtCommit(t *testing.T) {
 	}()
 	select {
 	case <-blockerEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for actor blocker")
 	}
 
@@ -1297,7 +1297,7 @@ func TestActionRetryTimestampsSampledAtCommit(t *testing.T) {
 		retryDone <- retryCall{resp: resp, err: err}
 	}()
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(testHangTimeout)
 	for {
 		env.actor.mu.Lock()
 		pending := env.actor.pending
@@ -1343,12 +1343,12 @@ func TestActionRetryTimestampsSampledAtCommit(t *testing.T) {
 		if res.resp.State != "checking" {
 			t.Fatalf("Retry state = %q, want checking", res.resp.State)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for Retry commit")
 	}
 	select {
 	case <-blockerDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for actor blocker to exit")
 	}
 	env.waitIdle()

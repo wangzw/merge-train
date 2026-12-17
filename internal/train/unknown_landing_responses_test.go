@@ -9,10 +9,6 @@ import (
 	"github.com/wangzw/merge-train/internal/github"
 )
 
-// unknownLandingHangTimeout bounds hung waits in these tests; it is not a
-// timely-return assertion.
-const unknownLandingHangTimeout = 2 * time.Minute
-
 type urgentUnknownEnv struct {
 	env          *landingTestEnv
 	actor        *targetActor
@@ -75,7 +71,7 @@ func (u *urgentUnknownEnv) startBlockedPush(t *testing.T) chan error {
 	go func() { tickDone <- u.env.svc.TickNow(context.Background(), "main") }()
 	select {
 	case <-u.entered:
-	case <-time.After(unknownLandingHangTimeout):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for UpdateRef to start")
 	}
 	return tickDone
@@ -104,7 +100,7 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 		var result submitResult
 		select {
 		case result = <-done:
-		case <-time.After(unknownLandingHangTimeout):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for queued urgent submit")
 		}
 		requireUrgentLandingUnknownProblem(t, result.err, u.seg.ID)
@@ -113,7 +109,7 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TickNow: %v", err)
 			}
-		case <-time.After(unknownLandingHangTimeout):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for TickNow")
 		}
 		open, err := u.env.st.openSegments(u.env.db, u.env.repo, "main")
@@ -154,7 +150,7 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 		var result submitResult
 		select {
 		case result = <-done:
-		case <-time.After(unknownLandingHangTimeout):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for queued urgent submit")
 		}
 		if result.err != nil {
@@ -168,7 +164,7 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TickNow: %v", err)
 			}
-		case <-time.After(unknownLandingHangTimeout):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for TickNow")
 		}
 		firstID := result.resp.SegmentID

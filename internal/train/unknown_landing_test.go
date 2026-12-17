@@ -1276,7 +1276,7 @@ func TestTickAncestryRunsOutsideWriteTransaction(t *testing.T) {
 		go func() { tickDone <- env.svc.TickNow(context.Background(), "main") }()
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for CompareCommits to start")
 		}
 
@@ -1313,7 +1313,7 @@ func TestTickAncestryRunsOutsideWriteTransaction(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TickNow main: %v", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for main tick after compare released")
 		}
 	})
@@ -1446,7 +1446,7 @@ func TestTickAncestryRunsOutsideWriteTransaction(t *testing.T) {
 				go func() { tickDone <- env.svc.TickNow(context.Background(), "main") }()
 				select {
 				case <-entered:
-				case <-time.After(2 * time.Second):
+				case <-time.After(testHangTimeout):
 					t.Fatal("timed out waiting for CompareCommits to start")
 				}
 				tc.mutate(t, env, seg, intentID, unknownAt)
@@ -1456,7 +1456,7 @@ func TestTickAncestryRunsOutsideWriteTransaction(t *testing.T) {
 					if err != nil {
 						t.Fatalf("TickNow: %v", err)
 					}
-				case <-time.After(2 * time.Second):
+				case <-time.After(testHangTimeout):
 					t.Fatal("timed out waiting for TickNow")
 				}
 				if events := env.events(t, "main"); len(events) != 0 {
@@ -1872,7 +1872,7 @@ func TestUnknownLandingCancelQueuedDuringPushReturns409(t *testing.T) {
 	go func() { tickDone <- env.svc.TickNow(context.Background(), "main") }()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for UpdateRef to start")
 	}
 
@@ -1891,7 +1891,7 @@ func TestUnknownLandingCancelQueuedDuringPushReturns409(t *testing.T) {
 	var result cancelResult
 	select {
 	case result = <-cancelDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for queued Cancel")
 	}
 	requireLandingUnknownProblem(t, result.err, seg.ID)
@@ -1906,7 +1906,7 @@ func TestUnknownLandingCancelQueuedDuringPushReturns409(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TickNow during push: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for first TickNow")
 	}
 
@@ -1962,7 +1962,7 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for UpdateRef to start")
 	}
 	cancel()
@@ -1990,7 +1990,7 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 	var result cancelResult
 	select {
 	case result = <-cancelDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for queued Cancel")
 	}
 	requireLandingUnknownProblem(t, result.err, seg.ID)

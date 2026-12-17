@@ -549,7 +549,7 @@ func TestTickTargetMissingRetiresActorAndRecoversOnce(t *testing.T) {
 	}
 	select {
 	case <-oldActor.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("retired target actor did not stop")
 	}
 	if err := env.svc.TickNow(ctx, "main"); err != nil {
@@ -642,7 +642,7 @@ func TestTickTargetMissingRecoveryDuringCleanupHook(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("target_missing cleanup hook did not start")
 	}
 
@@ -673,7 +673,7 @@ func TestTickTargetMissingRecoveryDuringCleanupHook(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TickNow: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("TickNow did not finish after cleanup hook release")
 	}
 }
@@ -723,7 +723,7 @@ func TestTickTargetMissingRecoveryDuringEventDelivery(t *testing.T) {
 	}()
 	select {
 	case <-watcher.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("target_missing event delivery did not start")
 	}
 
@@ -747,12 +747,12 @@ func TestTickTargetMissingRecoveryDuringEventDelivery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("TickNow: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("TickNow did not finish after event delivery release")
 	}
 	select {
 	case <-recoverDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actorFor recovery did not finish")
 	}
 	if recoverErr != nil {
@@ -777,7 +777,7 @@ func TestTickTargetMissingRecoveryDuringEventDelivery(t *testing.T) {
 	if row.InvalidAt != nil || row.TargetHead != "back-head" || row.NextBase != "back-head" || row.LastLandedHead != "back-head" {
 		t.Errorf("recovered target row = %+v, want back-head baseline with invalid_at cleared", row)
 	}
-	runCtx, cancelRun := context.WithTimeout(ctx, 2*time.Second)
+	runCtx, cancelRun := context.WithTimeout(ctx, testHangTimeout)
 	defer cancelRun()
 	if err := recovered.run(runCtx, func() error { return nil }); err != nil {
 		t.Errorf("operation on recovered actor error = %v, want nil", err)
@@ -1823,17 +1823,17 @@ func TestTickHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T) {
 		select {
 		case obs := <-observations:
 			got = append(got, obs)
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			cancel()
 			t.Fatalf("hooks did not run twice after canceled commit, got %d observations", len(got))
 		}
 	}
 	select {
 	case <-tickDone:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("TickNow did not return after canceled commit")
 	}
-	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 2*time.Second)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelIdle()
 	if err := env.svc.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("WaitIdle after canceled commit: %v", err)
@@ -2000,7 +2000,7 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 	env.clk.Advance(env.cfg.PollInterval)
 	select {
 	case <-firstCall:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("periodic tick did not call BranchHead")
 	}
 	waitForClockTimerCount(t, env.clk, 3)
@@ -2018,7 +2018,7 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 	env.clk.Advance(env.cfg.PollInterval)
 	select {
 	case <-secondCall:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("periodic retry did not call BranchHead")
 	}
 	waitForClockTimerCount(t, env.clk, 3)

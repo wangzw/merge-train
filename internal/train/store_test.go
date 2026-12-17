@@ -94,7 +94,7 @@ func storeTestRequireMultiConnectionPool(t *testing.T, db *gorm.DB) {
 	if err != nil {
 		t.Fatalf("reaching the test connection pool: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testHangTimeout)
 	defer cancel()
 	first, err := pool.Conn(ctx)
 	if err != nil {

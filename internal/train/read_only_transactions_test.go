@@ -36,7 +36,7 @@ func newReadOnlyTestEnv(t *testing.T) *readOnlyTestEnv {
 		now:  supportTestTime,
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -93,7 +93,7 @@ func holdWALWriteLock(t *testing.T, db *gorm.DB, repo, target string) {
 	if err != nil {
 		t.Fatalf("reaching test connection pool: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	t.Cleanup(cancel)
 	conn, err := pool.Conn(ctx)
 	if err != nil {
@@ -190,7 +190,7 @@ func (p *readOnlyWriteLockProbe) observe() {
 		return
 	}
 	p.ran = true
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if _, err := p.conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		p.err = err
@@ -223,7 +223,7 @@ func TestReportAndEventsDoNotHoldWriteLockDuringReads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reaching test connection pool: %v", err)
 	}
-	probeCtx, probeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer probeCancel()
 	probeConn, err := pool.Conn(probeCtx)
 	if err != nil {
@@ -275,7 +275,7 @@ func waitReadOnlyTransactionRollback(db *gorm.DB) error {
 	if err != nil {
 		return fmt.Errorf("reaching test connection pool: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {

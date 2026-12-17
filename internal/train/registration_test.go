@@ -383,7 +383,7 @@ func TestRegisterSlowBranchHeadDoesNotBlockValidTarget(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("slow registration did not call BranchHead")
 	}
 
@@ -418,7 +418,7 @@ func TestRegisterSlowBranchHeadDoesNotBlockValidTarget(t *testing.T) {
 			unblock()
 			select {
 			case <-slowDone:
-			case <-time.After(2 * time.Second):
+			case <-time.After(testHangTimeout):
 			}
 			t.Fatal("status or events blocked behind another target's BranchHead")
 		}
@@ -447,7 +447,7 @@ func TestRegisterSlowBranchHeadDoesNotBlockValidTarget(t *testing.T) {
 		if err != nil {
 			t.Errorf("slow registration: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("slow registration did not finish after release")
 	}
 }
@@ -478,7 +478,7 @@ func TestRegisterInvalidWithConcurrentPauseKeepsPauseFields(t *testing.T) {
 	}()
 	select {
 	case <-blockerStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor blocker did not start")
 	}
 
@@ -509,7 +509,7 @@ func TestRegisterInvalidWithConcurrentPauseKeepsPauseFields(t *testing.T) {
 	}()
 	select {
 	case <-headEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("status registration did not call BranchHead")
 	}
 
@@ -519,7 +519,7 @@ func TestRegisterInvalidWithConcurrentPauseKeepsPauseFields(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pause: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("pause did not finish after actor unblocked")
 	}
 	select {
@@ -527,7 +527,7 @@ func TestRegisterInvalidWithConcurrentPauseKeepsPauseFields(t *testing.T) {
 		if err != nil {
 			t.Fatalf("actor blocker: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor blocker did not finish")
 	}
 	pausedRow, found, err := env.svc.store.targetByKey(env.db, env.repo, "main")
@@ -548,7 +548,7 @@ func TestRegisterInvalidWithConcurrentPauseKeepsPauseFields(t *testing.T) {
 		if code != problem.ProblemTypePrefix+"not-found" || status != 404 {
 			t.Errorf("status problem = %s/%d, want not-found/404", code, status)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("status did not finish after BranchHead released")
 	}
 	row, found, err := env.svc.store.targetByKey(env.db, env.repo, "main")

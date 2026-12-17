@@ -23,7 +23,7 @@ func statusDirectWaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
@@ -33,7 +33,7 @@ func statusDirectWaitDone(t *testing.T, ch <-chan error, what string) error {
 	select {
 	case err := <-ch:
 		return err
-	case <-time.After(10 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatalf("timed out waiting for %s", what)
 		return nil
 	}
@@ -251,7 +251,7 @@ func TestStatusReturnsWhileAnotherConnectionHoldsWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reaching test connection pool: %v", err)
 	}
-	holderCtx, holderCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	holderCtx, holderCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer holderCancel()
 	holder, err := pool.Conn(holderCtx)
 	if err != nil {
@@ -343,7 +343,7 @@ func TestStatusNextBaseConsistentDuringConcurrentSubmits(t *testing.T) {
 				return
 			default:
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 			resp, err := svc.Status(ctx, StatusRequest{Target: "main"})
 			cancel()
 			if err != nil {
@@ -580,7 +580,7 @@ func newStatusWALEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *actorT
 	svc, db := newSupportTestServiceWithDB(t, cfg, gh, clk, newWALStoreTestDB(t))
 	env := &actorTestEnv{svc: svc, db: db, gh: gh, clk: clk, cfg: cfg, repo: svc.repoKey(), now: supportTestTime}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -641,7 +641,7 @@ func TestStatusSnapshotConsistentWithConcurrentCommit(t *testing.T) {
 				commitErr = fmt.Errorf("reaching test connection pool: %w", err)
 				return
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 			defer cancel()
 			conn, err := sqlDB.Conn(ctx)
 			if err != nil {
@@ -742,7 +742,7 @@ func TestStatusWorksWithSingleConnectionPool(t *testing.T) {
 	}
 	sqlDB.SetMaxOpenConns(1)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	started := time.Now()
 	resp, err := env.svc.Status(ctx, StatusRequest{Target: "main"})
@@ -834,7 +834,7 @@ func TestStatusWaitsForArbiterWithoutHoldingDatabaseConnection(t *testing.T) {
 			arb.mu.Unlock()
 		}
 	}()
-	statusCtx, statusCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	statusCtx, statusCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer statusCancel()
 	type statusResult struct {
 		resp StatusResponse
@@ -847,7 +847,7 @@ func TestStatusWaitsForArbiterWithoutHoldingDatabaseConnection(t *testing.T) {
 	}()
 	statusDirectWaitSignal(t, reached, "status waiting for arbiter lock")
 
-	queryCtx, queryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	queryCtx, queryCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer queryCancel()
 	if err := env.db.WithContext(queryCtx).Transaction(func(tx *gorm.DB) error {
 		var count int64
@@ -875,13 +875,13 @@ func TestStatusWaitsForArbiterWithoutHoldingDatabaseConnection(t *testing.T) {
 		if len(result.resp.Segments) != 1 || result.resp.Segments[0].Head != statusDirectSegmentHead {
 			t.Errorf("status segments after arbiter lock = %+v, want one segment head %s", result.resp.Segments, statusDirectSegmentHead)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("Status did not return after releasing arbiter lock")
 	}
 }
 
 func statusDirectWaitRollback(sqlDB *sql.DB) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {

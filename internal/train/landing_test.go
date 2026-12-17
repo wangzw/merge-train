@@ -124,7 +124,7 @@ func newLandingTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *land
 	}
 	svc.tickExtension = landingStageExtension{env: env}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = act.Stop(ctx)
 		_ = svc.Stop(ctx)
@@ -276,7 +276,7 @@ func (e *landingTestEnv) runStage(t *testing.T, target string) error {
 
 func (e *landingTestEnv) waitIdle(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := e.act.WaitIdle(ctx); err != nil {
 		t.Fatalf("WaitIdle: %v", err)
@@ -2385,7 +2385,7 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 	}()
 	select {
 	case <-handlerEntered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for first tick to call BranchHead")
 	}
 	secondDone := make(chan error, 1)
@@ -2400,7 +2400,7 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TickNow %d: %v", i+1, err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatalf("timed out waiting for TickNow %d", i+1)
 		}
 	}

@@ -176,7 +176,7 @@ func pipelineSeedActionRow(t *testing.T, env *actorTestEnv, target, kind string,
 
 func pipelineWaitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -187,7 +187,7 @@ func pipelineWaitFor(t *testing.T, what string, cond func() bool) {
 
 func waitForClockTimerCount(t *testing.T, c *testClock, want int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for {
 		c.mu.Lock()
 		count := len(c.timers)
@@ -250,7 +250,7 @@ func TestTickPipelinePollScheduleAndIdempotentRerun(t *testing.T) {
 	checking := pipelineSeedSegmentRow(t, env, "main", "train/main/check", "head-0", "head-1", "segment", "checking", &pr, nil)
 	accepted := pipelineSeedSegmentRow(t, env, "main", "train/main/accept", "head-1", "head-2", "segment", "accepted", nil, nil)
 	env.start(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow: %v", err)
@@ -598,7 +598,7 @@ func TestTickPipelineStartupSnapshotRebuildAndReconcile(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -720,7 +720,7 @@ func TestTickPipelineCapacityPollExpiresPending(t *testing.T) {
 		t.Fatalf("poller Start: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = poller.Stop(ctx)
 	})
@@ -730,7 +730,7 @@ func TestTickPipelineCapacityPollExpiresPending(t *testing.T) {
 		calls, _ := ext.snapshot()
 		return calls >= 1
 	})
-	idleCtx, cancelIdle := context.WithTimeout(context.Background(), 2*time.Second)
+	idleCtx, cancelIdle := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelIdle()
 	if err := poller.WaitIdle(idleCtx); err != nil {
 		t.Fatalf("poller WaitIdle: %v", err)
@@ -775,7 +775,7 @@ func TestTickDurationHistogramLabelsAndNilRecorder(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -848,7 +848,7 @@ func TestTickPipelineWiring(t *testing.T) {
 		t.Errorf("extensions[2] = %T, want *capacityPoller", env.svc.extensions[2])
 	}
 	env.start(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.WaitIdle(ctx); err != nil {
 		t.Fatalf("WaitIdle after Start: %v", err)
@@ -871,7 +871,7 @@ func TestServiceStopStopsHookKickedActionExecutorBeforeStart(t *testing.T) {
 	if err := env.svc.pendingActionHook.PendingActions(context.Background(), "main", []int64{1}); err != nil {
 		t.Fatalf("PendingActions: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.Stop(ctx); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -892,7 +892,7 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 			t.Fatalf("WaitIdle with queued candidate = %v, want deadline exceeded", err)
 		}
 		env.svc.arb.Admit(env.now)
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel2()
 		if err := env.svc.WaitIdle(ctx2); err != nil {
 			t.Fatalf("WaitIdle after draining arbiter: %v", err)
@@ -918,7 +918,7 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 		env.svc.act.Kick()
 		select {
 		case <-started:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("action handler did not start")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
@@ -928,7 +928,7 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 			t.Fatalf("WaitIdle with executing action = %v, want deadline exceeded", err)
 		}
 		unblock()
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel2()
 		if err := env.svc.WaitIdle(ctx2); err != nil {
 			t.Fatalf("WaitIdle after action finished: %v", err)
@@ -965,7 +965,7 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 		}()
 		select {
 		case <-start:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("poller did not start refresh")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
@@ -978,7 +978,7 @@ func TestWaitIdleWaitsForArbiterQueueActionsAndPoller(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("poller refresh: %v", err)
 		}
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx2, cancel2 := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel2()
 		if err := svc.WaitIdle(ctx2); err != nil {
 			t.Fatalf("WaitIdle after poller refresh: %v", err)
@@ -1545,7 +1545,7 @@ func TestTickPipelineStartupRebuildKeepsUnverifiedSeedPending(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})

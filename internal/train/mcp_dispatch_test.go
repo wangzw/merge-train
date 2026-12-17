@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -126,7 +125,7 @@ func runMCPDispatchRefusal(t *testing.T, exercise func(context.Context, *mcpsdk.
 	logs := &toolsLogSink{}
 	reg.Supply(toolsCaptureLogger{logger: slog.New(slog.NewJSONHandler(logs, nil))}, speedlog.ModuleName)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	err = reg.Drive(ctx, core.Drive{
 		Depth: core.StageServe,

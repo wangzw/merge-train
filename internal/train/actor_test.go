@@ -37,7 +37,7 @@ func newActorTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *actorT
 	svc, db := newSupportTestService(t, cfg, gh, clk)
 	env := &actorTestEnv{svc: svc, db: db, gh: gh, clk: clk, cfg: cfg, repo: svc.repoKey(), now: supportTestTime}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		_ = svc.Stop(ctx)
 	})
@@ -72,7 +72,7 @@ func waitForActorPending(t *testing.T, actor *targetActor, want int) {
 		}
 		select {
 		case <-change:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatalf("timed out waiting for actor pending %d, got %d", want, pending)
 		}
 	}
@@ -90,7 +90,7 @@ func waitForActorStopping(t *testing.T, actor *targetActor) {
 		}
 		select {
 		case <-change:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("timed out waiting for actor to begin stopping")
 		}
 	}
@@ -161,7 +161,7 @@ func TestActorCommitDeliversEventsAndWakesWaiters(t *testing.T) {
 	}
 	select {
 	case <-signal:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("event waiter was not woken by commit")
 	}
 	for i, w := range []*testWatcher{watcher, watcher2} {
@@ -193,7 +193,7 @@ func TestActorCommitDeliversEventsAndWakesWaiters(t *testing.T) {
 	}
 	select {
 	case <-emptySignal:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("event waiter was not woken by empty commit")
 	}
 }
@@ -359,7 +359,7 @@ func TestActorSerializesConcurrentRequests(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("first task did not start")
 	}
 
@@ -452,7 +452,7 @@ func TestActorSerializesConcurrentRequests(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reentrant commit: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("reentrant commit deadlocked")
 	}
 }
@@ -483,13 +483,13 @@ func TestServiceLifecycleStopDrainsAndClosesWaiters(t *testing.T) {
 	}()
 	select {
 	case <-taskStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("task did not start")
 	}
 
 	stopDone := make(chan error, 1)
 	go func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		stopDone <- env.svc.Stop(stopCtx)
 	}()
@@ -511,7 +511,7 @@ func TestServiceLifecycleStopDrainsAndClosesWaiters(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Stop: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("Stop did not return after drain")
 	}
 	if !watcher.isClosed() {
@@ -528,7 +528,7 @@ func TestServiceLifecycleStopDrainsAndClosesWaiters(t *testing.T) {
 	if goroutineFrameCount("(*Service).tickerLoop") != 0 {
 		t.Error("ticker goroutine still running after Stop")
 	}
-	idleCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	idleCtx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.Stop(idleCtx); err != nil {
 		t.Errorf("second Stop: %v", err)
@@ -564,7 +564,7 @@ func TestActorStopWaitsForLoopExitAndRetirement(t *testing.T) {
 		<-retired
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testHangTimeout)
 	for {
 		if _, ok := env.svc.actorByTarget("main"); !ok {
 			break
@@ -589,7 +589,7 @@ func TestActorStopWaitsForLoopExitAndRetirement(t *testing.T) {
 
 	stopDone := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		stopDone <- actor.stop(ctx)
 	}()
@@ -597,7 +597,7 @@ func TestActorStopWaitsForLoopExitAndRetirement(t *testing.T) {
 	var stopReturned bool
 	var stopErr error
 	loopGone := false
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(testHangTimeout)
 	for !stopReturned && !loopGone {
 		select {
 		case stopErr = <-stopDone:
@@ -626,7 +626,7 @@ func TestActorStopWaitsForLoopExitAndRetirement(t *testing.T) {
 	if !stopReturned {
 		select {
 		case stopErr = <-stopDone:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 			t.Fatal("actor.stop did not return after retirement finished")
 		}
 	}
@@ -656,7 +656,7 @@ func TestServiceLifecycleWaitIdle(t *testing.T) {
 	ctx := context.Background()
 	actor := env.defaultActor(t)
 
-	quickCtx, quickCancel := context.WithTimeout(ctx, 2*time.Second)
+	quickCtx, quickCancel := context.WithTimeout(ctx, testHangTimeout)
 	defer quickCancel()
 	if err := env.svc.WaitIdle(quickCtx); err != nil {
 		t.Fatalf("WaitIdle on idle service: %v", err)
@@ -673,7 +673,7 @@ func TestServiceLifecycleWaitIdle(t *testing.T) {
 		t.Fatalf("WaitIdle with active watcher error = %v, want deadline exceeded", err)
 	}
 	actor.unsubscribeWatch(watcher)
-	quickCtx2, quickCancel2 := context.WithTimeout(ctx, 2*time.Second)
+	quickCtx2, quickCancel2 := context.WithTimeout(ctx, testHangTimeout)
 	defer quickCancel2()
 	if err := env.svc.WaitIdle(quickCtx2); err != nil {
 		t.Fatalf("WaitIdle after unsubscribe: %v", err)
@@ -704,7 +704,7 @@ func TestServiceLifecycleWaitIdle(t *testing.T) {
 	if err := <-tickDone; err != nil {
 		t.Fatalf("TickNow: %v", err)
 	}
-	finalCtx, finalCancel := context.WithTimeout(ctx, 2*time.Second)
+	finalCtx, finalCancel := context.WithTimeout(ctx, testHangTimeout)
 	defer finalCancel()
 	if err := env.svc.WaitIdle(finalCtx); err != nil {
 		t.Fatalf("WaitIdle after tick: %v", err)
@@ -735,7 +735,7 @@ func TestServiceStopTimeoutKeepsRunningActorsTracked(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor task did not start")
 	}
 
@@ -769,16 +769,16 @@ func TestServiceStopTimeoutKeepsRunningActorsTracked(t *testing.T) {
 		if err != nil {
 			t.Fatalf("actor task: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor task did not finish after release")
 	}
 	select {
 	case <-actor.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor did not stop after release")
 	}
 
-	fresh, cancelFresh := context.WithTimeout(context.Background(), 2*time.Second)
+	fresh, cancelFresh := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelFresh()
 	if err := env.svc.Stop(fresh); err != nil {
 		t.Fatalf("second Stop: %v", err)
@@ -887,7 +887,7 @@ func TestServiceBackgroundExtensionsLifecycle(t *testing.T) {
 			t.Fatal("subscribeWatch returned false")
 		}
 
-		stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+		stopCtx, cancelStop := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancelStop()
 		if err := env.svc.Stop(stopCtx); err != nil {
 			t.Fatalf("Stop: %v", err)
@@ -1017,7 +1017,7 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 	}()
 	select {
 	case <-blockerStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor blocker did not start")
 	}
 	busySet := make(chan struct{})
@@ -1031,7 +1031,7 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 	}()
 	waitForActorPending(t, actor, 2)
 
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancelWait()
 	idleDone := make(chan error, 1)
 	go func() {
@@ -1039,13 +1039,13 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 	}()
 	select {
 	case <-ext.firstCalled:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("WaitIdle did not call extension WaitIdle")
 	}
 	releaseBlocker()
 	select {
 	case <-busySet:
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor activity task did not run")
 	}
 
@@ -1065,7 +1065,7 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 		if err != nil {
 			t.Errorf("WaitIdle after extension released: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("WaitIdle did not return after extension released")
 	}
 	select {
@@ -1073,7 +1073,7 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 		if err != nil {
 			t.Errorf("actor blocker: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor blocker did not finish")
 	}
 	select {
@@ -1081,7 +1081,7 @@ func TestServiceWaitIdleWaitsForExtensionWorkFromActor(t *testing.T) {
 		if err != nil {
 			t.Errorf("actor activity: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("actor activity did not finish")
 	}
 }

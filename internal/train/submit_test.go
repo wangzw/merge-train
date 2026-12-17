@@ -51,7 +51,7 @@ func newSubmitTestEnv(t *testing.T, cfg Config, gh *fakeGitHub, repoRoot string)
 		t.Fatalf("creating submit test service: %v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		if err := svc.Stop(ctx); err != nil {
 			t.Errorf("stopping submit test service: %v", err)

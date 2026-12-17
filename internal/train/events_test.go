@@ -86,7 +86,7 @@ func waitEventsResult(t *testing.T, ch <-chan eventsResult) eventsResult {
 	select {
 	case result := <-ch:
 		return result
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for Events result")
 		return eventsResult{}
 	}
@@ -736,7 +736,7 @@ func TestEventsWaitDoesNotLoseWakeup(t *testing.T) {
 			t.Fatalf("loading target row: found=%v err=%v", found, err)
 		}
 		since := strconv.FormatInt(row.LastCursor, 10)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		ch := make(chan eventsResult, 1)
 		go func() {
 			resp, err := env.svc.Events(ctx, EventsRequest{Target: "main", Since: since, Wait: "30"})
@@ -757,7 +757,7 @@ func TestEventsWaitDoesNotLoseWakeup(t *testing.T) {
 // TestEventsWaitNoLostWakeupOrdering checks deterministic wakeup ordering without lost notifications.
 func TestEventsWaitNoLostWakeupOrdering(t *testing.T) {
 	env := newEventsTestEnv(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	ch := make(chan eventsResult, 1)
 	go func() {

@@ -11,7 +11,6 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/vislake/speed/pkg/config"
@@ -386,7 +385,7 @@ func TestToolsManifestMatchesSpeedMCPToolsList(t *testing.T) {
 	reg.Supply(reader, config.ModuleName)
 	reg.Supply(toolsCaptureLogger{logger: slog.New(slog.NewJSONHandler(logs, nil))}, speedlog.ModuleName)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	var listed []*mcpsdk.Tool
 	err = reg.Drive(ctx, core.Drive{

@@ -183,7 +183,7 @@ func (e *actionTestEnv) pendingCount(t *testing.T) int64 {
 
 func (e *actionTestEnv) waitIdle(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := e.act.WaitIdle(ctx); err != nil {
 		t.Fatalf("WaitIdle: %v", err)
@@ -1114,7 +1114,7 @@ func TestActionWaitIdleWaitsForQueueAndSerializes(t *testing.T) {
 	secondID := env.seedAction(t, actionRow{Kind: actionKindCreateCheckRequest, Target: "main", Intent: mustIntentJSON(t, intent), Created: supportTestTime.Add(time.Second)})
 	env.act.Kick()
 
-	idleCtx, idleCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	idleCtx, idleCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer idleCancel()
 	idleDone := make(chan error, 1)
 	go func() {
@@ -1126,7 +1126,7 @@ func TestActionWaitIdleWaitsForQueueAndSerializes(t *testing.T) {
 		if call != 1 {
 			t.Fatalf("first started call = %d, want 1", call)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for first handler call")
 	}
 	select {
@@ -1140,7 +1140,7 @@ func TestActionWaitIdleWaitsForQueueAndSerializes(t *testing.T) {
 		if call != 2 {
 			t.Fatalf("second started call = %d, want 2", call)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for second handler call")
 	}
 	select {
@@ -1154,7 +1154,7 @@ func TestActionWaitIdleWaitsForQueueAndSerializes(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitIdle returned error: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out waiting for WaitIdle to return")
 	}
 	mu.Lock()

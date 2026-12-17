@@ -250,7 +250,7 @@ func TestRoutesModuleStartStop(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating service: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	mod := Module()
 
@@ -655,11 +655,11 @@ func newIntegrationHarness(t *testing.T, cfg Config, gh *fakeGitHub, clk *testCl
 			t.Fatal("integration registry ended before serving")
 		}
 		t.Fatalf("driving integration registry: %v", err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(testHangTimeout):
 		cancel()
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-time.After(testHangTimeout):
 		}
 		t.Fatal("timed out starting integration registry")
 	}
@@ -713,7 +713,7 @@ func (h *integrationHarness) stop() {
 		if err != nil {
 			h.t.Errorf("stopping integration registry: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(testHangTimeout):
 		h.t.Errorf("timed out waiting for integration registry shutdown")
 	}
 }
@@ -730,7 +730,7 @@ func (h *integrationHarness) request(t *testing.T, method, path string, body []b
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	req := httptest.NewRequest(method, path, reader).WithContext(ctx)
 	if contentType != "" {
@@ -874,7 +874,7 @@ func (h *integrationHarness) openWatch(t *testing.T, pathTarget string) *integra
 	var result responseResult
 	select {
 	case result = <-results:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testHangTimeout):
 		cancel()
 		t.Fatal("timed out opening watch stream")
 	}
@@ -921,7 +921,7 @@ func (w *integrationWatchStream) readMessageFrame(t *testing.T) watchFrame {
 			t.Fatalf("watch frame event = %q, want %q", result.frame.Event, watchEventName)
 		}
 		return result.frame
-	case <-time.After(3 * time.Second):
+	case <-time.After(testHangTimeout):
 		t.Fatal("timed out reading watch frame")
 		return watchFrame{}
 	}
@@ -1153,7 +1153,7 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 	startCursor := submit1.Cursor
 
-	waitCtx, waitCancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), testHangTimeout)
 	if err := h.svc.WaitIdle(waitCtx); err != nil {
 		waitCancel()
 		t.Fatalf("WaitIdle after submit1: %v", err)
@@ -1266,7 +1266,7 @@ func TestIntegrationFullFlow(t *testing.T) {
 		accepted2.SchemaVersion != storeEventSchemaVersion {
 		t.Errorf("second segment_accepted event = %+v", accepted2)
 	}
-	scheduleEventually(t, submitScheduleHangTimeout, "segment 2 checking with check_pr", func() bool {
+	scheduleEventually(t, testHangTimeout, "segment 2 checking with check_pr", func() bool {
 		row, found, err := h.svc.store.segmentByID(h.db, 2)
 		return err == nil && found && row.State == "checking" && row.CheckPR != nil
 	})
@@ -1305,7 +1305,7 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 	watch.close()
 	waitForActorWatchCount(t, actor, 0)
-	waitCtx, waitCancel = context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	waitCtx, waitCancel = context.WithTimeout(context.Background(), testHangTimeout)
 	if err := h.svc.WaitIdle(waitCtx); err != nil {
 		waitCancel()
 		t.Fatalf("WaitIdle after watch close: %v", err)

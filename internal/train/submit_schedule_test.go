@@ -18,7 +18,6 @@ import (
 )
 
 const (
-	submitScheduleHangTimeout   = 2 * time.Minute
 	submitScheduleReturnLimit   = 2 * time.Second
 	submitSchedulePollStep      = 5 * time.Millisecond
 	submitScheduleFailedLogText = "train schedule after submission failed"
@@ -107,7 +106,7 @@ func (e *submitScheduleEnv) startService() {
 		if e.stopped {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		if err := e.svc.Stop(ctx); err != nil {
 			e.t.Errorf("stopping schedule test service: %v", err)
@@ -120,7 +119,7 @@ func (e *submitScheduleEnv) stopServiceWithin(limit time.Duration) error {
 	e.t.Helper()
 	done := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		done <- e.svc.Stop(ctx)
 	}()
@@ -152,7 +151,7 @@ func (e *submitScheduleEnv) commitBranch(base, branch, label string) string {
 
 func (e *submitScheduleEnv) waitIdle() {
 	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := e.svc.WaitIdle(ctx); err != nil {
 		e.t.Fatalf("WaitIdle: %v", err)
@@ -344,7 +343,7 @@ type scheduleSubmitResult struct {
 func (e *submitScheduleEnv) waitForSegmentState(id int64, want string) segmentRow {
 	e.t.Helper()
 	var row segmentRow
-	scheduleEventually(e.t, submitScheduleHangTimeout, fmt.Sprintf("segment %d state %s", id, want), func() bool {
+	scheduleEventually(e.t, testHangTimeout, fmt.Sprintf("segment %d state %s", id, want), func() bool {
 		var err error
 		row, _, err = e.svc.store.segmentByID(e.db, id)
 		return err == nil && row.State == want
@@ -354,7 +353,7 @@ func (e *submitScheduleEnv) waitForSegmentState(id int64, want string) segmentRo
 
 func (e *submitScheduleEnv) statusSegment(id int64) SegmentStatus {
 	e.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	status, err := e.svc.Status(ctx, StatusRequest{Target: "main"})
 	if err != nil {
@@ -494,7 +493,7 @@ func TestSubmitScheduleReadFailureLogsAndRetriesOnTick(t *testing.T) {
 		t.Fatalf("segment state after schedule read failure = %q, want accepted", row.State)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow(main): %v", err)
@@ -537,7 +536,7 @@ func TestSubmitScheduleMailboxFullLogsWarn(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("blocking actor: %v", err)
 	}
-	scheduleEventually(t, submitScheduleHangTimeout, "blocking actor task started", func() bool {
+	scheduleEventually(t, testHangTimeout, "blocking actor task started", func() bool {
 		select {
 		case <-entered:
 			return true
@@ -579,7 +578,7 @@ func TestSubmitScheduleMailboxFullLogsWarn(t *testing.T) {
 
 	releaseFn()
 	env.waitIdle()
-	ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 	defer cancel()
 	if err := env.svc.TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow(main): %v", err)
@@ -617,7 +616,7 @@ func TestSubmitScheduleSilentWhenStopping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
-	scheduleEventually(t, submitScheduleHangTimeout, "schedule task blocked after entry", func() bool {
+	scheduleEventually(t, testHangTimeout, "schedule task blocked after entry", func() bool {
 		select {
 		case <-entered:
 			return true
@@ -628,11 +627,11 @@ func TestSubmitScheduleSilentWhenStopping(t *testing.T) {
 
 	stopDone := make(chan error, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
 		defer cancel()
 		stopDone <- env.svc.Stop(ctx)
 	}()
-	scheduleEventually(t, submitScheduleHangTimeout, "service stopping flag", func() bool {
+	scheduleEventually(t, testHangTimeout, "service stopping flag", func() bool {
 		env.svc.mu.Lock()
 		stopping := env.svc.stopping
 		env.svc.mu.Unlock()
@@ -888,7 +887,7 @@ func TestSubmitScheduleOldCloseLeavesNewCheckRequestOpen(t *testing.T) {
 	if first.State != "accepted" {
 		t.Fatalf("first submit state = %q, want accepted", first.State)
 	}
-	scheduleEventually(t, submitScheduleHangTimeout, "first check request blocked", func() bool {
+	scheduleEventually(t, testHangTimeout, "first check request blocked", func() bool {
 		select {
 		case <-entered:
 			return true
@@ -909,7 +908,7 @@ func TestSubmitScheduleOldCloseLeavesNewCheckRequestOpen(t *testing.T) {
 	if second.State != "accepted" {
 		t.Fatalf("second submit state = %q, want accepted", second.State)
 	}
-	scheduleEventually(t, submitScheduleHangTimeout, "second segment checking with create action", func() bool {
+	scheduleEventually(t, testHangTimeout, "second segment checking with create action", func() bool {
 		row, found, err := env.svc.store.segmentByID(env.db, second.SegmentID)
 		if err != nil || !found || row.State != "checking" {
 			return false
