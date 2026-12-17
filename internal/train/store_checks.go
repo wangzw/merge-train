@@ -1,6 +1,7 @@
 package train
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -74,6 +75,69 @@ func (s *store) runByID(db *gorm.DB, id int64) (runRow, bool, error) {
 		return runRow{}, false, err
 	}
 	return canonicalRun(row), true, nil
+}
+
+func (s *store) segmentHadCheckRequest(tx *gorm.DB, seg segmentRow) (bool, error) {
+	if seg.CheckPR != nil {
+		return true, nil
+	}
+	if seg.Ended == nil {
+		return false, nil
+	}
+	ended := seg.Ended.UTC()
+	var rows []actionRow
+	if err := s.handle(tx).Table("actions").
+		Where("repo = ? AND target = ? AND kind = ? AND created >= ?", seg.Repo, seg.Target, actionKindCloseCheckRequest, ended).
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
+		return false, err
+	}
+	for _, row := range rows {
+		var intent struct {
+			SegmentID int64 `json:"segment_id"`
+		}
+		if err := json.Unmarshal([]byte(row.Intent), &intent); err != nil || intent.SegmentID != seg.ID {
+			continue
+		}
+		if !utcTime(row.Created).Before(ended) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *store) pendingCancelRunActionsForSegment(tx *gorm.DB, repo, target string, segmentID int64) (map[int64]bool, error) {
+	var rows []actionRow
+	if err := s.handle(tx).Table("actions").
+		Where("repo = ? AND target = ? AND kind = ? AND status = ?", repo, target, actionKindCancelRun, string(actionPending)).
+		Order("id ASC").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[int64]bool)
+	for _, row := range rows {
+		var intent struct {
+			RunID     int64 `json:"run_id"`
+			SegmentID int64 `json:"segment_id"`
+		}
+		if err := json.Unmarshal([]byte(row.Intent), &intent); err != nil || intent.RunID <= 0 {
+			continue
+		}
+		if intent.SegmentID == segmentID {
+			out[intent.RunID] = true
+		}
+	}
+	return out, nil
+}
+
+func (s *store) hasNewerSegmentWithBranchHead(tx *gorm.DB, repo string, id int64, branch, head string) (bool, error) {
+	var count int64
+	if err := s.handle(tx).Table("segments").
+		Where("repo = ? AND id > ? AND branch = ? AND head = ?", repo, id, branch, head).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *store) finishRun(tx *gorm.DB, id int64, ended time.Time, verdict, conclusion string) (bool, error) {

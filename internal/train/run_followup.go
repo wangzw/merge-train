@@ -17,14 +17,28 @@ import (
 )
 
 const (
-	runFollowupTrackAge    = 24 * time.Hour
-	runFollowupMaxInterval = 10 * time.Minute
-	runFollowupMaxItems    = 5
+	runFollowupTrackAge            = 24 * time.Hour
+	runFollowupMaxInterval         = 10 * time.Minute
+	runFollowupMaxItems            = 5
+	runFollowupLookupWindow        = 10 * time.Minute
+	runFollowupLookupMinInterval   = time.Minute
+	checkStateVoided               = "voided"
+	runFollowupPullRequestEvent    = "pull_request"
+	runFollowupCancelEventLogTitle = "train run follow-up cancelling run"
+)
+
+type followupItemKind uint8
+
+const (
+	followupKindRun followupItemKind = iota
+	followupKindSegment
 )
 
 type runFollowupKey struct {
-	runID   int64
-	attempt int
+	kind      followupItemKind
+	runID     int64
+	attempt   int
+	segmentID int64
 }
 
 type runFollowupItem struct {
@@ -34,6 +48,9 @@ type runFollowupItem struct {
 	target    string
 	anchor    time.Time
 	due       time.Time
+	branch    string
+	head      string
+	ended     time.Time
 }
 
 type runFollowupCandidate struct {
@@ -45,6 +62,27 @@ type runFollowupCandidate struct {
 	Started     *time.Time `gorm:"column:started"`
 	AcceptedAt  time.Time  `gorm:"column:accepted_at"`
 	Target      string     `gorm:"column:target"`
+}
+
+type segmentLookupCandidate struct {
+	ID      int64     `gorm:"column:id"`
+	Repo    string    `gorm:"column:repo"`
+	Target  string    `gorm:"column:target"`
+	Branch  string    `gorm:"column:branch"`
+	Head    string    `gorm:"column:head"`
+	Ended   time.Time `gorm:"column:ended"`
+	CheckPR *int      `gorm:"column:check_pr"`
+}
+
+type segmentLookupRun struct {
+	run     github.WorkflowRun
+	attempt int
+}
+
+type segmentCancelledRun struct {
+	segmentID int64
+	runID     int64
+	attempt   int
 }
 
 type runFollower struct {
@@ -245,7 +283,7 @@ func (f *runFollower) runRound(ctx context.Context) error {
 
 func (f *runFollower) executeRound(ctx context.Context) error {
 	now := f.now()
-	raw, err := f.loadCandidates(ctx)
+	runs, err := f.loadCandidates(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -253,7 +291,15 @@ func (f *runFollower) executeRound(ctx context.Context) error {
 		f.logWarn("train run follow-up scan failed", "error", err)
 		return err
 	}
-	f.reconcile(raw, now)
+	segments, err := f.loadSegmentCandidates(ctx, now)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		f.logWarn("train run follow-up scan failed", "error", err)
+		return err
+	}
+	f.reconcile(runs, segments, now)
 	due := f.dueItems(now)
 	for _, item := range due {
 		if err := ctx.Err(); err != nil {
@@ -308,13 +354,87 @@ func (f *runFollower) loadCandidates(ctx context.Context) (map[runFollowupKey]ru
 		row.RunAttempt = attempt
 		row.Started = utcTimePtr(row.Started)
 		row.AcceptedAt = utcTime(row.AcceptedAt)
-		key := runFollowupKey{runID: row.GitHubRunID, attempt: attempt}
+		key := runFollowupKey{kind: followupKindRun, runID: row.GitHubRunID, attempt: attempt}
 		out[key] = row
 	}
 	return out, nil
 }
 
-func (f *runFollower) reconcile(raw map[runFollowupKey]runFollowupCandidate, now time.Time) {
+func (f *runFollower) loadSegmentCandidates(ctx context.Context, now time.Time) (map[runFollowupKey]segmentLookupCandidate, error) {
+	const query = `SELECT s.id AS id, s.repo AS repo, s.target AS target, s.branch AS branch,
+		s.head AS head, s.ended AS ended, s.check_pr AS check_pr
+	FROM segments s
+	JOIN targets t ON t.repo = s.repo AND t.target = s.target
+	WHERE s.repo = ?
+		AND s.state = ?
+		AND s.ended IS NOT NULL
+		AND s.ended >= ?
+		AND t.invalid_at IS NULL
+		AND NOT EXISTS (
+			SELECT 1 FROM segments s2
+			WHERE s2.repo = s.repo AND s2.id > s.id
+				AND s2.branch = s.branch AND s2.head = s.head
+		)
+		AND (
+			s.check_pr IS NOT NULL
+			OR EXISTS (
+				SELECT 1 FROM actions a
+				WHERE a.repo = s.repo AND a.target = s.target
+					AND a.kind = ? AND a.created >= s.ended
+			)
+		)
+	ORDER BY s.id ASC`
+	db := f.svc.db
+	if db == nil {
+		return nil, errors.New("train: database is not configured")
+	}
+	repo := f.svc.repoKey()
+	cutoff := now.Add(-runFollowupLookupWindow)
+	var rows []segmentLookupCandidate
+	if err := f.svc.store.handle(db).WithContext(ctx).Raw(query, repo, checkStateVoided, cutoff, actionKindCloseCheckRequest).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return map[runFollowupKey]segmentLookupCandidate{}, nil
+	}
+	var actionRows []actionRow
+	if err := f.svc.store.handle(db).WithContext(ctx).Table("actions").
+		Where("repo = ? AND kind = ? AND created >= ?", repo, actionKindCloseCheckRequest, cutoff).
+		Order("id ASC").
+		Find(&actionRows).Error; err != nil {
+		return nil, err
+	}
+	closeCreated := make(map[int64]time.Time)
+	for _, row := range actionRows {
+		var intent struct {
+			SegmentID int64 `json:"segment_id"`
+		}
+		if err := json.Unmarshal([]byte(row.Intent), &intent); err != nil || intent.SegmentID <= 0 {
+			continue
+		}
+		created := utcTime(row.Created)
+		if existing, ok := closeCreated[intent.SegmentID]; !ok || created.After(existing) {
+			closeCreated[intent.SegmentID] = created
+		}
+	}
+	out := make(map[runFollowupKey]segmentLookupCandidate, len(rows))
+	for _, row := range rows {
+		row.Ended = utcTime(row.Ended)
+		qualifies := row.CheckPR != nil
+		if !qualifies {
+			if created, ok := closeCreated[row.ID]; ok && !created.Before(row.Ended) {
+				qualifies = true
+			}
+		}
+		if !qualifies {
+			continue
+		}
+		out[runFollowupKey{kind: followupKindSegment, segmentID: row.ID}] = row
+	}
+	return out, nil
+}
+
+func (f *runFollower) reconcile(runs map[runFollowupKey]runFollowupCandidate, segments map[runFollowupKey]segmentLookupCandidate, now time.Time) {
 	if f.items == nil {
 		f.items = make(map[runFollowupKey]*runFollowupItem)
 	}
@@ -324,10 +444,54 @@ func (f *runFollower) reconcile(raw map[runFollowupKey]runFollowupCandidate, now
 	if f.warned == nil {
 		f.warned = make(map[runFollowupKey]bool)
 	}
+	for key := range f.warned {
+		if _, ok := runs[key]; !ok {
+			delete(f.warned, key)
+		}
+	}
 	for key, item := range f.items {
-		candidate, ok := raw[key]
-		if !ok {
+		switch key.kind {
+		case followupKindRun:
+			candidate, ok := runs[key]
+			if !ok {
+				delete(f.items, key)
+				continue
+			}
+			anchor := followupAnchor(candidate)
+			if followupExpired(anchor, now) {
+				if !f.warned[key] {
+					f.logWarn("train run follow-up expired",
+						"segment_id", candidate.SegmentID,
+						"run_id", candidate.GitHubRunID,
+						"attempt", candidate.RunAttempt)
+					f.warned[key] = true
+				}
+				delete(f.items, key)
+				continue
+			}
+			item.rowID = candidate.ID
+			item.segmentID = candidate.SegmentID
+			item.target = candidate.Target
+			item.anchor = anchor
+		case followupKindSegment:
+			candidate, ok := segments[key]
+			if !ok || segmentLookupExpired(candidate.Ended, now) {
+				delete(f.items, key)
+				continue
+			}
+			item.rowID = candidate.ID
+			item.segmentID = candidate.ID
+			item.target = candidate.Target
+			item.anchor = candidate.Ended
+			item.branch = candidate.Branch
+			item.head = candidate.Head
+			item.ended = candidate.Ended
+		default:
 			delete(f.items, key)
+		}
+	}
+	for key, candidate := range runs {
+		if f.gone[key] {
 			continue
 		}
 		anchor := followupAnchor(candidate)
@@ -339,17 +503,6 @@ func (f *runFollower) reconcile(raw map[runFollowupKey]runFollowupCandidate, now
 					"attempt", candidate.RunAttempt)
 				f.warned[key] = true
 			}
-			delete(f.items, key)
-			continue
-		}
-		item.rowID = candidate.ID
-		item.segmentID = candidate.SegmentID
-		item.target = candidate.Target
-		item.anchor = anchor
-	}
-	for key, candidate := range raw {
-		anchor := followupAnchor(candidate)
-		if followupExpired(anchor, now) || f.gone[key] {
 			continue
 		}
 		if _, exists := f.items[key]; exists {
@@ -362,6 +515,25 @@ func (f *runFollower) reconcile(raw map[runFollowupKey]runFollowupCandidate, now
 			target:    candidate.Target,
 			anchor:    anchor,
 			due:       now,
+		}
+	}
+	for key, candidate := range segments {
+		if segmentLookupExpired(candidate.Ended, now) || f.gone[key] {
+			continue
+		}
+		if _, exists := f.items[key]; exists {
+			continue
+		}
+		f.items[key] = &runFollowupItem{
+			key:       key,
+			rowID:     candidate.ID,
+			segmentID: candidate.ID,
+			target:    candidate.Target,
+			anchor:    candidate.Ended,
+			due:       now,
+			branch:    candidate.Branch,
+			head:      candidate.Head,
+			ended:     candidate.Ended,
 		}
 	}
 }
@@ -377,6 +549,12 @@ func (f *runFollower) dueItems(now time.Time) []*runFollowupItem {
 		if !due[i].due.Equal(due[j].due) {
 			return due[i].due.Before(due[j].due)
 		}
+		if due[i].key.kind != due[j].key.kind {
+			return due[i].key.kind < due[j].key.kind
+		}
+		if due[i].key.kind == followupKindSegment {
+			return due[i].key.segmentID < due[j].key.segmentID
+		}
 		if due[i].key.runID != due[j].key.runID {
 			return due[i].key.runID < due[j].key.runID
 		}
@@ -389,6 +567,20 @@ func (f *runFollower) dueItems(now time.Time) []*runFollowupItem {
 }
 
 func (f *runFollower) processItem(ctx context.Context, item *runFollowupItem) error {
+	if item == nil {
+		return nil
+	}
+	switch item.key.kind {
+	case followupKindRun:
+		return f.processRunItem(ctx, item)
+	case followupKindSegment:
+		return f.processSegmentItem(ctx, item)
+	default:
+		return nil
+	}
+}
+
+func (f *runFollower) processRunItem(ctx context.Context, item *runFollowupItem) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -454,6 +646,246 @@ func (f *runFollower) processItem(ctx context.Context, item *runFollowupItem) er
 	return nil
 }
 
+func (f *runFollower) processSegmentItem(ctx context.Context, item *runFollowupItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	actor, ok := f.svc.actorByTarget(item.target)
+	if !ok {
+		f.rescheduleSegment(item, f.now())
+		return nil
+	}
+	gh := f.svc.githubFor(item.target)
+	if gh == nil {
+		err := errors.New("GitHub client is not configured")
+		f.logWarn("train run follow-up failed", "segment_id", item.segmentID, "error", err)
+		f.rescheduleSegment(item, f.now())
+		return err
+	}
+	lookupAt := f.now()
+	if segmentLookupExpired(item.ended, lookupAt) {
+		delete(f.items, item.key)
+		return nil
+	}
+	runs, err := gh.WorkflowRuns(ctx, item.head, github.RunFilter{Events: []string{runFollowupPullRequestEvent}})
+	if err != nil {
+		return f.handleSegmentLookupError(ctx, item, "loading workflow runs", err)
+	}
+	candidates, err := f.unrecordedSegmentRuns(runs, item)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		f.logWarn("train run follow-up failed", "segment_id", item.segmentID, "error", err)
+		f.rescheduleSegment(item, f.now())
+		return err
+	}
+	if len(candidates) == 0 {
+		f.rescheduleSegment(item, f.now())
+		return nil
+	}
+	required, err := gh.RequiredChecks(ctx, item.target)
+	if err != nil {
+		return f.handleSegmentLookupError(ctx, item, "loading required checks", err)
+	}
+	reqs := uniqueRequiredChecks(required.Checks)
+	all := required.All || len(reqs) == 0
+	var filter github.CheckFilter
+	if !all {
+		filter.Checks = reqs
+	}
+	checkRuns, err := gh.CheckRuns(ctx, item.head, filter)
+	if err != nil {
+		return f.handleSegmentLookupError(ctx, item, "loading check runs", err)
+	}
+	suites := make(map[int64]bool, len(checkRuns))
+	for _, run := range checkRuns {
+		suites[run.CheckSuiteID] = true
+	}
+	filtered := make([]segmentLookupRun, 0, len(candidates))
+	for _, candidate := range candidates {
+		if suites[candidate.run.CheckSuiteID] {
+			filtered = append(filtered, candidate)
+		}
+	}
+	if len(filtered) == 0 {
+		f.rescheduleSegment(item, f.now())
+		return nil
+	}
+
+	var actionIDs []int64
+	var cancelled []segmentCancelledRun
+	applied := false
+	_, err = actor.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		txNow := f.svc.clockNow()
+		cur, found, err := f.svc.store.segmentByID(tx, item.segmentID)
+		if err != nil {
+			return err
+		}
+		if !found || cur.State != checkStateVoided || cur.Ended == nil || segmentLookupExpired(*cur.Ended, lookupAt) {
+			return nil
+		}
+		target, found, err := f.svc.store.targetByKey(tx, cur.Repo, cur.Target)
+		if err != nil {
+			return err
+		}
+		if !found || target.InvalidAt != nil {
+			return nil
+		}
+		hasCheckRequest, err := f.svc.store.segmentHadCheckRequest(tx, cur)
+		if err != nil {
+			return err
+		}
+		if !hasCheckRequest {
+			return nil
+		}
+		newer, err := f.svc.store.hasNewerSegmentWithBranchHead(tx, cur.Repo, cur.ID, cur.Branch, cur.Head)
+		if err != nil {
+			return err
+		}
+		if newer {
+			return nil
+		}
+		cancelByRun, err := f.svc.store.pendingCancelRunActionsForSegment(tx, cur.Repo, cur.Target, cur.ID)
+		if err != nil {
+			return err
+		}
+		for _, candidate := range filtered {
+			attempt := candidate.attempt
+			_, found, err := f.svc.store.runByGitHubAttempt(tx, candidate.run.ID, attempt)
+			if err != nil {
+				return err
+			}
+			if found {
+				continue
+			}
+			started := utcTimePtrIfSet(candidate.run.StartedAt)
+			row := runRow{
+				SegmentID:   cur.ID,
+				GitHubRunID: candidate.run.ID,
+				RunAttempt:  attempt,
+				URL:         candidate.run.URL,
+				Started:     started,
+				Verdict:     checkVerdictOther,
+				DemandJSON:  "{}",
+				FailedJobs:  checkJSONStringList(nil),
+				FailedTests: checkJSONStringList(nil),
+			}
+			if err := f.svc.store.insertRun(tx, &row); err != nil {
+				return err
+			}
+			data := checkObservationData{
+				obs: runObservation{Run: github.WorkflowRun{
+					ID:        candidate.run.ID,
+					URL:       candidate.run.URL,
+					StartedAt: candidate.run.StartedAt,
+				}},
+				attempt: attempt,
+				row:     row,
+				started: started,
+			}
+			b.Add(checkRunStartedDraft(cur.Target, cur.ID, data, txNow))
+			if !cancelByRun[candidate.run.ID] {
+				intent, err := json.Marshal(cancelRunIntent{RunID: candidate.run.ID, SegmentID: cur.ID})
+				if err != nil {
+					return err
+				}
+				actionID, err := f.svc.store.insertAction(tx, actionRow{
+					Repo:    cur.Repo,
+					Target:  cur.Target,
+					Kind:    actionKindCancelRun,
+					Intent:  string(intent),
+					Status:  string(actionPending),
+					Created: txNow,
+				})
+				if err != nil {
+					return err
+				}
+				actionIDs = append(actionIDs, actionID)
+				cancelByRun[candidate.run.ID] = true
+				applied = true
+				cancelled = append(cancelled, segmentCancelledRun{segmentID: cur.ID, runID: candidate.run.ID, attempt: attempt})
+			}
+		}
+		return nil
+	}, func(hookCtx context.Context, _ commitResult) error {
+		if !applied {
+			return nil
+		}
+		_ = f.svc.runVoidHooks(hookCtx, item.target, voidOutcome{ActionIDs: actionIDs})
+		if f.svc.pendingActionHook == nil && f.svc.act != nil {
+			f.svc.act.Kick()
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, errActorStopped) {
+			f.rescheduleSegment(item, f.now())
+			return nil
+		}
+		f.logWarn("train run follow-up commit failed", "segment_id", item.segmentID, "error", err)
+		f.rescheduleSegment(item, f.now())
+		return err
+	}
+	f.rescheduleSegment(item, f.now())
+	for _, canceled := range cancelled {
+		f.logInfo(runFollowupCancelEventLogTitle,
+			"segment_id", canceled.segmentID,
+			"run_id", canceled.runID,
+			"attempt", canceled.attempt)
+	}
+	return nil
+}
+
+func (f *runFollower) unrecordedSegmentRuns(runs []github.WorkflowRun, item *runFollowupItem) ([]segmentLookupRun, error) {
+	seen := make(map[runFollowupKey]bool, len(runs))
+	out := make([]segmentLookupRun, 0, len(runs))
+	for _, run := range runs {
+		if run.ID <= 0 || run.HeadBranch != item.branch || workflowRunFinished(run) {
+			continue
+		}
+		attempt := run.RunAttempt
+		if attempt <= 0 {
+			attempt = 1
+		}
+		key := runFollowupKey{kind: followupKindRun, runID: run.ID, attempt: attempt}
+		if seen[key] {
+			continue
+		}
+		_, found, err := f.svc.store.runByGitHubAttempt(f.svc.db, run.ID, attempt)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			continue
+		}
+		seen[key] = true
+		out = append(out, segmentLookupRun{run: run, attempt: attempt})
+	}
+	return out, nil
+}
+
+func (f *runFollower) handleSegmentLookupError(ctx context.Context, item *runFollowupItem, operation string, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if isGitHubKind(err, github.NotFound) {
+		f.logInfo("train run follow-up not found", "segment_id", item.segmentID)
+		delete(f.items, item.key)
+		f.gone[item.key] = true
+		return nil
+	}
+	f.logWarn("train run follow-up failed",
+		"segment_id", item.segmentID,
+		"operation", operation,
+		"error", err)
+	f.rescheduleSegment(item, f.now())
+	return err
+}
+
 func (f *runFollower) commitFinished(ctx context.Context, actor *targetActor, item *runFollowupItem, attempt github.WorkflowRun) error {
 	target := actor.target
 	_, err := actor.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
@@ -510,6 +942,34 @@ func (f *runFollower) reschedule(item *runFollowupItem, completed time.Time) {
 	item.due = completed.Add(followupInterval(item.anchor, completed, f.interval))
 }
 
+func (f *runFollower) rescheduleSegment(item *runFollowupItem, completed time.Time) {
+	if item == nil {
+		return
+	}
+	completed = completed.UTC()
+	interval := followupLookupInterval(f.interval)
+	if item.ended.IsZero() {
+		item.due = completed.Add(interval)
+		return
+	}
+	ended := item.ended.UTC()
+	deadline := ended.Add(runFollowupLookupWindow)
+	if !completed.Before(deadline) {
+		item.due = deadline.Add(interval)
+		return
+	}
+	elapsed := completed.Sub(ended)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	steps := int64(elapsed/interval) + 1
+	next := ended.Add(time.Duration(steps) * interval)
+	if next.After(deadline) {
+		next = deadline
+	}
+	item.due = next
+}
+
 func followupAnchor(candidate runFollowupCandidate) time.Time {
 	if candidate.Started != nil && !candidate.Started.IsZero() {
 		return candidate.Started.UTC()
@@ -525,6 +985,13 @@ func followupExpired(anchor, now time.Time) bool {
 		return false
 	}
 	return !now.Before(anchor.Add(runFollowupTrackAge))
+}
+
+func segmentLookupExpired(ended, now time.Time) bool {
+	if ended.IsZero() {
+		return false
+	}
+	return now.After(ended.Add(runFollowupLookupWindow))
 }
 
 func followupInterval(anchor, now time.Time, poll time.Duration) time.Duration {
@@ -547,6 +1014,13 @@ func followupInterval(anchor, now time.Time, poll time.Duration) time.Duration {
 		interval = upper
 	}
 	return interval
+}
+
+func followupLookupInterval(poll time.Duration) time.Duration {
+	if poll < runFollowupLookupMinInterval {
+		return runFollowupLookupMinInterval
+	}
+	return poll
 }
 
 func decodeRunFailureList(raw string) []string {

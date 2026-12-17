@@ -49,16 +49,23 @@ type runReference struct {
 	Attempt int
 }
 
+type runWorkflowRunsCall struct {
+	SHA    string
+	Filter github.RunFilter
+}
+
 type runFollowupClient struct {
 	*checkLifecycleFakeGitHub
 
-	mu            sync.Mutex
-	attempts      map[runAttemptKey]github.WorkflowRun
-	attemptErrs   map[runAttemptKey]error
-	attemptHook   func(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error, bool)
-	attemptCalls  []runReference
-	runJobsHook   func(ctx context.Context, runID int64) ([]github.Job, error, bool)
-	runJobsCalled []int64
+	mu               sync.Mutex
+	attempts         map[runAttemptKey]github.WorkflowRun
+	attemptErrs      map[runAttemptKey]error
+	attemptHook      func(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error, bool)
+	attemptCalls     []runReference
+	runJobsHook      func(ctx context.Context, runID int64) ([]github.Job, error, bool)
+	runJobsCalled    []int64
+	workflowRunHook  func(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error, bool)
+	workflowRunCalls []runWorkflowRunsCall
 }
 
 func newRunFollowupClient(gh *checkLifecycleFakeGitHub) *runFollowupClient {
@@ -91,6 +98,25 @@ func (c *runFollowupClient) setRunJobsHook(hook func(ctx context.Context, runID 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.runJobsHook = hook
+}
+
+func (c *runFollowupClient) setWorkflowRunsHook(hook func(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error, bool)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.workflowRunHook = hook
+}
+
+func (c *runFollowupClient) workflowRunsCallsSnapshot() []runWorkflowRunsCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]runWorkflowRunsCall, len(c.workflowRunCalls))
+	for i, call := range c.workflowRunCalls {
+		call.Filter.Events = append([]string(nil), call.Filter.Events...)
+		call.Filter.PullRequests = append([]int(nil), call.Filter.PullRequests...)
+		call.Filter.CheckSuites = append([]int64(nil), call.Filter.CheckSuites...)
+		out[i] = call
+	}
+	return out
 }
 
 func (c *runFollowupClient) attemptCallsSnapshot() []runReference {
@@ -127,6 +153,19 @@ func (c *runFollowupClient) WorkflowRunAttempt(ctx context.Context, runID int64,
 	return c.checkLifecycleFakeGitHub.WorkflowRunAttempt(ctx, runID, attempt)
 }
 
+func (c *runFollowupClient) WorkflowRuns(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error) {
+	c.mu.Lock()
+	c.workflowRunCalls = append(c.workflowRunCalls, runWorkflowRunsCall{SHA: sha, Filter: filter})
+	hook := c.workflowRunHook
+	c.mu.Unlock()
+	if hook != nil {
+		if runs, err, handled := hook(ctx, sha, filter); handled {
+			return runs, err
+		}
+	}
+	return c.checkLifecycleFakeGitHub.WorkflowRuns(ctx, sha, filter)
+}
+
 func (c *runFollowupClient) RunJobs(ctx context.Context, runID int64) ([]github.Job, error) {
 	c.mu.Lock()
 	c.runJobsCalled = append(c.runJobsCalled, runID)
@@ -160,6 +199,9 @@ func newRunFollowupEnv(t *testing.T, configure func(*Config, *runFollowupClient)
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	env.svc.logger = logger
 	env.svc.extensions[3].(*runFollower).logger = logger
+	hook := &postCommitHooks{arb: env.arb, act: env.act}
+	env.svc.voidSegmentHook = hook
+	env.svc.pendingActionHook = hook
 	return &runFollowupEnv{checkLifecycleEnv: env, client: client, logs: logs}
 }
 
@@ -1202,6 +1244,47 @@ func TestRunFollowupWarnsExpiredRunOnFirstScanAfterRestart(t *testing.T) {
 	}
 	if warnings := followupLogCount(logs, "WARN", "train run follow-up expired"); warnings != 1 {
 		t.Fatalf("expiry WARN count after second round = %d, want still 1", warnings)
+	}
+}
+
+// TestRunFollowupPrunesExpiryWarnings checks an expired run warns once while it stays a candidate and its warned entry is removed after it leaves the candidate set.
+func TestRunFollowupPrunesExpiryWarnings(t *testing.T) {
+	env := newRunFollowupEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/prune-expiry-warn", "head-prune-expiry-warn", "segment", "failed", nil, func(row *segmentRow) {
+		row.AcceptedAt = supportTestTime.Add(-26 * time.Hour)
+		row.Ended = supportTimePtr(supportTestTime.Add(-10 * time.Minute))
+	})
+	run := env.seedRun(seg.ID, runRow{
+		GitHubRunID: 7982,
+		Started:     supportTimePtr(supportTestTime.Add(-25 * time.Hour)),
+	})
+	follower := env.follower()
+	for round := 1; round <= 2; round++ {
+		if err := follower.runRound(context.Background()); err != nil {
+			t.Fatalf("runRound %d error = %v", round, err)
+		}
+		if warnings := followupLogCount(env.logs, "WARN", "train run follow-up expired"); warnings != 1 {
+			t.Fatalf("expiry WARN count after round %d = %d, want 1; logs:\n%s", round, warnings, env.logs.String())
+		}
+		if got := len(follower.warned); got != 1 {
+			t.Fatalf("warned entries after round %d = %d, want 1", round, got)
+		}
+	}
+	if _, err := env.st.finishRun(env.db, run.ID, supportTestTime, "failed", "failure"); err != nil {
+		t.Fatalf("finishing expired run: %v", err)
+	}
+	if err := follower.runRound(context.Background()); err != nil {
+		t.Fatalf("runRound after run left candidates error = %v", err)
+	}
+	if got := len(follower.warned); got != 0 {
+		t.Fatalf("warned entries after run left candidates = %d, want 0", got)
+	}
+	if warnings := followupLogCount(env.logs, "WARN", "train run follow-up expired"); warnings != 1 {
+		t.Fatalf("expiry WARN count after run left candidates = %d, want still 1", warnings)
+	}
+	if calls := env.client.attemptCallsSnapshot(); len(calls) != 0 {
+		t.Fatalf("attempt calls for expired run = %+v, want none", calls)
 	}
 }
 
