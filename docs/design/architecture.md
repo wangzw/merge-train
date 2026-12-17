@@ -127,7 +127,7 @@ sequenceDiagram
     M-->>C: 工具结果
 ```
 
-speed 的 mcp 模块把一次 MCP 调用重放为进程内 HTTP 调用，经过与直接 HTTP 调用相同的路由与中间件。`train` 的读 operation，即 `train.status`、`train.report`、`train.events` 与 `train.config`，直接读取持久化数据，不把读取投递给 target actor，也不访问 GitHub；写 operation 才向 target actor 投递消息，由 actor 串行推进状态。读操作中只有 `train.status` 使用只读事务：已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；未登记、失效或没有基线的 target 仍在登记与恢复路径上访问 GitHub。`train.report` 直接读 SQLite，其事务目前会获取写锁；`train.events` 直接读 SQLite，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。提交操作在 actor 接受后立即返回合并段 id 与事件游标；检查由 actor 异步启动。
+speed 的 mcp 模块把一次 MCP 调用重放为进程内 HTTP 调用，经过与直接 HTTP 调用相同的路由与中间件。`train` 的读 operation，即 `train.status`、`train.report`、`train.events` 与 `train.config`，直接读取持久化数据，不把读取投递给 target actor，也不访问 GitHub；写 operation 才向 target actor 投递消息，由 actor 串行推进状态。读操作中 `train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行，未登记、失效或没有基线的 target 仍在登记与恢复路径上访问 GitHub；`train.report` 直接读 SQLite，在一个只读事务里读取报告所需记录；`train.events` 直接读 SQLite，每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。提交操作在 actor 接受后立即返回合并段 id 与事件游标；检查由 actor 异步启动。
 
 `train.watch` 是推送例外：客户端以 `tools/call` 调用它并保持请求打开，speed mcp 重放 `text/event-stream` operation，把每条事件作为 `notifications/progress` 送回，调用关闭即取消。推送不持久化、不补发、不保证顺序；`events` 表与 `train.events` 仍是权威事件记录，会话据此补齐与去重。
 
@@ -169,7 +169,7 @@ SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同
 
 ### 并发模型
 
-每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询器为每个活跃 target 拉取 GitHub 状态，把结果作为消息投递给 actor。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史；两者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；读操作中只有 `train.status` 使用只读事务，已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行。`train.report` 直接读 SQLite，其事务目前会获取写锁；`train.events` 直接读 SQLite，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；MCP 与 HTTP 请求触发的 git 操作由 actor 执行。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径；提交时由 actor 串行校验与接收。多项目由多进程隔离，进程之间没有共享的可变状态。
+每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询器为每个活跃 target 拉取 GitHub 状态，把结果作为消息投递给 actor。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史；两者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；MCP 与 HTTP 请求触发的 git 操作由 actor 执行。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径；提交时由 actor 串行校验与接收。多项目由多进程隔离，进程之间没有共享的可变状态。
 
 ### 失败与降级
 

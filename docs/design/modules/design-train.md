@@ -1035,13 +1035,13 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 
 ## 并发与事务边界
 
-每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。轮询结果、写 operation 请求与内部定时器都作为消息进入邮箱，actor 串行处理。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。只有 `train.status` 使用只读 SQLite 事务：已登记且有效的 target 调用时，在一个以 `BEGIN DEFERRED` 开启的只读事务里读取 target 行、未落地合并段与运行期数据，不获取写锁。`train.report` 直接读 SQLite，其事务目前用默认事务方式开启，会获取写锁，写锁被占用时需要等待；`train.events` 直接读 SQLite，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。target 的登记、恢复与有效性校验仍走 actor，可能访问 GitHub。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段，提交时由 actor 串行校验与接收；下一基点的读取、比较与更新在同一个消息里完成。
+每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。轮询结果、写 operation 请求与内部定时器都作为消息进入邮箱，actor 串行处理。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。`train.status`、`train.events` 与 `train.report` 使用只读 SQLite 事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。`train.status` 在已登记且有效的 target 调用时，在一个只读事务里读取 target 行、未落地合并段与运行期数据；`train.report` 在一个只读事务里读取 target 行与报告所需的合并段、运行、检查与事件记录；`train.events` 直接读 SQLite，每页在一个只读事务里读取游标边界与事件，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。target 的登记、恢复与有效性校验仍走 actor，可能访问 GitHub。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段，提交时由 actor 串行校验与接收；下一基点的读取、比较与更新在同一个消息里完成。
 
 同一个 `train.status` 应答的未落地合并段、`next_base`、`broken`、`paused` 与 `cursor` 来自同一事务快照，`next_base` 与列出的最后一个未落地合并段的 `head` 一致；队列为空时是 `last_landed_head`，通常等于 `target_head`。应答可能反映 tick 尚未全部提交时的状态，例如 `observed_at` 已更新时，某个合并段仍处于上一轮 tick 的状态，但单个应答内部一致。`train.submit`、`train.cancel`、`train.retry`、`train.accept`、`train.pause` 与 `train.resume` 都在事务提交后才返回，之后发起的 `train.status` 一定能看到结果。
 
 状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
 
-服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中只有 `train.status` 的只读事务不获取写锁，`train.report` 的事务目前会获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
+服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
 
 ## 实现状态
 
