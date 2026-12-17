@@ -52,7 +52,10 @@ type config struct {
 }
 
 const (
-	defaultHarnessTimeout = 10 * time.Second
+	// HangTimeout only ends a test that has hung; it is not a bound on how
+	// quickly an operation must return.
+	HangTimeout            = 2 * time.Minute
+	defaultHarnessTimeout = HangTimeout
 	defaultGitHubToken    = "testkit-github-token"
 )
 

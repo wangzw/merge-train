@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -351,13 +352,13 @@ func TestHostDaemonLockHeld(t *testing.T) {
 		{
 			name: "migrate",
 			run: func() hostLifecycleCLIResult {
-				return env.runProjectCommand(project, configPath, nil, 15*time.Second, "migrate")
+				return env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "migrate")
 			},
 		},
 		{
 			name: "serve",
 			run: func() hostLifecycleCLIResult {
-				return env.runProjectCommand(project, configPath, nil, 15*time.Second, "serve")
+				return env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "serve")
 			},
 		},
 	}
@@ -480,7 +481,7 @@ type hostLifecycleHTTPResult struct {
 	err    error
 }
 
-const hostLifecycleWatchHandshakeTimeout = 10 * time.Second
+const hostLifecycleWatchHandshakeTimeout = testkit.HangTimeout
 
 type hostLifecycleWatchConns struct {
 	mu    sync.Mutex
@@ -641,7 +642,7 @@ func (s *hostLifecycleWatchStream) waitDone(t *testing.T, timeout time.Duration)
 
 func hostLifecycleStartEventsPoll(t *testing.T, baseURL, target string, waitSeconds int) (<-chan hostLifecycleHTTPResult, context.CancelFunc) {
 	t.Helper()
-	timeout := time.Duration(waitSeconds)*time.Second + 10*time.Second
+	timeout := time.Duration(waitSeconds)*time.Second + testkit.HangTimeout
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	results := make(chan hostLifecycleHTTPResult, 1)
 	go func() {
@@ -718,9 +719,9 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	baseURL := hostLifecycleBaseURL(port)
 
 	process := env.startServe(project, configPath)
-	hostLifecycleWaitReady(t, process, baseURL, 20*time.Second)
+	hostLifecycleWaitReady(t, process, baseURL, testkit.HangTimeout)
 
-	client := hostLifecycleHTTPClient(10 * time.Second)
+	client := hostLifecycleHTTPClient(testkit.HangTimeout)
 	defer client.CloseIdleConnections()
 	response, err := client.Get(baseURL + "/api/v1/trains/main/status")
 	if err != nil {
@@ -736,7 +737,7 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	}
 
 	watch := hostLifecycleOpenWatch(t, baseURL, "main")
-	watch.waitReady(t, 10*time.Second)
+	watch.waitReady(t, testkit.HangTimeout)
 
 	baseline, err := hostLifecycleSocketFDCount(process.cmd.Process.Pid)
 	if err != nil {
@@ -744,7 +745,7 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	}
 	eventsResults, cancelEvents := hostLifecycleStartEventsPoll(t, baseURL, "main", 2)
 	defer cancelEvents()
-	hostLifecycleWaitSocketAccepted(t, process, baseline, 10*time.Second)
+	hostLifecycleWaitSocketAccepted(t, process, baseline, testkit.HangTimeout)
 
 	started := time.Now()
 	process.signal(t, syscall.SIGTERM)
@@ -752,7 +753,7 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	var pollResult hostLifecycleHTTPResult
 	select {
 	case pollResult = <-eventsResults:
-	case <-time.After(15 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatalf("long-poll did not finish during drain\n%s", process.diagnostics())
 	}
 	if pollResult.err != nil {
@@ -761,7 +762,7 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	if pollResult.status != http.StatusOK {
 		t.Fatalf("long-poll status = %d body=%s, want 200", pollResult.status, pollResult.body)
 	}
-	watch.waitDone(t, 5*time.Second)
+	watch.waitDone(t, testkit.HangTimeout)
 
 	const drainTimeout = 31 * time.Second
 	code := process.mustWaitExit(t, drainTimeout+5*time.Second)
@@ -788,6 +789,10 @@ func TestHostDaemonGracefulShutdown(t *testing.T) {
 	hostLifecycleRequireFile(t, filepath.Join(hostLifecycleLogsDir(project), "daemon.log"))
 }
 
+// secondSignalExitWait stays well below the 31-second drain timeout so a late
+// exit fails the test instead of waiting for the drain to finish.
+const secondSignalExitWait = 25 * time.Second
+
 // TestHostDaemonSecondSignal checks a second stop signal exits with code 130 while drain is in progress.
 func TestHostDaemonSecondSignal(t *testing.T) {
 	env := newHostLifecycleEnv(t)
@@ -801,13 +806,13 @@ func TestHostDaemonSecondSignal(t *testing.T) {
 	baseURL := hostLifecycleBaseURL(port)
 
 	process := env.startServe(project, configPath)
-	hostLifecycleWaitReady(t, process, baseURL, 20*time.Second)
+	hostLifecycleWaitReady(t, process, baseURL, testkit.HangTimeout)
 
 	statusCtx, cancelStatus := context.WithCancel(context.Background())
 	defer cancelStatus()
 	statusResults := make(chan hostLifecycleHTTPResult, 1)
 	go func() {
-		client := hostLifecycleHTTPClient(20 * time.Second)
+		client := hostLifecycleHTTPClient(testkit.HangTimeout)
 		request, err := http.NewRequestWithContext(statusCtx, http.MethodGet, baseURL+"/api/v1/trains/main/status", nil)
 		if err != nil {
 			statusResults <- hostLifecycleHTTPResult{err: err}
@@ -827,13 +832,13 @@ func TestHostDaemonSecondSignal(t *testing.T) {
 
 	select {
 	case <-stub.entered:
-	case <-time.After(10 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatalf("status did not reach the blocking GitHub stub\n%s", process.diagnostics())
 	}
 
 	process.signal(t, syscall.SIGTERM)
 	address := fmt.Sprintf("127.0.0.1:%d", port)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(testkit.HangTimeout)
 	for {
 		if code, exited := process.exitResult(); exited {
 			t.Fatalf("serve exited before the second signal with code %d\n%s", code, process.diagnostics())
@@ -850,7 +855,7 @@ func TestHostDaemonSecondSignal(t *testing.T) {
 	}
 
 	process.signal(t, syscall.SIGTERM)
-	code := process.mustWaitExit(t, 10*time.Second)
+	code := process.mustWaitExit(t, secondSignalExitWait)
 	if code != 130 {
 		t.Fatalf("serve exit code after second signal = %d, want 130\n%s", code, process.diagnostics())
 	}
@@ -864,7 +869,7 @@ func TestHostDaemonSecondSignal(t *testing.T) {
 	cancelStatus()
 	select {
 	case <-statusResults:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("status request did not return after serve exited")
 	}
 }

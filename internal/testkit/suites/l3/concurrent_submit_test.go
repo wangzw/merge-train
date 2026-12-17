@@ -24,7 +24,7 @@ func newConcurrentAPI(t *testing.T, h *testkit.Harness) *concurrentAPI {
 	return &concurrentAPI{
 		t:      t,
 		base:   h.BaseURL(),
-		client: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		client: &http.Client{Timeout: testkit.HangTimeout, Transport: &http.Transport{Proxy: nil}},
 	}
 }
 
@@ -96,7 +96,7 @@ func concurrentSetup(t *testing.T) (*testkit.Harness, *concurrentAPI, string) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(30*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.Start()

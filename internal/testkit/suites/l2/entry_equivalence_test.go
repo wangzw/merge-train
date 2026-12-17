@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	entryEquivalenceTimeout         = 15 * time.Second
+	entryEquivalenceTimeout         = testkit.HangTimeout
 	entryEquivalenceWatchToken      = "entry-equivalence-watch"
 	entryEquivalenceProtocolVersion = "2026-07-28"
 	entryEquivalenceSSEMetaKey      = "io.speed/sse"

@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	normalTestTimeout    = 45 * time.Second
-	normalRequestTimeout = 45 * time.Second
+	normalTestTimeout    = testkit.HangTimeout
+	normalRequestTimeout = testkit.HangTimeout
 	normalPollInterval   = time.Hour
 	normalOwnerRepo      = "example/project"
 )

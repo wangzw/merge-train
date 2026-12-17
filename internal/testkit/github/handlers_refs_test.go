@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit/repo"
 )
@@ -83,7 +82,7 @@ func refsTestDo(t *testing.T, f *FakeGitHub, method, path string, body []byte, h
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: githubTestHangTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)

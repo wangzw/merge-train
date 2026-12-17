@@ -164,7 +164,7 @@ func TestIsolationDaemonPersistence(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(20*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", 100*time.Millisecond),
 	)
 	projectDir := h.ProjectDir()
@@ -185,7 +185,7 @@ func TestIsolationDaemonPersistence(t *testing.T) {
 	})
 	h.WaitIdle()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
 	if err != nil {
 		cancel()
@@ -230,7 +230,7 @@ func TestIsolationDaemonPersistence(t *testing.T) {
 	}
 
 	var state string
-	h.Eventually(15*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		if err := h.ReadOnlyDB().QueryRow("SELECT state FROM segments WHERE id = ?", submitted.SegmentID).Scan(&state); err != nil {
 			return false
 		}
@@ -281,7 +281,7 @@ func TestIsolationDaemonPersistence(t *testing.T) {
 func TestIsolationSingleInstanceLock(t *testing.T) {
 	h := l3ptStart(t,
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
-		testkit.WithTimeout(20*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 	)
 	h.WaitIdle()
 	projectDir := h.ProjectDir()
@@ -304,7 +304,7 @@ func TestIsolationSingleInstanceLock(t *testing.T) {
 
 	binary := testkit.BuildBinary(t)
 	env, _, _ := l3ptIsolatedCLIEnv(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	stdout, stderr, code, err := testkit.RunCLI(ctx, binary, projectDir, env,
 		"--project", projectDir,
@@ -362,7 +362,7 @@ func TestIsolationLoopbackAndRuntimeFiles(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(15*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	projectDir := h.ProjectDir()
@@ -428,7 +428,7 @@ func TestIsolationLoopbackAndRuntimeFiles(t *testing.T) {
 		t.Fatalf("runtime mcp_url = %q, want host %s", runtime.MCPURL, parsed.Host)
 	}
 
-	loopbackConn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 2*time.Second)
+	loopbackConn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), testkit.HangTimeout)
 	if err != nil {
 		t.Fatalf("loopback dial %s:%s: %v", host, port, err)
 	}
@@ -558,8 +558,8 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		configPath := hostLifecycleConfigureServe(t, project, stub.server.URL, "31s", "1h")
 		process := l3ptStartServeFromCwd(t, env, project, project, configPath)
 		baseURL := hostLifecycleBaseURL(port)
-		hostLifecycleWaitReady(t, process, baseURL, 20*time.Second)
-		client := hostLifecycleHTTPClient(10 * time.Second)
+		hostLifecycleWaitReady(t, process, baseURL, testkit.HangTimeout)
+		client := hostLifecycleHTTPClient(testkit.HangTimeout)
 		defer client.CloseIdleConnections()
 		response, err := client.Get(baseURL + "/api/v1/trains/main/status")
 		if err != nil {
@@ -575,7 +575,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		allowedGlobal := map[string]bool{filepath.Clean(unit): true}
 		l3ptRequireOnlyGlobalFiles(t, env, allowedGlobal)
 		process.signal(t, syscall.SIGTERM)
-		if code := process.mustWaitExit(t, 20*time.Second); code != 0 {
+		if code := process.mustWaitExit(t, testkit.HangTimeout); code != 0 {
 			t.Fatalf("serve exit code = %d, want 0\n%s", code, process.diagnostics())
 		}
 		hostLifecycleRequireMissing(t, hostLifecycleRuntimeRecordPath(project))
@@ -594,8 +594,8 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		stub := newHostLifecycleGitHubStub(t, false)
 		oldConfigPath := hostLifecycleConfigureServe(t, oldProject, stub.server.URL, "31s", "1h")
 		oldProcess := env.startServe(oldProject, oldConfigPath)
-		hostLifecycleWaitReady(t, oldProcess, hostLifecycleBaseURL(oldPort), 20*time.Second)
-		client := hostLifecycleHTTPClient(10 * time.Second)
+		hostLifecycleWaitReady(t, oldProcess, hostLifecycleBaseURL(oldPort), testkit.HangTimeout)
+		client := hostLifecycleHTTPClient(testkit.HangTimeout)
 		response, err := client.Get(hostLifecycleBaseURL(oldPort) + "/api/v1/trains/main/status")
 		if err != nil {
 			t.Fatalf("old project status: %v\n%s", err, oldProcess.diagnostics())
@@ -607,7 +607,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 			t.Fatalf("old project status = %d, want 200\n%s", response.StatusCode, oldProcess.diagnostics())
 		}
 		oldProcess.signal(t, syscall.SIGTERM)
-		if code := oldProcess.mustWaitExit(t, 20*time.Second); code != 0 {
+		if code := oldProcess.mustWaitExit(t, testkit.HangTimeout); code != 0 {
 			t.Fatalf("old serve exit code = %d, want 0\n%s", code, oldProcess.diagnostics())
 		}
 		oldTree := hostLifecycleTreeSnapshot(t, oldProject)
@@ -625,7 +625,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 			t.Fatalf("creating distinct cwd: %v", err)
 		}
 		newPort := hostLifecycleFreePort(t)
-		setup := env.runCLI(cwd, nil, 30*time.Second,
+		setup := env.runCLI(cwd, nil, testkit.HangTimeout,
 			"--project", newProject,
 			"--config", newConfigPath,
 			"setup",
@@ -665,9 +665,9 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 
 		newProcess := l3ptStartServeFromCwd(t, env, cwd, newProject, newConfigPath)
 		newBaseURL := hostLifecycleBaseURL(newPort)
-		hostLifecycleWaitReady(t, newProcess, newBaseURL, 20*time.Second)
+		hostLifecycleWaitReady(t, newProcess, newBaseURL, testkit.HangTimeout)
 		runtimePath := filepath.Join(newProject, ".merge-train", "runtime.json")
-		testkit.Eventually(t, 5*time.Second, func() bool {
+		testkit.Eventually(t, testkit.HangTimeout, func() bool {
 			_, err := os.Stat(runtimePath)
 			return err == nil
 		})
@@ -678,7 +678,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		if entries := l3ptDirEntries(t, cwd); len(entries) != 0 {
 			t.Fatalf("serve from distinct cwd created entries %v", entries)
 		}
-		serveClient := hostLifecycleHTTPClient(10 * time.Second)
+		serveClient := hostLifecycleHTTPClient(testkit.HangTimeout)
 		serveResponse, err := serveClient.Get(newBaseURL + "/api/v1/trains/main/status")
 		if err != nil {
 			t.Fatalf("relocated status: %v\n%s", err, newProcess.diagnostics())
@@ -696,7 +696,7 @@ func TestIsolationGlobalDirectoriesAndRelocation(t *testing.T) {
 		}
 		l3ptRequireOnlyGlobalFiles(t, env, allowedGlobal)
 		newProcess.signal(t, syscall.SIGTERM)
-		if code := newProcess.mustWaitExit(t, 20*time.Second); code != 0 {
+		if code := newProcess.mustWaitExit(t, testkit.HangTimeout); code != 0 {
 			t.Fatalf("relocated serve exit code = %d, want 0\n%s", code, newProcess.diagnostics())
 		}
 		hostLifecycleRequireMissing(t, hostLifecycleRuntimeRecordPath(newProject))

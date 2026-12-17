@@ -31,7 +31,7 @@ func newExternalAPI(t *testing.T, h *testkit.Harness) *externalAPI {
 	return &externalAPI{
 		t:      t,
 		base:   h.BaseURL(),
-		client: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		client: &http.Client{Timeout: testkit.HangTimeout, Transport: &http.Transport{Proxy: nil}},
 	}
 }
 
@@ -105,7 +105,7 @@ func (a *externalAPI) events(target string) ([]testkit.Event, int64, bool) {
 
 func externalWaitActions(t *testing.T, h *testkit.Harness) {
 	t.Helper()
-	testkit.Eventually(t, 20*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		var pending int
 		if err := h.ReadOnlyDB().QueryRow("SELECT COUNT(*) FROM actions WHERE status = 'pending'").Scan(&pending); err != nil {
 			return false
@@ -172,7 +172,7 @@ func TestExternalChangeVoidsOpenSegments(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(30*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.Start()

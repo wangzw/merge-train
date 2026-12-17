@@ -24,7 +24,7 @@ import (
 
 func l2StartHarness(t *testing.T, opts ...Option) *Harness {
 	t.Helper()
-	all := append([]Option{WithTier(TierL2), WithTimeout(10 * time.Second)}, opts...)
+	all := append([]Option{WithTier(TierL2), WithTimeout(HangTimeout)}, opts...)
 	h := NewHarness(t, all...)
 	h.Start()
 	return h
@@ -36,7 +36,7 @@ func l2Do(t *testing.T, h *Harness, method, path, body string, headers map[strin
 	if body != "" {
 		reader = strings.NewReader(body)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, h.BaseURL()+path, reader)
 	if err != nil {
@@ -257,7 +257,7 @@ func TestHarnessL2StartStopAndEndpoints(t *testing.T) {
 		t.Fatalf("log file lacks listener record for %s:\n%s", address, logData)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
 	if err != nil {
@@ -335,7 +335,7 @@ func TestHarnessL2ParallelListeners(t *testing.T) {
 	const count = 4
 	harnesses := make([]*Harness, count)
 	for i := range harnesses {
-		harnesses[i] = NewHarness(t, WithTier(TierL2), WithTimeout(15*time.Second))
+		harnesses[i] = NewHarness(t, WithTier(TierL2), WithTimeout(HangTimeout))
 	}
 	start := make(chan struct{})
 	errs := make(chan error, count)
@@ -659,7 +659,7 @@ func TestHarnessL2RestartPreservesState(t *testing.T) {
 	if status, _, body := l2Do(t, h, http.MethodGet, "/ready", "", nil); status != http.StatusOK {
 		t.Fatalf("GET /ready after Restart status = %d, body=%s", status, body)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	var paused int
 	if err := h.ReadOnlyDB().QueryRowContext(ctx, "SELECT paused FROM targets WHERE target = ?", "main").Scan(&paused); err != nil {

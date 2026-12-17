@@ -32,6 +32,7 @@ func TestStatusReturnsWhileGitHubRequestIsSlow(t *testing.T) {
 	const branchPath = "/repos/example/project/git/ref/heads/main"
 	const slowDelay = 4 * time.Second
 	const statusBudget = 2 * time.Second
+	syncWait := slowDelay + testkit.HangTimeout
 	beforeRequests := statusAvailabilityBranchRequests(h, branchPath)
 	h.GitHub().Inject(testkit.Fault{
 		Endpoint: "GET " + branchPath,
@@ -43,7 +44,7 @@ func TestStatusReturnsWhileGitHubRequestIsSlow(t *testing.T) {
 	syncDone := make(chan struct{})
 	go func() {
 		defer close(syncDone)
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.BaseURL()+frTargetPath("main", "/sync"), nil)
 		if err != nil {
@@ -67,23 +68,23 @@ func TestStatusReturnsWhileGitHubRequestIsSlow(t *testing.T) {
 			if syncErr != nil {
 				t.Errorf("slow train.sync error: %v", syncErr)
 			}
-		case <-time.After(slowDelay + 8*time.Second):
-			t.Errorf("slow train.sync did not finish within %s", slowDelay+8*time.Second)
+		case <-time.After(syncWait):
+			t.Errorf("slow train.sync did not finish within %s", syncWait)
 		}
 	})
 
-	h.Eventually(3*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		return statusAvailabilityBranchRequests(h, branchPath) > beforeRequests
 	})
 
-	statusCtx, cancel := context.WithTimeout(context.Background(), statusBudget)
-	defer cancel()
-	req, err := http.NewRequestWithContext(statusCtx, http.MethodGet, h.BaseURL()+frTargetPath("main", "/status"), nil)
+	req, err := http.NewRequest(http.MethodGet, h.BaseURL()+frTargetPath("main", "/status"), nil)
 	if err != nil {
 		t.Fatalf("building train.status request: %v", err)
 	}
+	statusCtx, cancel := context.WithTimeout(context.Background(), statusBudget)
+	defer cancel()
 	started := time.Now()
-	resp, err := statusAvailabilityHTTPClient.Do(req)
+	resp, err := statusAvailabilityHTTPClient.Do(req.WithContext(statusCtx))
 	elapsed := time.Since(started)
 	if err != nil {
 		t.Fatalf("GET train.status while GitHub request is delayed: %v after %s", err, elapsed)

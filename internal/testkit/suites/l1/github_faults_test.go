@@ -21,7 +21,7 @@ var ghFaultClockStart = time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 
 func ghFaultContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -37,7 +37,7 @@ func ghFaultHarnessWith(t *testing.T, beforeStart func(*testkit.Harness), opts .
 		testkit.WithTier(testkit.TierL1),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithClockStart(ghFaultClockStart),
-		testkit.WithTimeout(5 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", 10*time.Minute),
 	}
 	base = append(base, opts...)
@@ -311,7 +311,7 @@ func ghFaultAdvanceUntilDone(t *testing.T, h *testkit.Harness, done <-chan error
 	t.Helper()
 	var result error
 	finished := false
-	h.Eventually(3*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		h.Clock().Advance(step)
 		select {
 		case result = <-done:
@@ -331,7 +331,7 @@ func ghFaultWaitSignal(t *testing.T, signal <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-signal:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }
@@ -690,7 +690,7 @@ func TestGitHubFaultsTimeoutRetainsAndResumes(t *testing.T) {
 	var outcome syncOutcome
 	select {
 	case outcome = <-syncDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("Sync did not return after the reconciliation timeout")
 	}
 	perr := ghFaultRequireProblem(t, outcome.err, http.StatusGatewayTimeout, "timeout")
@@ -700,7 +700,7 @@ func TestGitHubFaultsTimeoutRetainsAndResumes(t *testing.T) {
 
 	releaseGate()
 	h.WaitIdle()
-	h.Eventually(5*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		requests := ghFaultRequests(h.GitHub(), isCheckRun)
 		if len(requests) <= beforeCheckRuns {
 			return false
@@ -859,7 +859,7 @@ func TestGitHubFaultsRequiredChecksRunnersAndRerun(t *testing.T) {
 	if resp.State != "checking" {
 		t.Fatalf("Retry state = %q, want checking", resp.State)
 	}
-	h.Eventually(3*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		h.Clock().Advance(250 * time.Millisecond)
 		rows := ghFaultActionsByKind(ghFaultActionRows(t, h), "rerun_failed_jobs")
 		return len(rows) == 1 && rows[0].Status == "done"

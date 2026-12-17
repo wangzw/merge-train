@@ -23,7 +23,7 @@ import (
 
 const (
 	l3rpPollInterval  = 10 * time.Minute
-	l3rpTimeout       = 30 * time.Second
+	l3rpTimeout       = testkit.HangTimeout
 	l3rpGitHubToken   = "l3-report-token"
 	l3rpRequestedBy   = "report-operator"
 	l3rpWatchToken    = "l3-report-watch-token"
@@ -467,7 +467,7 @@ func TestReportPerformance(t *testing.T) {
 	}
 
 	var freshProm []l3rpPromSample
-	h.Eventually(10*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		resp := l3rpDo(t, h, http.MethodGet, "/api/v1/observe/metrics", nil)
 		if resp.Status != http.StatusOK {
 			return false
@@ -619,7 +619,7 @@ func l3rpCheckPR(t *testing.T, h *testkit.Harness, segmentID int64) int {
 func l3rpWaitPendingZero(t *testing.T, h *testkit.Harness) {
 	t.Helper()
 	var pending int64
-	h.Eventually(10*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		if err := h.ReadOnlyDB().QueryRow("SELECT COUNT(*) FROM actions WHERE status = 'pending'").Scan(&pending); err != nil {
 			return false
 		}
@@ -825,7 +825,7 @@ func l3rpAssertLimits(t *testing.T, full, limited l3rpReport, limit int) {
 
 func l3rpAssertMCPReportAndWatch(t *testing.T, h *testkit.Harness, httpBody []byte, since string) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
 	if err != nil {

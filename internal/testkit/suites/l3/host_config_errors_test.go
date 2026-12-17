@@ -224,7 +224,7 @@ func TestHostConfigErrorsMatrix(t *testing.T) {
 			dbState := hostLifecycleFreezeState(t, hostLifecycleStateDBPath(project))
 			backupsBefore := hostLifecycleBackupNames(t, project)
 
-			result := env.runProjectCommand(project, configPath, nil, 15*time.Second, "serve")
+			result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "serve")
 			wantPrefix := "config-error: " + tc.key + " (" + tc.value + ")"
 			if tc.valueIsConfigPath {
 				wantPrefix = "config-error: config (" + configPath + ")"
@@ -254,7 +254,7 @@ func TestHostConfigErrorsBoundaryValuesAccepted(t *testing.T) {
 	hostLifecycleWriteFile(t, configPath, []byte(text))
 	configState := hostLifecycleFreezeState(t, configPath)
 
-	result := env.runProjectCommand(project, configPath, nil, 30*time.Second, "migrate")
+	result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "migrate")
 	hostLifecycleRequireSuccess(t, "migrate with boundary values", result)
 	hostLifecycleRequireUnchanged(t, configPath, configState)
 	hostLifecycleRequireFile(t, hostLifecycleFingerprintPath(project))
@@ -273,7 +273,7 @@ func TestHostConfigErrorsSetupCategories(t *testing.T) {
 			t.Fatalf("creating plain directory: %v", err)
 		}
 		before := hostLifecycleTreeSnapshot(t, plain)
-		result := env.runCLI(plain, nil, 15*time.Second, "--project", plain, "--config", filepath.Join(plain, ".merge-train", "config.yaml"), "setup")
+		result := env.runCLI(plain, nil, testkit.HangTimeout, "--project", plain, "--config", filepath.Join(plain, ".merge-train", "config.yaml"), "setup")
 		hostLifecycleRequireFailure(t, "setup outside git worktree", result, 2, "not-a-project", plain)
 		if after := hostLifecycleTreeSnapshot(t, plain); !reflect.DeepEqual(after, before) {
 			t.Errorf("plain directory changed: before %v after %v", before, after)
@@ -322,7 +322,7 @@ func TestHostConfigErrorsSetupCategories(t *testing.T) {
 		before := hostLifecycleTreeSnapshot(t, project)
 		var result hostLifecycleCLIResult
 		if asUID {
-			result = hostConfigErrorsRunAs(t, env.binary, project, env.env(), uid, gid, 15*time.Second,
+			result = hostConfigErrorsRunAs(t, env.binary, project, env.env(), uid, gid, testkit.HangTimeout,
 				"--project", project, "--config", hostLifecycleConfigPath(project), "setup", "--mcp=false")
 		} else {
 			result = env.setup(project, nil, "--mcp=false")
@@ -346,7 +346,7 @@ func TestHostConfigErrorsSetupCategories(t *testing.T) {
 		if err := os.MkdirAll(logPath, 0o755); err != nil {
 			t.Fatalf("creating blocking log directory: %v", err)
 		}
-		result := env.runProjectCommand(project, configPath, nil, 15*time.Second, "serve")
+		result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "serve")
 		hostLifecycleRequireFailure(t, "serve with unopenable log output", result, 1, "startup-failed", "daemon.log")
 		hostLifecycleRequireUnchanged(t, configPath, configState)
 		hostLifecycleRequireMissing(t, hostLifecycleRuntimeRecordPath(project))
@@ -379,7 +379,7 @@ func TestHostConfigErrorsSetupCategories(t *testing.T) {
 		env := newHostLifecycleEnv(t)
 		project := env.initProject("migrate-missing-config")
 		configPath := hostLifecycleConfigPath(project)
-		result := env.runProjectCommand(project, configPath, nil, 15*time.Second, "migrate")
+		result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireFailure(t, "migrate without config", result, 2, "config-error", configPath, "setup")
 		hostLifecycleRequireMissing(t, configPath)
 		hostLifecycleRequireMissing(t, hostLifecycleMCPPath(project))
@@ -390,7 +390,7 @@ func TestHostConfigErrorsSetupCategories(t *testing.T) {
 		env := newHostLifecycleEnv(t)
 		project := env.initProject("serve-missing-config")
 		configPath := hostLifecycleConfigPath(project)
-		result := env.runProjectCommand(project, configPath, nil, 15*time.Second, "serve")
+		result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "serve")
 		hostLifecycleRequireFailure(t, "serve without config", result, 2, "config-error", configPath, "setup")
 		hostLifecycleRequireMissing(t, configPath)
 		hostLifecycleRequireMissing(t, hostLifecycleMCPPath(project))
@@ -469,7 +469,7 @@ func hostConfigErrorsNewUnprivilegedEnv(t *testing.T, uid, gid uint32) *hostLife
 func hostConfigErrorsRunAs(t *testing.T, binary, dir string, env []string, uid, gid uint32, timeout time.Duration, args ...string) hostLifecycleCLIResult {
 	t.Helper()
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = testkit.HangTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

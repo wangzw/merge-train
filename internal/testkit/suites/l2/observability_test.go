@@ -299,7 +299,7 @@ func obsDoCtx(t *testing.T, h *testkit.Harness, ctx context.Context, method, pat
 
 func obsDo(t *testing.T, h *testkit.Harness, method, path, body string) (int, http.Header, []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	return obsDoCtx(t, h, ctx, method, path, body)
 }
@@ -375,7 +375,7 @@ func obsTargetPath(target string) string {
 func obsHarnessOptions() []testkit.Option {
 	return []testkit.Option{
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(10 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", "24h"),
 		testkit.WithConfigOverride("train.cleanup-interval", "24h"),
 	}
@@ -1550,7 +1550,7 @@ func TestObservabilityEventsLongPoll(t *testing.T) {
 
 // TestObservabilityEventsPageBudget checks the 512 KiB page budget, near-256 KiB single event return and cursor continuation.
 func TestObservabilityEventsPageBudget(t *testing.T) {
-	h := obsNewHarness(t, testkit.WithTimeout(30*time.Second))
+	h := obsNewHarness(t, testkit.WithTimeout(testkit.HangTimeout))
 	h.Start()
 	base := obsInitMain(t, h)
 	obsProtectMain(h)
@@ -1950,7 +1950,7 @@ func TestObservabilityReportHistory(t *testing.T) {
 		t.Fatalf("limited aggregates = checks %+v rates %+v, want full window %+v/%+v", limited.Checks, limited.Rates, report.Checks, report.Rates)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
 	if err != nil {

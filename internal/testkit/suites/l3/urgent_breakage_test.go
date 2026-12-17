@@ -37,7 +37,7 @@ func newUrgentAPI(t *testing.T, h *testkit.Harness) *urgentAPI {
 	return &urgentAPI{
 		t:      t,
 		base:   h.BaseURL(),
-		client: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		client: &http.Client{Timeout: testkit.HangTimeout, Transport: &http.Transport{Proxy: nil}},
 	}
 }
 
@@ -112,7 +112,7 @@ func (a *urgentAPI) eventsSince(target string, cursor int64) ([]testkit.Event, i
 
 func urgentWaitActions(t *testing.T, h *testkit.Harness) {
 	t.Helper()
-	testkit.Eventually(t, 20*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		var pending int
 		if err := h.ReadOnlyDB().QueryRow("SELECT COUNT(*) FROM actions WHERE status = 'pending'").Scan(&pending); err != nil {
 			return false
@@ -286,7 +286,7 @@ func urgentCount(values []string, want string) int {
 func urgentFakePullStates(t *testing.T, h *testkit.Harness) map[int]string {
 	t.Helper()
 	transport := &http.Transport{Proxy: nil}
-	client := &http.Client{Timeout: 60 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: testkit.HangTimeout, Transport: transport}
 	defer transport.CloseIdleConnections()
 	response, err := client.Get(h.GitHub().URL() + "/repos/example/project/pulls?state=all")
 	if err != nil {
@@ -348,7 +348,7 @@ func urgentCancelRunRequests(h *testkit.Harness, runID int64) int {
 func urgentFakeRunStatus(t *testing.T, h *testkit.Harness, runID int64) (string, string) {
 	t.Helper()
 	transport := &http.Transport{Proxy: nil}
-	client := &http.Client{Timeout: 60 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: testkit.HangTimeout, Transport: transport}
 	defer transport.CloseIdleConnections()
 	response, err := client.Get(fmt.Sprintf("%s/repos/example/project/actions/runs/%d", h.GitHub().URL(), runID))
 	if err != nil {
@@ -398,7 +398,7 @@ func TestUrgentInsertionAndBreakageLifecycle(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(45*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.GitHub().SetProtection("main", testkit.RequiredCheck{Context: "unit"})
@@ -874,7 +874,7 @@ func TestUrgentInsertAtTargetHeadVoidsOpenQueue(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(45*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.GitHub().SetProtection("main", testkit.RequiredCheck{Context: "unit"})

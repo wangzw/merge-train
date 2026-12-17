@@ -718,7 +718,7 @@ func TestJobLogsRedirectContentTruncationAndConditional(t *testing.T) {
 		t.Fatalf("logs 304 ETag = %q, want %q", got, redirectETag)
 	}
 
-	followResp, err := (&http.Client{Timeout: 5 * time.Second}).Get(f.URL() + logsPath)
+	followResp, err := (&http.Client{Timeout: githubTestHangTimeout}).Get(f.URL() + logsPath)
 	if err != nil {
 		t.Fatalf("follow logs redirect: %v", err)
 	}

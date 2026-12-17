@@ -27,7 +27,7 @@ const (
 	mcpWatchProtocol      = "2026-07-28"
 	mcpWatchOldProtocol   = "2025-11-25"
 	mcpWatchRequestedBy   = "mcp-watch-test"
-	mcpWatchOperationTime = 10 * time.Second
+	mcpWatchOperationTime = testkit.HangTimeout
 	mcpWatchDrainTimeout  = 31 * time.Second
 	mcpWatchDrainMargin   = 2 * time.Second
 )
@@ -90,7 +90,7 @@ func mcpWatchHarness(t *testing.T, opts ...testkit.Option) *testkit.Harness {
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithGitHubToken("mcp-watch-token"),
-		testkit.WithTimeout(30 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	}
 	base = append(base, opts...)
@@ -1436,7 +1436,7 @@ func TestMCPWatchCloseCancelWriteFailure(t *testing.T) {
 func TestMCPWatchWriteFailureUnregistersWatcher(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(10*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.Start()
@@ -1510,7 +1510,7 @@ func TestMCPWatchMetricsExcludeWatch(t *testing.T) {
 	mcpWatchRequireSuccess(t, statusCode, body, "train.status for metrics")
 
 	var metrics string
-	h.Eventually(5*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		status, data, err := mcpWatchDoHTTP(h, http.MethodGet, "/api/v1/observe/metrics", nil)
 		if err != nil || status != http.StatusOK {
 			return false

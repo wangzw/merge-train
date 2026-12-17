@@ -7,7 +7,6 @@ import (
 	"net"
 	"sync"
 	"testing"
-	"time"
 )
 
 // TestPortsParallelLoopbackListeners checks parallel :0 listeners yield distinct log-derived addresses.
@@ -29,7 +28,7 @@ func TestPortsParallelLoopbackListeners(t *testing.T) {
 			defer func() { _ = listener.Close() }()
 			name := fmt.Sprintf("listener-%d", index)
 			logger.Info(listenerLogMessage, "listener", name, "address", listener.Addr().String(), "configured", loopbackEphemeralAddress)
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 			defer cancel()
 			address, err := capture.waitAddress(ctx, name)
 			if err != nil {

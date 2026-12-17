@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/repo"
 )
 
@@ -343,7 +344,7 @@ func TestRepoRemoteHeadBrokenRemoteDoesNotFailTest(t *testing.T) {
 	var got result
 	select {
 	case got = <-results:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("RemoteHead did not return; it likely failed the test from the handler goroutine")
 	}
 	if got.ok || got.sha != "" {

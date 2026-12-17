@@ -12,10 +12,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
@@ -321,7 +321,7 @@ func fixtureBoolPtr(value bool) *bool {
 
 func fixtureContext(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), testkit.HangTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }

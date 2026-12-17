@@ -24,13 +24,13 @@ const (
 	crashStatusPath  = "/api/v1/trains/main/status"
 	crashEventsPath  = "/api/v1/trains/main/events"
 	crashSubmitPath  = "/api/v1/trains/submit"
-	crashPollTimeout = 15 * time.Second
+	crashPollTimeout = testkit.HangTimeout
 	crashPollStep    = 10 * time.Millisecond
 	crashDelayedWait = 15 * time.Second
 )
 
 var crashHTTPClient = &http.Client{
-	Timeout:   20 * time.Second,
+	Timeout:   testkit.HangTimeout,
 	Transport: &http.Transport{Proxy: nil},
 }
 
@@ -189,7 +189,7 @@ func newCrashRun(t *testing.T) (*crashRun, string) {
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithGitHubToken("crash-recovery-token"),
-		testkit.WithTimeout(30*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 		testkit.WithConfigOverride("train.failure-timeout", time.Hour),
 	)

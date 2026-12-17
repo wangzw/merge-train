@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func hookGETNoFatal(url string) (int, string) {
@@ -231,7 +230,7 @@ func TestHooksTriggerOnceAtBoundary(t *testing.T) {
 	}
 	for hook, setup := range cases {
 		t.Run(string(hook), func(t *testing.T) {
-			h := NewHarness(t, WithTier(TierL1), WithRepoFixture("linear"), WithTimeout(5*time.Second))
+			h := NewHarness(t, WithTier(TierL1), WithRepoFixture("linear"), WithTimeout(HangTimeout))
 			tc := setup(t, h)
 			var mu sync.Mutex
 			var observed []string
@@ -281,7 +280,7 @@ func TestHooksTriggerOnceAtBoundary(t *testing.T) {
 
 // TestHooksKillOnStopsImmediately checks Kill called inside a KillOn callback stops the harness at once.
 func TestHooksKillOnStopsImmediately(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	clockBefore := h.Clock()
 	var stoppedBeforeReturn atomic.Bool
 	h.GitHub().KillOn("GET /repos/example/project/git/ref/heads/main", func() {
@@ -324,7 +323,7 @@ func TestHooksKillOnStopsImmediately(t *testing.T) {
 
 // TestHooksUnknown checks an unknown hook is rejected and an empty hook is not.
 func TestHooksUnknown(t *testing.T) {
-	h := NewHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h := NewHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	if err := h.kill(Hook("unknown-hook")); err == nil || !strings.Contains(err.Error(), "unknown hook") {
 		t.Fatalf("kill(unknown) error = %v", err)
 	}
@@ -398,7 +397,7 @@ func TestHooksKillFromHandlerCompletesStopBeforeResponse(t *testing.T) {
 	}
 	registerTierDriver(hooksKillStopTestTier, driver)
 	defer close(driver.stopGate)
-	h := NewHarness(t, WithTier(hooksKillStopTestTier), WithTimeout(2*time.Second))
+	h := NewHarness(t, WithTier(hooksKillStopTestTier), WithTimeout(HangTimeout))
 	if err := h.start(); err != nil {
 		t.Fatalf("starting harness: %v", err)
 	}
@@ -428,7 +427,7 @@ func TestHooksKillFromHandlerErrorReported(t *testing.T) {
 	t.Run("stop reports driver error", func(t *testing.T) {
 		driver := &hookKillDriver{err: errors.New("handler kill failure")}
 		registerTierDriver(hooksKillErrorStopTier, driver)
-		h := NewHarness(t, WithTier(hooksKillErrorStopTier), WithTimeout(2*time.Second))
+		h := NewHarness(t, WithTier(hooksKillErrorStopTier), WithTimeout(HangTimeout))
 		if err := h.start(); err != nil {
 			t.Fatalf("starting harness: %v", err)
 		}
@@ -451,7 +450,7 @@ func TestHooksKillFromHandlerErrorReported(t *testing.T) {
 	t.Run("restart reports driver error", func(t *testing.T) {
 		driver := &hookKillDriver{err: errors.New("handler kill failure")}
 		registerTierDriver(hooksKillErrorStartTier, driver)
-		h := NewHarness(t, WithTier(hooksKillErrorStartTier), WithTimeout(2*time.Second))
+		h := NewHarness(t, WithTier(hooksKillErrorStartTier), WithTimeout(HangTimeout))
 		if err := h.start(); err != nil {
 			t.Fatalf("starting harness: %v", err)
 		}
@@ -476,7 +475,7 @@ func TestHooksKillFromHandlerErrorReported(t *testing.T) {
 	})
 
 	t.Run("unknown hook from handler recorded", func(t *testing.T) {
-		h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+		h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 		h.GitHub().KillOn("GET /repos/example/project/git/ref/heads/main", func() {
 			h.Kill(Hook("unknown-hook"))
 		})

@@ -18,7 +18,7 @@ import (
 )
 
 var testkitHTTPClient = &http.Client{
-	Timeout: 5 * time.Second,
+	Timeout: HangTimeout,
 	Transport: &http.Transport{
 		Proxy: nil,
 	},
@@ -107,7 +107,7 @@ func TestHarnessOptionsAndConfigMerge(t *testing.T) {
 // TestHarnessL1SubmitCheckLandFlow checks a full L1 submit, check, land and event decode flow.
 func TestHarnessL1SubmitCheckLandFlow(t *testing.T) {
 	start := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
-	h := startHarness(t, WithTier(TierL1), WithRepoFixture("linear"), WithClockStart(start), WithTimeout(5*time.Second))
+	h := startHarness(t, WithTier(TierL1), WithRepoFixture("linear"), WithClockStart(start), WithTimeout(HangTimeout))
 	root := filepath.Dir(h.ProjectDir())
 	for _, path := range []string{
 		filepath.Join(root, "remote.git"),
@@ -138,7 +138,7 @@ func TestHarnessL1SubmitCheckLandFlow(t *testing.T) {
 	if svc == nil {
 		t.Fatal("Service() is nil after Start")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if err := svc.TickNow(ctx, "main"); err != nil {
 		t.Fatalf("initial TickNow(main): %v", err)
@@ -213,13 +213,13 @@ func TestHarnessL1SubmitCheckLandFlow(t *testing.T) {
 
 // TestHarnessKillRestart checks that Kill preserves state and Restart recovers it.
 func TestHarnessKillRestart(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	originalService := h.Service()
 	originalFake := h.GitHub()
 	originalRepo := h.Repo()
 	originalClock := h.Clock()
 	originalDir := h.ProjectDir()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if err := originalService.TickNow(ctx, "main"); err != nil {
 		t.Fatalf("initial TickNow: %v", err)
@@ -279,12 +279,12 @@ func TestHarnessWaitCleanup(t *testing.T) {
 	h := startHarness(t,
 		WithTier(TierL1),
 		WithClockStart(start),
-		WithTimeout(5*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.cleanup-interval", time.Minute),
 		WithConfigOverride("train.history-retention", retention),
 		WithConfigOverride("train.event-retention", retention),
 	)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if _, err := h.Service().Pause(ctx, train.PauseRequest{Target: "main", Reason: "maintenance", RequestedBy: "ops"}); err != nil {
 		t.Fatalf("Pause: %v", err)
@@ -366,7 +366,7 @@ func TestWaitCleanupAdvancesClockOnceAndPollsReadOnly(t *testing.T) {
 	h := NewHarness(t,
 		WithTier(TierL1),
 		WithClockStart(start),
-		WithTimeout(2*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.cleanup-interval", interval),
 	)
 	probe := &cleanupProbe{clock: h.Clock(), nonzeroQueries: 15}

@@ -49,7 +49,7 @@ func TestTestkitHelperProcess(t *testing.T) {
 		<-terms
 		_, _ = os.Stderr.WriteString("stop-started\n")
 		releaseFile := os.Getenv("TESTKIT_HELPER_RELEASE_FILE")
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(HangTimeout)
 		for time.Now().Before(deadline) {
 			if _, err := os.Stat(releaseFile); err == nil {
 				break

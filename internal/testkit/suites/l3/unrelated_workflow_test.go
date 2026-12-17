@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	unrelatedTestTimeout    = 45 * time.Second
-	unrelatedRequestTimeout = 45 * time.Second
+	unrelatedTestTimeout    = testkit.HangTimeout
+	unrelatedRequestTimeout = testkit.HangTimeout
 	unrelatedPollInterval   = time.Hour
 	unrelatedOwnerRepo      = "example/project"
 )

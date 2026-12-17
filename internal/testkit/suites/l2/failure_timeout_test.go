@@ -19,7 +19,7 @@ import (
 var (
 	frClockStart = time.Date(2026, 1, 15, 9, 0, 0, 0, time.UTC)
 	frHTTPClient = &http.Client{
-		Timeout: 30 * time.Second,
+		Timeout: testkit.HangTimeout,
 		Transport: &http.Transport{
 			Proxy: nil,
 		},
@@ -61,7 +61,7 @@ func frStartHarness(t *testing.T, opts ...testkit.Option) *testkit.Harness {
 		testkit.WithTier(testkit.TierL2),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithClockStart(frClockStart),
-		testkit.WithTimeout(30 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", "8760h"),
 	}
 	h := testkit.NewHarness(t, append(base, opts...)...)

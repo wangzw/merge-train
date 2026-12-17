@@ -10,7 +10,7 @@ import (
 
 // TestReadOnlyDBRejectsWrites checks single-connection read-only access and refused writes.
 func TestReadOnlyDBRejectsWrites(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	db := h.ReadOnlyDB()
 	if db == nil {
 		t.Fatal("ReadOnlyDB() is nil")
@@ -24,7 +24,7 @@ func TestReadOnlyDBRejectsWrites(t *testing.T) {
 	if stats := db.Stats(); stats.MaxOpenConnections != 1 {
 		t.Fatalf("read-only MaxOpenConnections = %d, want 1", stats.MaxOpenConnections)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	var tables int
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").Scan(&tables); err != nil {

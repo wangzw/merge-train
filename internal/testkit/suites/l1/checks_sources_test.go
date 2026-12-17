@@ -18,12 +18,12 @@ func checksSourcesStart(t *testing.T, opts ...testkit.Option) (*testkit.Harness,
 	options := []testkit.Option{
 		testkit.WithTier(testkit.TierL1),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(5 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	}
 	h := testkit.NewHarness(t, append(options, opts...)...)
 	h.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	t.Cleanup(cancel)
 	if err := h.Service().TickNow(ctx, "main"); err != nil {
 		t.Fatalf("initial TickNow(main): %v", err)
@@ -252,7 +252,7 @@ func TestChecksSourcesPlanUnavailableProtection(t *testing.T) {
 	})
 	periodicSeq := checksSourcesLastSeq(h)
 	h.Clock().Advance(time.Hour)
-	testkit.Eventually(t, 5*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		for _, req := range checksSourcesRequestsAfter(h, periodicSeq) {
 			if req.Method == http.MethodGet && strings.HasSuffix(req.Path, "/commits/"+head+"/status") {
 				return true
@@ -294,14 +294,14 @@ func TestChecksSourcesPlanUnavailableProtection(t *testing.T) {
 	})
 	// tickerLoop and capacityPoller both arm After(poll-interval); cleanup uses
 	// a different interval, so two pending 1h timers mean the ticker re-armed.
-	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancelWait()
 	if err := h.Clock().WaitForPendingAfter(waitCtx, time.Hour, 2); err != nil {
 		t.Fatalf("waiting for periodic ticker to re-arm: %v", err)
 	}
 	h.Clock().Advance(time.Hour)
 	logPath := filepath.Join(h.ProjectDir(), ".merge-train", "logs", "daemon.log")
-	testkit.Eventually(t, 5*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		data, err := os.ReadFile(logPath)
 		return err == nil && strings.Contains(string(data), secondTickMarker)
 	})

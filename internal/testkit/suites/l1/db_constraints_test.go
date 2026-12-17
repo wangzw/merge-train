@@ -38,12 +38,12 @@ func dbConStart(t *testing.T, opts ...testkit.Option) (*testkit.Harness, context
 	base := []testkit.Option{
 		testkit.WithTier(testkit.TierL1),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(5 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	}
 	h := testkit.NewHarness(t, append(base, opts...)...)
 	h.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	t.Cleanup(cancel)
 	if err := h.Service().TickNow(ctx, "main"); err != nil {
 		t.Fatalf("initial TickNow(main): %v", err)

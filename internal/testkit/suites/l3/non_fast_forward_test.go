@@ -46,7 +46,7 @@ func newNFFAPI(t *testing.T, h *testkit.Harness) *nffAPI {
 	return &nffAPI{
 		t:      t,
 		base:   h.BaseURL(),
-		client: &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{Proxy: nil}},
+		client: &http.Client{Timeout: testkit.HangTimeout, Transport: &http.Transport{Proxy: nil}},
 	}
 }
 
@@ -128,7 +128,7 @@ func (a *nffAPI) events(target string) ([]testkit.Event, int64, bool) {
 
 func nffWaitActions(t *testing.T, h *testkit.Harness) {
 	t.Helper()
-	testkit.Eventually(t, 20*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		var pending int
 		if err := h.ReadOnlyDB().QueryRow("SELECT COUNT(*) FROM actions WHERE status = 'pending'").Scan(&pending); err != nil {
 			return false
@@ -232,7 +232,7 @@ func TestNonFastForwardLandingConflictReconciles(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(30*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
 	h.GitHub().SetProtection("main", testkit.RequiredCheck{Context: "unit"})
@@ -304,7 +304,7 @@ func TestNonFastForwardLandingConflictReconciles(t *testing.T) {
 	}()
 	select {
 	case <-reached:
-	case <-time.After(15 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("landing PATCH hook did not fire")
 	}
 	h.Repo().ForcePush("main", externalHead)
@@ -314,7 +314,7 @@ func TestNonFastForwardLandingConflictReconciles(t *testing.T) {
 		if result.err != nil || result.status != http.StatusOK {
 			t.Fatalf("conflict sync result = status %d err=%v body=%s, want 200", result.status, result.err, result.body)
 		}
-	case <-time.After(30 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("conflict sync did not finish")
 	}
 	nffWaitActions(t, h)

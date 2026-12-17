@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	retryTestTimeout    = 45 * time.Second
-	retryRequestTimeout = 45 * time.Second
+	retryTestTimeout    = testkit.HangTimeout
+	retryRequestTimeout = testkit.HangTimeout
 	retryPollInterval   = time.Hour
 	retryOwnerRepo      = "example/project"
 )

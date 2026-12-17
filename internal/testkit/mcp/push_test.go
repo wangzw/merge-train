@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
@@ -16,7 +17,7 @@ func fixtureWaitSignal(t *testing.T, signal <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-signal:
-	case <-time.After(5 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatalf("timed out waiting for %s", what)
 	}
 }

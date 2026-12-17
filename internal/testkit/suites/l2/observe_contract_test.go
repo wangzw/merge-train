@@ -37,7 +37,7 @@ func observeTestStart(t *testing.T, opts ...testkit.Option) *testkit.Harness {
 	all := []testkit.Option{
 		testkit.WithTier(testkit.TierL2),
 		testkit.WithClockStart(observeTestClockStart),
-		testkit.WithTimeout(15 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 	}
 	all = append(all, opts...)
 	h := testkit.NewHarness(t, all...)
@@ -47,7 +47,7 @@ func observeTestStart(t *testing.T, opts ...testkit.Option) *testkit.Harness {
 
 func observeTestDo(t *testing.T, h *testkit.Harness, method, path string, body []byte, headers map[string]string) observeTestResponse {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	var reader *bytes.Reader
 	if body != nil {
@@ -978,7 +978,7 @@ func TestObserveChangesContract(t *testing.T) {
 			waitSum     float64
 			waitSumSeen bool
 		)
-		h.Eventually(5*time.Second, func() bool {
+		h.Eventually(testkit.HangTimeout, func() bool {
 			metricsResponse := observeTestObserveGet(t, h, "/api/v1/observe/metrics", map[string]string{"Accept": observeTestAcceptV1})
 			observeTestRequireStatus(t, metricsResponse, http.StatusOK)
 			metricsBody = string(metricsResponse.body)

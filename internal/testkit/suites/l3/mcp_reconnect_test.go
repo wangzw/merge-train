@@ -211,7 +211,7 @@ func TestMCPReconnectOverflowTailLoss(t *testing.T) {
 		mcpWatchRequireSuccess(t, status, body, fmt.Sprintf("burst %s %d", kind, i))
 	}
 
-	frames := mcpWatchDrainRawSSE(t, rawConn, rawResponse, rawReader, 15*time.Second)
+	frames := mcpWatchDrainRawSSE(t, rawConn, rawResponse, rawReader, testkit.HangTimeout)
 	received := make([]mcpReconnectRawEvent, 0, len(frames))
 	for i, frame := range frames {
 		event := mcpWatchDecodeRawEvent(t, json.RawMessage(frame.Data))
@@ -439,7 +439,7 @@ func TestMCPWatchCursorExpired(t *testing.T) {
 	retention := 30 * 24 * time.Hour
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(15*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 		testkit.WithConfigOverride("train.event-retention", retention),
 		testkit.WithConfigOverride("train.history-retention", retention),

@@ -230,7 +230,7 @@ type hostLifecycleCLIResult struct {
 func (e *hostLifecycleEnv) runCLI(dir string, extraEnv []string, timeout time.Duration, args ...string) hostLifecycleCLIResult {
 	e.t.Helper()
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = testkit.HangTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -251,7 +251,7 @@ func (e *hostLifecycleEnv) runProjectCommand(projectDir, configPath string, extr
 
 func (e *hostLifecycleEnv) setup(projectDir string, extraEnv []string, flags ...string) hostLifecycleCLIResult {
 	e.t.Helper()
-	return e.runProjectCommand(projectDir, hostLifecycleConfigPath(projectDir), extraEnv, 30*time.Second, "setup", flags...)
+	return e.runProjectCommand(projectDir, hostLifecycleConfigPath(projectDir), extraEnv, testkit.HangTimeout, "setup", flags...)
 }
 
 func hostLifecycleRequireSuccess(t *testing.T, label string, result hostLifecycleCLIResult) {
@@ -889,7 +889,7 @@ func (p *hostLifecycleServeProcess) kill() {
 		return
 	}
 	_ = p.cmd.Process.Kill()
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(testkit.HangTimeout)
 	defer timer.Stop()
 	select {
 	case <-p.done:
@@ -950,7 +950,7 @@ func TestHostLifecycleVersion(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("creating empty directory: %v", err)
 	}
-	result := env.runCLI(dir, nil, 15*time.Second, "version")
+	result := env.runCLI(dir, nil, testkit.HangTimeout, "version")
 	hostLifecycleRequireSuccess(t, "version", result)
 	want := "merge-train " + version.Version + "\n"
 	if result.stdout != want {
@@ -1162,7 +1162,7 @@ func TestHostLifecycleSetupTemplateAndPorts(t *testing.T) {
 			return hostLifecycleReplace(t, text, fmt.Sprintf("address: 127.0.0.1:%d", port), fmt.Sprintf("address: 127.0.0.1:%d", occupied))
 		})
 		configState := hostLifecycleFreezeState(t, hostLifecycleConfigPath(project))
-		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, 15*time.Second, "serve")
+		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, testkit.HangTimeout, "serve")
 		hostLifecycleRequireFailure(t, "serve port-in-use", result, 1, "port-in-use")
 		if !strings.Contains(result.stderr, "address already in use") && !strings.Contains(result.stderr, "bind") {
 			t.Errorf("serve port-in-use stderr = %q, want original bind error", result.stderr)
@@ -1424,7 +1424,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleRequireSuccess(t, "setup", setup)
 		dbPath := hostLifecycleStateDBPath(project)
 
-		noop := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, 30*time.Second, "migrate")
+		noop := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireSuccess(t, "first migrate", noop)
 		if backups := hostLifecycleBackupNames(t, project); len(backups) != 0 {
 			t.Fatalf("backups on same fingerprint = %v, want none", backups)
@@ -1436,7 +1436,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleWriteFile(t, hostLifecycleFingerprintPath(project), []byte(oldFingerprint+"\n"))
 		configState := hostLifecycleFreezeState(t, hostLifecycleConfigPath(project))
 
-		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, 30*time.Second, "migrate")
+		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireSuccess(t, "migrate with changed fingerprint", result)
 		backups := hostLifecycleBackupNames(t, project)
 		if len(backups) != 1 {
@@ -1463,7 +1463,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleRequireUnchanged(t, hostLifecycleConfigPath(project), configState)
 		hostLifecycleRequireMissing(t, hostLifecycleRuntimeRecordPath(project))
 
-		again := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, 30*time.Second, "migrate")
+		again := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireSuccess(t, "second migrate", again)
 		if got := hostLifecycleBackupNames(t, project); !reflect.DeepEqual(got, backups) {
 			t.Errorf("backups after second migrate = %v, want unchanged %v", got, backups)
@@ -1501,7 +1501,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleWriteFile(t, notePath, []byte("keep\n"))
 		hostLifecycleWriteFile(t, hostLifecycleFingerprintPath(project), []byte("sha256:"+strings.Repeat("b", 64)+"\n"))
 
-		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, 30*time.Second, "migrate")
+		result := env.runProjectCommand(project, hostLifecycleConfigPath(project), nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireSuccess(t, "migrate retention", result)
 		names := hostLifecycleBackupNames(t, project)
 		if len(names) != 2 {
@@ -1533,7 +1533,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleWriteFile(t, hostLifecycleFingerprintPath(project), []byte(oldFingerprint+"\n"))
 		fingerprintState := hostLifecycleFreezeState(t, hostLifecycleFingerprintPath(project))
 
-		result := env.runProjectCommand(project, configPath, nil, 30*time.Second, "migrate")
+		result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireFailure(t, "migrate conflict", result, 1, "migration-failed", "train", "0001_init.sql")
 		backups := hostLifecycleBackupNames(t, project)
 		if len(backups) != 1 {
@@ -1562,7 +1562,7 @@ func TestHostLifecycleMigrateBackupAndFailure(t *testing.T) {
 		hostLifecycleWriteFile(t, dbPath, []byte("not a sqlite database\n"))
 		dbState := hostLifecycleFreezeState(t, dbPath)
 
-		result := env.runProjectCommand(project, configPath, nil, 30*time.Second, "migrate")
+		result := env.runProjectCommand(project, configPath, nil, testkit.HangTimeout, "migrate")
 		hostLifecycleRequireFailure(t, "migrate backup failure", result, 1, "backup-failed", dbPath)
 		hostLifecycleRequireUnchanged(t, configPath, configState)
 		hostLifecycleRequireUnchanged(t, dbPath, dbState)

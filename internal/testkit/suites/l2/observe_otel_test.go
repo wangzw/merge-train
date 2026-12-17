@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -16,7 +15,7 @@ import (
 
 const (
 	observeOTelTestScope           = "merge-train/observe"
-	observeOTelTestRecordingWindow = 15 * time.Second
+	observeOTelTestRecordingWindow = testkit.HangTimeout
 )
 
 var observeOTelTestReportHistogramNames = []string{

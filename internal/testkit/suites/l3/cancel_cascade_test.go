@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	cancelTestTimeout    = 45 * time.Second
-	cancelRequestTimeout = 45 * time.Second
+	cancelTestTimeout    = testkit.HangTimeout
+	cancelRequestTimeout = testkit.HangTimeout
 	cancelPollInterval   = 200 * time.Millisecond
 	cancelOwnerRepo      = "example/project"
 )

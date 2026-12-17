@@ -10,10 +10,14 @@ import (
 	"github.com/wangzw/merge-train/internal/testkit/github"
 )
 
+// assertTestHangTimeout matches testkit.HangTimeout. Package-internal assert
+// tests cannot import testkit because testkit imports assert.
+const assertTestHangTimeout = 2 * time.Minute
+
 // TestEventuallyImmediateSuccess checks that Eventually returns a satisfied condition on the first call without waiting.
 func TestEventuallyImmediateSuccess(t *testing.T) {
 	calls := 0
-	Eventually(t, time.Second, func() bool {
+	Eventually(t, assertTestHangTimeout, func() bool {
 		calls++
 		return true
 	})
@@ -25,7 +29,7 @@ func TestEventuallyImmediateSuccess(t *testing.T) {
 // TestEventuallyWithImmediateSuccessSkipsDiagnostics checks that diagnostics are not evaluated when the condition is already satisfied.
 func TestEventuallyWithImmediateSuccessSkipsDiagnostics(t *testing.T) {
 	diagnostics := 0
-	EventuallyWith(t, time.Second, func() bool { return true }, func() string {
+	EventuallyWith(t, assertTestHangTimeout, func() bool { return true }, func() string {
 		diagnostics++
 		return "should not be evaluated"
 	})
@@ -37,7 +41,7 @@ func TestEventuallyWithImmediateSuccessSkipsDiagnostics(t *testing.T) {
 // TestEventuallySucceedsAfterMultiplePolls checks that Eventually keeps polling until the condition becomes true.
 func TestEventuallySucceedsAfterMultiplePolls(t *testing.T) {
 	calls := 0
-	Eventually(t, 2*time.Second, func() bool {
+	Eventually(t, assertTestHangTimeout, func() bool {
 		calls++
 		return calls >= 3
 	})

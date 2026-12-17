@@ -142,7 +142,7 @@ func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 		}
 		slowDone <- err
 	}()
-	h.Eventually(2*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		return len(cancelLogTrainRequests(h)) > beforeSlow
 	})
 	slowCancel()
@@ -152,7 +152,7 @@ func TestCanceledWatchAndEventsRequestsLogNoWarnOrError(t *testing.T) {
 		t.Fatal("train.watch blocked in registration did not return after client cancellation")
 	}
 
-	h.Eventually(2*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		lines := cancelLogLines(t, h)
 		if len(lines) < baseline {
 			return false

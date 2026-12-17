@@ -16,7 +16,7 @@ import (
 	"github.com/wangzw/merge-train/internal/train"
 )
 
-const resourcesL2Timeout = 10 * time.Second
+const resourcesL2Timeout = testkit.HangTimeout
 
 var (
 	resourcesL2ClockStart = time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)

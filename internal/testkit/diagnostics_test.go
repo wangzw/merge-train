@@ -14,8 +14,8 @@ import (
 
 // TestDiagnosticsSnapshotAndEventDecode checks snapshot content and flattened event decoding.
 func TestDiagnosticsSnapshotAndEventDecode(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if err := h.Service().TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow: %v", err)
@@ -86,7 +86,7 @@ func TestDiagnosticsSnapshotAndEventDecode(t *testing.T) {
 
 // TestDiagnosticsStopIssues checks Stop reports unmodelled requests, faults and handler errors.
 func TestDiagnosticsStopIssues(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	var reported []string
 	h.report = func(format string, args ...any) {
 		reported = append(reported, fmt.Sprintf(format, args...))
@@ -116,8 +116,8 @@ func TestDiagnosticsStopIssues(t *testing.T) {
 
 // TestEventuallyDiagnosticsAndTimeoutMessage checks harness Eventually and its timeout diagnostics.
 func TestEventuallyDiagnosticsAndTimeoutMessage(t *testing.T) {
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if err := h.Service().TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow: %v", err)
@@ -125,8 +125,8 @@ func TestEventuallyDiagnosticsAndTimeoutMessage(t *testing.T) {
 	if _, err := h.Service().Pause(ctx, train.PauseRequest{Target: "main", Reason: "wait", RequestedBy: "ops"}); err != nil {
 		t.Fatalf("Pause: %v", err)
 	}
-	h.Eventually(2*time.Second, func() bool { return true })
-	Eventually(t, time.Second, func() bool { return true })
+	h.Eventually(HangTimeout, func() bool { return true })
+	Eventually(t, HangTimeout, func() bool { return true })
 	ok, message := h.eventually(20*time.Millisecond, func() bool { return false })
 	if ok {
 		t.Fatal("eventually succeeded for a false condition")

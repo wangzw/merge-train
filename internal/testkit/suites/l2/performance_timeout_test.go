@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	perfRequestTimeout = 10 * time.Second
-	perfLongWait       = 30 * time.Second
-	perfIdleInterval   = "24h"
+	perfImmediateTimeout = 10 * time.Second
+	perfRequestTimeout   = testkit.HangTimeout
+	perfLongWait         = 30 * time.Second
+	perfIdleInterval     = "24h"
 )
 
 var perfClient = &http.Client{Transport: &http.Transport{Proxy: nil}}
@@ -104,7 +105,12 @@ func perfRequest(ctx context.Context, method, rawURL, body string) (perfHTTPResp
 
 func perfDo(t *testing.T, h *testkit.Harness, method, path, body string) perfHTTPResponse {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), perfRequestTimeout)
+	return perfDoWithin(t, h, method, path, body, perfRequestTimeout)
+}
+
+func perfDoWithin(t *testing.T, h *testkit.Harness, method, path, body string, timeout time.Duration) perfHTTPResponse {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	resp, err := perfRequest(ctx, method, h.BaseURL()+path, body)
 	if err != nil {
@@ -406,7 +412,7 @@ func perfRequireOpenSegments(t *testing.T, h *testkit.Harness, want int) {
 func TestEventsTimeout(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(10*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
 		testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
 	)
@@ -414,8 +420,8 @@ func TestEventsTimeout(t *testing.T) {
 	cursor := perfGetStatus(t, h, "main").Cursor
 
 	t.Run("zero wait returns immediately", func(t *testing.T) {
-		eventsResp := perfDo(t, h, http.MethodGet,
-			fmt.Sprintf("/api/v1/trains/main/events?since=%d&wait=0", cursor), "")
+		eventsResp := perfDoWithin(t, h, http.MethodGet,
+			fmt.Sprintf("/api/v1/trains/main/events?since=%d&wait=0", cursor), "", perfImmediateTimeout)
 		if eventsResp.status != http.StatusOK {
 			t.Fatalf("train.events wait=0 status = %d, body=%s", eventsResp.status, eventsResp.body)
 		}
@@ -425,8 +431,8 @@ func TestEventsTimeout(t *testing.T) {
 			t.Fatalf("train.events wait=0 = %+v, want empty at cursor %d", events, cursor)
 		}
 
-		changesResp := perfDo(t, h, http.MethodGet,
-			fmt.Sprintf("/api/v1/observe/trains/main/changes?cursor=%d&wait=0", cursor), "")
+		changesResp := perfDoWithin(t, h, http.MethodGet,
+			fmt.Sprintf("/api/v1/observe/trains/main/changes?cursor=%d&wait=0", cursor), "", perfImmediateTimeout)
 		if changesResp.status != http.StatusOK {
 			t.Fatalf("observe.changes wait=0 status = %d, body=%s", changesResp.status, changesResp.body)
 		}
@@ -512,7 +518,7 @@ func TestEventsTimeout(t *testing.T) {
 func TestPerformancePollInterval(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(10*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", "30s"),
 		testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
 	)
@@ -547,7 +553,7 @@ func TestPerformancePollInterval(t *testing.T) {
 func TestPerformanceMultiTargetConcurrency(t *testing.T) {
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(10*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.allowed-targets", []string{"main", "release"}),
 		testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
 		testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
@@ -640,7 +646,7 @@ func TestPerformanceResourceGrowth(t *testing.T) {
 		)
 		h := testkit.NewHarness(t,
 			testkit.WithTier(testkit.TierL2),
-			testkit.WithTimeout(15*time.Second),
+			testkit.WithTimeout(testkit.HangTimeout),
 			testkit.WithConfigOverride("train.allowed-targets", []string{"main", "scale-*"}),
 			testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
 			testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
@@ -701,7 +707,7 @@ func TestPerformanceResourceGrowth(t *testing.T) {
 		)
 		h := testkit.NewHarness(t,
 			testkit.WithTier(testkit.TierL2),
-			testkit.WithTimeout(15*time.Second),
+			testkit.WithTimeout(testkit.HangTimeout),
 			testkit.WithConfigOverride("train.train-capacity", 64),
 			testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
 			testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),

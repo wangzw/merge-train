@@ -16,7 +16,7 @@ import (
 	"github.com/wangzw/merge-train/internal/train"
 )
 
-const resourcesL3Timeout = 20 * time.Second
+const resourcesL3Timeout = testkit.HangTimeout
 
 // resourcesL3PollInterval keeps pending reservation expiry beyond the test deadline so sync drives ticks deterministically.
 const resourcesL3PollInterval = 10 * time.Minute
@@ -172,7 +172,7 @@ func TestResourcesL3CrossTargetCapacity(t *testing.T) {
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithGitHubToken("testkit-github-token"),
-		testkit.WithTimeout(20*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.allowed-targets", []string{"main", "integ/*"}),
 		testkit.WithConfigOverride("train.max-concurrent-jobs", 1),
 		testkit.WithConfigOverride("train.poll-interval", resourcesL3PollInterval),
@@ -230,7 +230,7 @@ func TestResourcesL3CrossTargetCapacity(t *testing.T) {
 
 	h.WaitIdle()
 	baseURL := h.BaseURL()
-	h.Eventually(10*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		statuses := make([]train.StatusResponse, 0, len(targets))
 		for _, target := range targets {
 			status, ok := resourcesL3TryStatus(baseURL, target)
@@ -298,7 +298,7 @@ func TestResourcesL3CrossTargetCapacity(t *testing.T) {
 	h.WaitIdle()
 	testkit.RequireSegmentState(t, h, int(winnerSeg.SegmentID), "voided")
 
-	h.Eventually(10*time.Second, func() bool {
+	h.Eventually(testkit.HangTimeout, func() bool {
 		status, ok := resourcesL3TryStatus(baseURL, loserTarget)
 		if !ok || len(status.Segments) != 1 {
 			return false

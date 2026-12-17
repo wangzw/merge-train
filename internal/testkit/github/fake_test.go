@@ -16,6 +16,10 @@ import (
 	"time"
 )
 
+// githubTestHangTimeout matches testkit.HangTimeout. Package-internal github
+// tests cannot import testkit because testkit imports github.
+const githubTestHangTimeout = 2 * time.Minute
+
 func init() {
 	registerRoute("GET", "/repos/{owner}/{repo}/__test_core__/single", false, coreTestSingleHandler)
 	registerRoute("GET", "/repos/{owner}/{repo}/__test_core__/list", true, coreTestListHandler)
@@ -106,7 +110,7 @@ func newCoreTestFake(t *testing.T, configure func(*Config)) *FakeGitHub {
 
 func newCoreHTTPClient() *http.Client {
 	return &http.Client{
-		Timeout: 5 * time.Second,
+		Timeout: githubTestHangTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -150,7 +154,7 @@ func coreDecodeBody(t *testing.T, body []byte, target any) {
 
 func coreWaitForRecordedRequests(t *testing.T, f *FakeGitHub, count int) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(githubTestHangTimeout)
 	for {
 		if len(f.Requests()) >= count {
 			return
@@ -552,8 +556,9 @@ func TestFaultDelayAndCancellationSkipSideEffects(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("canceled request did not return promptly")
 	}
+	elapsed = time.Since(cancelStart)
 	f3.Close()
-	if elapsed := time.Since(cancelStart); elapsed > 500*time.Millisecond {
+	if elapsed > 500*time.Millisecond {
 		t.Fatalf("canceled delayed request took %v to stop", elapsed)
 	}
 	if got := f3.store.pushRestrictionFor("__test_marker__"); got != "" {

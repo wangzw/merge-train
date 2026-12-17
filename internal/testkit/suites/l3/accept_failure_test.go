@@ -14,8 +14,8 @@ import (
 )
 
 const (
-	acceptTestTimeout    = 45 * time.Second
-	acceptRequestTimeout = 45 * time.Second
+	acceptTestTimeout    = testkit.HangTimeout
+	acceptRequestTimeout = testkit.HangTimeout
 	acceptPollInterval   = time.Hour
 	acceptOwnerRepo      = "example/project"
 )

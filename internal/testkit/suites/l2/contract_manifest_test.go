@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/mcp"
@@ -96,7 +95,7 @@ type contractManifestFile struct {
 
 func contractManifestGet(t *testing.T, baseURL, path string) (int, []byte) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+path, nil)
 	if err != nil {
@@ -131,10 +130,10 @@ func TestContractManifestMatchesToolsList(t *testing.T) {
 
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(15*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 	)
 	h.Start()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
 	if err != nil {
@@ -235,7 +234,7 @@ func TestContractManifestOpenAPIMergesObserveFragment(t *testing.T) {
 
 	h := testkit.NewHarness(t,
 		testkit.WithTier(testkit.TierL2),
-		testkit.WithTimeout(15*time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 	)
 	h.Start()
 	status, body := contractManifestGet(t, h.BaseURL(), "/openapi.json")

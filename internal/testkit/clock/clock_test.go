@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/clock"
 )
 
@@ -235,7 +236,7 @@ func TestWaitForPendingAfter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("WaitForPendingAfter after arming timer = %v, want nil", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(testkit.HangTimeout):
 		t.Fatal("timed out waiting for After registration notification")
 	}
 
@@ -259,7 +260,7 @@ func TestWaitForWaitersTracksRegistrations(t *testing.T) {
 		t.Fatalf("WaitForWaiters(cancelled) error = %v, want context.Canceled", err)
 	}
 
-	ctx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancelWait := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancelWait()
 	done := make(chan error, 1)
 	go func() { done <- c.WaitForWaiters(ctx, deadline, 2) }()

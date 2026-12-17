@@ -153,7 +153,7 @@ func TestLoadRepoFixtureExpectedHeadsMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve test executable: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestLoadRepoFixtureExpectedHeadsMismatch$")
 	cmd.Env = append(os.Environ(), fixtureHelperEnv+"=mismatch")

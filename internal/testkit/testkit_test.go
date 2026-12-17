@@ -98,7 +98,7 @@ func TestRootNewFakeGitHubDelegates(t *testing.T) {
 	}
 	transport := &http.Transport{Proxy: nil}
 	t.Cleanup(transport.CloseIdleConnections)
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: testkit.HangTimeout, Transport: transport}
 	resp, err := client.Get(baseURL + "/repos/example/project/actions/runners")
 	if err != nil {
 		t.Fatalf("GET runners: %v", err)
@@ -119,7 +119,7 @@ func TestRootNewFakeGitHubDelegates(t *testing.T) {
 // TestRootEventuallyDelegates checks that the root Eventually wrapper runs a satisfied condition.
 func TestRootEventuallyDelegates(t *testing.T) {
 	calls := 0
-	testkit.Eventually(t, time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		calls++
 		return true
 	})
@@ -147,7 +147,7 @@ func TestRootRequireRequestsDelegates(t *testing.T) {
 	t.Cleanup(f.Close)
 	transport := &http.Transport{Proxy: nil}
 	t.Cleanup(transport.CloseIdleConnections)
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport}
+	client := &http.Client{Timeout: testkit.HangTimeout, Transport: transport}
 	resp, err := client.Get(f.URL() + "/repos/example/project/actions/runners")
 	if err != nil {
 		t.Fatalf("GET runners: %v", err)

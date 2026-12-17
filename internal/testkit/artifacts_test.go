@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/wangzw/merge-train/internal/train"
 )
@@ -17,8 +16,8 @@ func TestArtifactsCopyOnStop(t *testing.T) {
 	artifactRoot := t.TempDir()
 	t.Setenv("MERGE_TRAIN_TEST_ARTIFACTS", artifactRoot)
 
-	h := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	h := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
+	ctx, cancel := context.WithTimeout(context.Background(), HangTimeout)
 	defer cancel()
 	if err := h.Service().TickNow(ctx, "main"); err != nil {
 		t.Fatalf("TickNow: %v", err)
@@ -74,7 +73,7 @@ func TestArtifactsCopyOnStop(t *testing.T) {
 		t.Fatalf("sandbox temp directory was changed by artifact copying: %v", err)
 	}
 
-	h2 := startHarness(t, WithTier(TierL1), WithTimeout(5*time.Second))
+	h2 := startHarness(t, WithTier(TierL1), WithTimeout(HangTimeout))
 	h2.Stop()
 	dest2 := filepath.Join(artifactRoot, h2.packageTag, sanitizeArtifactPart(t.Name()), "2")
 	if _, err := os.Stat(filepath.Join(dest2, "state.db")); err != nil {

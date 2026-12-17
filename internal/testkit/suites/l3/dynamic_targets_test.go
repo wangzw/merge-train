@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	yamlv3 "go.yaml.in/yaml/v3"
 
@@ -78,7 +77,7 @@ func l3ptNewCLIProject(t *testing.T) *l3ptCLIProject {
 	env, _, _ := l3ptIsolatedCLIEnv(t)
 	configPath := filepath.Join(projectDir, ".merge-train", "config.yaml")
 	port := l3ptFreePort(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	stdout, stderr, code, err := testkit.RunCLI(ctx, binary, projectDir, env,
 		"--project", projectDir,
@@ -139,7 +138,7 @@ func l3ptSetLoopbackPort(t *testing.T, document map[string]any, port int) {
 
 func l3ptRequireServeConfigError(t *testing.T, project *l3ptCLIProject, fragments ...string) string {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	stdout, stderr, code, err := testkit.RunCLI(ctx, project.Binary, project.ProjectDir, project.Env,
 		"--project", project.ProjectDir,
@@ -606,7 +605,7 @@ func TestDynamicTargetsBranchRemovalLifecycle(t *testing.T) {
 		t.Fatal("remote integ/temp branch still exists after DeleteBranch")
 	}
 	l3ptRequireProblem(t, l3ptSyncHTTP(t, h, "integ/temp"), http.StatusNotFound, "not-found")
-	l3ptWatchUntilEnd(t, watch, 10*time.Second)
+	l3ptWatchUntilEnd(t, watch, testkit.HangTimeout)
 	watch.close()
 	urgentWaitActions(t, h)
 

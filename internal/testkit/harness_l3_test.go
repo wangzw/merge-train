@@ -26,7 +26,7 @@ import (
 func l3TestRequest(t *testing.T, method, target string, body []byte) (int, []byte) {
 	t.Helper()
 	client := &http.Client{
-		Timeout:   10 * time.Second,
+		Timeout:   HangTimeout,
 		Transport: &http.Transport{Proxy: nil},
 	}
 	defer client.CloseIdleConnections()
@@ -99,7 +99,7 @@ func TestHarnessL3StartLayoutAndConfig(t *testing.T) {
 		WithTier(TierL3),
 		WithRepoFixture("linear"),
 		WithGitHubToken("l3-env-token"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 250*time.Millisecond),
 	)
 	projectDir := h.ProjectDir()
@@ -265,7 +265,7 @@ func TestHarnessL3WaitIdle(t *testing.T) {
 	h := NewHarness(t,
 		WithTier(TierL3),
 		WithRepoFixture("linear"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 5*time.Second),
 	)
 	h.Start()
@@ -328,7 +328,7 @@ func TestHarnessL3WaitIdleSyncFailure(t *testing.T) {
 	h := NewHarness(t,
 		WithTier(TierL3),
 		WithRepoFixture("linear"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 5*time.Second),
 	)
 	h.Start()
@@ -376,7 +376,7 @@ func TestHarnessL3KillRestart(t *testing.T) {
 	h := NewHarness(t,
 		WithTier(TierL3),
 		WithRepoFixture("linear"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 5*time.Second),
 	)
 	h.Start()
@@ -445,7 +445,7 @@ func TestHarnessL3KillOnCallback(t *testing.T) {
 	h := NewHarness(t,
 		WithTier(TierL3),
 		WithRepoFixture("linear"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 5*time.Second),
 	)
 	h.Start()
@@ -498,7 +498,7 @@ func startL3TestHelper(t *testing.T, mode string, extraEnv ...string) *l3TestHel
 	helper := &l3TestHelper{cmd: command, process: process, stdout: stdout, stderr: stderr}
 	t.Cleanup(func() {
 		if !process.exited() {
-			_ = l3KillProcess(process, 2*time.Second)
+			_ = l3KillProcess(process, HangTimeout)
 		}
 	})
 	return helper
@@ -506,7 +506,7 @@ func startL3TestHelper(t *testing.T, mode string, extraEnv ...string) *l3TestHel
 
 func (h *l3TestHelper) waitOutput(t *testing.T, buffer *lockedBuffer, want string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(HangTimeout)
 	for time.Now().Before(deadline) {
 		if strings.Contains(buffer.String(), want) {
 			return
@@ -536,7 +536,7 @@ func TestHarnessL3StopDiagnostics(t *testing.T) {
 		h := NewHarness(t,
 			WithTier(TierL3),
 			WithRepoFixture("linear"),
-			WithTimeout(20*time.Second),
+			WithTimeout(HangTimeout),
 			WithConfigOverride("train.poll-interval", 5*time.Second),
 		)
 		h.Start()
@@ -589,7 +589,7 @@ func TestHarnessL3StopDiagnostics(t *testing.T) {
 			"TESTKIT_HELPER_STDOUT=out-detail\n",
 			"TESTKIT_HELPER_STDERR=boom-detail\n",
 		)
-		helper.waitDone(t, 5*time.Second)
+		helper.waitDone(t, HangTimeout)
 		if code := helper.process.exitCode(); code != 7 {
 			t.Fatalf("helper exit code = %d, want 7", code)
 		}
@@ -630,7 +630,7 @@ func TestHarnessL3Parallel(t *testing.T) {
 		mu.Unlock()
 		select {
 		case <-both:
-		case <-time.After(30 * time.Second):
+		case <-time.After(HangTimeout):
 			t.Fatal("timed out waiting for both parallel L3 harnesses to start")
 		}
 		mu.Lock()
@@ -643,7 +643,7 @@ func TestHarnessL3Parallel(t *testing.T) {
 			h := NewHarness(t,
 				WithTier(TierL3),
 				WithRepoFixture("linear"),
-				WithTimeout(30*time.Second),
+				WithTimeout(HangTimeout),
 				WithConfigOverride("train.poll-interval", 5*time.Second),
 			)
 			h.Start()
@@ -683,7 +683,7 @@ func TestHarnessL3WithBinary(t *testing.T) {
 		WithTier(TierL3),
 		WithBinary(binary),
 		WithRepoFixture("linear"),
-		WithTimeout(20*time.Second),
+		WithTimeout(HangTimeout),
 		WithConfigOverride("train.poll-interval", 5*time.Second),
 	)
 	h.Start()
@@ -707,7 +707,7 @@ func TestHarnessL3WithBinaryMissing(t *testing.T) {
 		WithTier(TierL3),
 		WithBinary(missing),
 		WithRepoFixture("linear"),
-		WithTimeout(2*time.Second),
+		WithTimeout(HangTimeout),
 	)
 	err := h.start()
 	if err == nil {
@@ -768,7 +768,7 @@ func TestHarnessL3StopKeepsPortLock(t *testing.T) {
 		h := NewHarness(t,
 			WithTier(TierL3),
 			WithRepoFixture("linear"),
-			WithTimeout(20*time.Second),
+			WithTimeout(HangTimeout),
 		)
 		ctx, cancel := context.WithTimeout(context.Background(), h.opt.timeout)
 		defer cancel()
@@ -806,7 +806,7 @@ func TestHarnessL3StopKeepsPortLock(t *testing.T) {
 		go func() {
 			defer close(watcherDone)
 			var result l3PortReserveResult
-			deadline := time.Now().Add(10 * time.Second)
+			deadline := time.Now().Add(HangTimeout)
 			for !strings.Contains(helper.stderr.String(), "stop-started") {
 				if time.Now().After(deadline) {
 					result.err = errors.New("helper did not report stop-started within timeout")

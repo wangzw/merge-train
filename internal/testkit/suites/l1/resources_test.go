@@ -38,7 +38,7 @@ func resourcesL1Harness(t *testing.T, prepare func(*testkit.Harness), opts ...te
 	base := []testkit.Option{
 		testkit.WithTier(testkit.TierL1),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(5 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 	}
 	base = append(base, opts...)
 	h := testkit.NewHarness(t, base...)
@@ -51,7 +51,7 @@ func resourcesL1Harness(t *testing.T, prepare func(*testkit.Harness), opts ...te
 
 func resourcesL1Context(t *testing.T) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -155,7 +155,7 @@ func resourcesL1RequiredChecksRequestCount(h *testkit.Harness) int {
 
 func resourcesL1WaitForTimers(t *testing.T, h *testkit.Harness, interval time.Duration) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	deadline := h.Clock().Now().Add(interval)
 	if err := h.Clock().WaitForWaiters(ctx, deadline, 2); err != nil {
@@ -168,7 +168,7 @@ func resourcesL1AdvanceForRefresh(t *testing.T, h *testkit.Harness, interval tim
 	resourcesL1WaitForTimers(t, h, interval)
 	before := resourcesL1InProgressRequestCount(h)
 	h.Clock().Advance(interval)
-	testkit.Eventually(t, 5*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		return resourcesL1InProgressRequestCount(h) > before
 	})
 	h.WaitIdle()
@@ -536,7 +536,7 @@ func TestResourcesPendingExpiry(t *testing.T) {
 	resourcesL1WaitForTimers(t, h, interval)
 	before := resourcesL1InProgressRequestCount(h)
 	h.Clock().Advance(3*interval + time.Second)
-	testkit.Eventually(t, 5*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		return resourcesL1InProgressRequestCount(h) > before
 	})
 	h.WaitIdle()
@@ -548,7 +548,7 @@ func TestResourcesPendingExpiry(t *testing.T) {
 	beforePoller := resourcesL1InProgressRequestCount(h)
 	beforeTicker := resourcesL1RequiredChecksRequestCount(h)
 	h.Clock().Advance(2 * interval)
-	testkit.Eventually(t, 5*time.Second, func() bool {
+	testkit.Eventually(t, testkit.HangTimeout, func() bool {
 		return resourcesL1InProgressRequestCount(h) > beforePoller && resourcesL1RequiredChecksRequestCount(h) > beforeTicker
 	})
 	h.WaitIdle()

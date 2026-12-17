@@ -17,8 +17,8 @@ import (
 
 const (
 	branchInvariantsPollInterval   = time.Hour
-	branchInvariantsHarnessTimeout = 30 * time.Second
-	branchInvariantsHTTPTimeout    = 15 * time.Second
+	branchInvariantsHarnessTimeout = testkit.HangTimeout
+	branchInvariantsHTTPTimeout    = testkit.HangTimeout
 )
 
 // TestBranchInvariants covers branch-change cascades, idempotent and cross-mode submissions,

@@ -21,7 +21,7 @@ import (
 )
 
 var l3ptHTTPClient = &http.Client{
-	Timeout:   15 * time.Second,
+	Timeout:   testkit.HangTimeout,
 	Transport: &http.Transport{Proxy: nil},
 }
 
@@ -157,7 +157,7 @@ func l3ptStart(t *testing.T, opts ...testkit.Option) *testkit.Harness {
 	base := []testkit.Option{
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
-		testkit.WithTimeout(15 * time.Second),
+		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	}
 	base = append(base, opts...)
@@ -183,7 +183,7 @@ func l3ptDo(t *testing.T, h *testkit.Harness, method, path string, body any) l3p
 			reader = bytes.NewReader(encoded)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, method, h.BaseURL()+path, reader)
 	if err != nil {
@@ -542,7 +542,7 @@ func l3ptContainsIntField(t *testing.T, payload map[string]any, key string, want
 
 func l3ptOpenWatch(t *testing.T, h *testkit.Harness, target string, token any) *l3ptWatch {
 	t.Helper()
-	connectCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	connectCtx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	session, err := h.MCP().Connect(connectCtx, mcp.ConnectOptions{})
 	if err != nil {
@@ -570,7 +570,7 @@ func (w *l3ptWatch) close() {
 
 func l3ptReadReady(t *testing.T, watch *l3ptWatch, target string, token any) l3ptReadyFrame {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testkit.HangTimeout)
 	defer cancel()
 	progress, err := watch.stream.Recv(ctx)
 	if err != nil {
