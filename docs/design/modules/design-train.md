@@ -971,7 +971,7 @@ fits(segment) = 对每个需要的 pool，demand <= available
 
 1. 在推送之前写入或沿用 `actions` 意图，类型 `land`，目标 `sha=合并段 head`，并把 `result` 里的 `unknown_at` 写为本次尝试的开始时间，UTC，取注入的时钟。旧版本留下的意图没有 `unknown_at` 时用 `created` 代替。
 2. 在 30 秒推送时限内调用 `UpdateRef`：`PATCH /repos/{owner}/{repo}/git/refs/heads/{target}`，`sha` 为合并段 head，`force=false`。最后一次尝试结果未知时，`UpdateRef` 在剩余时间内读一次分支 head，等于推送的 `sha` 时返回成功。
-3. 推送结果按下表写入。只有 `*github.Error` 且 `MayHaveSucceeded` 为假才算确定失败；裸的上下文错误和其他错误都按未知处理。确定失败都以此前没有结果未知的尝试为前提；此前有结果未知的尝试时，把 `unknown_at` 恢复为上一次结果未知的尝试开始时间，意图保持 pending。只有 `conflict` 会阻止以后的落地。
+3. 推送结果按下表写入。只有 `*github.Error` 且 `MayHaveSucceeded` 为假才算确定失败；裸的上下文错误和其他错误都按未知处理。确定失败都以此前没有结果未知的尝试为前提；此前有结果未知的尝试时，把 `unknown_at` 恢复为上一次结果未知的尝试开始时间，意图保持 pending。冲突不阻止以后的落地：下一轮先核实 target head，已被推进的按外部改动处理，回到 `base` 的重新推送。
 
    | 结果 | 写入 | tick 的返回 |
    |---|---|---|
