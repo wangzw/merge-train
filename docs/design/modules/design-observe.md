@@ -303,9 +303,9 @@ target 的 `phase` 按以下优先级取第一个成立的取值：
 | `merge_train_check_runs_30d` | gauge | 1 | `target`、`result` | 30 天窗口内 `result` 取 `passed`、`failed`、`other`；`other` 为 `runs - passed - failed`，小于 0 时取 0 |
 | `merge_train_retries_30d` | gauge | 1 | `target` | 30 天窗口内 `train.retry` 操作接受次数，取 `TargetReport.retries` |
 | `merge_train_urgent_inserts_30d` | gauge | 1 | `target` | 30 天窗口内 urgent 合并段接收数，取 `TargetReport.urgent_inserts` |
-| `merge_train_check_run_duration_seconds` | histogram | s | `target`、`result` | 检查运行耗时，`result` 取 `passed`、`failed`、`other` |
+| `merge_train_check_run_duration_seconds` | histogram | s | `target`、`result` | 检查运行耗时，`result` 取 `passed`、`failed`、`other`；`actions` 里有该 run id 的 `cancel_run` 动作且 `conclusion` 为 `cancelled` 的运行不计入 |
 | `merge_train_check_duration_seconds` | histogram | s | `target`、`result` | 单个 required check-run 的耗时，`result` 同上；Actions job 与同名 check-run 对应 |
-| `merge_train_check_wait_seconds` | histogram | s | `target`、`kind` | 合并段从接收到首次检查运行开始的时间，`kind` 取 `segment`、`urgent` |
+| `merge_train_check_wait_seconds` | histogram | s | `target`、`kind` | 合并段从接收到首次检查运行开始的时间，`kind` 取 `segment`、`urgent`；段作废之后才出现第一个检查运行的，不计入 |
 | `merge_train_land_wait_seconds` | histogram | s | `target` | 合并段从检查通过到落地的时间 |
 | `merge_train_failure_wait_seconds` | histogram | s | `target`、`action` | 失败合并段从进入 `failed` 到调用方动作、超时或间接作废的等待，`action` 取 `retry`、`accept`、`cancel`、`timeout`、`superseded`、`urgent_insert`、`target_changed`、`branch_changed`、`target_missing` |
 | `merge_train_segment_duration_seconds` | histogram | s | `target`、`kind`、`outcome` | 合并段从接收到结束的总耗时，`outcome` 取 `landed`、`voided` |

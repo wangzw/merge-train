@@ -169,7 +169,7 @@ SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同
 
 ### 并发模型
 
-每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询在 actor 之外访问 GitHub；actor 在事务里重新检查状态，再写记录、状态与事件。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史；两者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；提交的远端读取与 git 线性校验在 actor 之外执行，接收由 target actor 在一个写事务里判定并写入。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径。多项目由多进程隔离，进程之间没有共享的可变状态。
+每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询在 actor 之外访问 GitHub；actor 在事务里重新检查状态，再写记录、状态与事件。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史，项目级 run 跟踪循环在 actor 之外查询未结束的检查运行、补记结果并取消作废后出现的 run；三者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；提交的远端读取与 git 线性校验在 actor 之外执行，接收由 target actor 在一个写事务里判定并写入。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径。多项目由多进程隔离，进程之间没有共享的可变状态。
 
 ### 失败与降级
 

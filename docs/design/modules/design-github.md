@@ -63,6 +63,7 @@ type Client interface {
     CommitStatuses(ctx context.Context, sha string, contexts []string) ([]CommitStatus, error)
     WorkflowRuns(ctx context.Context, sha string, filter RunFilter) ([]WorkflowRun, error)
     WorkflowRun(ctx context.Context, runID int64) (WorkflowRun, error)
+    WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (WorkflowRun, error)
     RunJobs(ctx context.Context, runID int64) ([]Job, error)
     InProgressJobs(ctx context.Context) (int, error)
     JobLog(ctx context.Context, jobID int64, maxBytes int64) (string, error)
@@ -100,6 +101,7 @@ type CommitRelation string // "identical"、"ahead"、"behind"、"diverged"，�
 | `CommitStatuses` | 返回提交上符合 `contexts` 的 commit status，取全部页；`contexts` 为空时返回全部 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `WorkflowRuns` | 返回该提交触发且符合 `RunFilter` 的 workflow run，取全部页；带 `Event`、`PullRequests` 与 `CheckSuiteID` 供 train 关联 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `WorkflowRun` | 按 run id 返回单个 workflow run 的当前 attempt 与状态；供重跑对账 | 读 | 条件 GET | 幂等，可重试 |
+| `WorkflowRunAttempt` | 按 run id 与 attempt 返回指定 attempt 的状态与结论；run 或 attempt 不存在为 `not-found` | 发现读 | 条件 GET | 幂等，可重试 |
 | `RunJobs` | 返回 workflow run 的全部 job，取全部页；供资源 demand 与失败证据 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `InProgressJobs` | 返回仓库内 hosted 作业中 queued 与 in_progress 的 job 数，供 hosted 并发判定；实现按 status 分别列 run 再读 job，轮询周期内缓存 | 读 | 条件 GET，分页 | 幂等，可重试 |
 | `JobLog` | 返回一个 job 日志末尾的文本，最多 `maxBytes`；跟随 302 重定向，日志不可得（404 或 410）为 `not-found` | 读 | 条件 GET，重定向 | 幂等，可重试 |
@@ -259,7 +261,7 @@ stateDiagram-v2
 |---|---|---|
 | `CheckRun` | `ID`、`Name`、`Status`、`Conclusion`、`AppID`、`CheckSuiteID`、`HeadSHA`、`StartedAt`、`CompletedAt`、`DetailsURL`、`Output{Title, Summary}` | 一个 check-run；`Status` 与 `Conclusion` 原样返回，不做通过判断；`CheckSuiteID` 用于关联 workflow run |
 | `CommitStatus` | `Context`、`State`、`Description`、`TargetURL`、`CreatedAt` | 提交上的一个 commit status |
-| `WorkflowRun` | `ID`、`Name`、`Event`、`Status`、`Conclusion`、`HeadSHA`、`CheckSuiteID`、`RunAttempt`、`StartedAt`、`UpdatedAt`、`URL`、`PullRequests []int` | 一次 Actions 运行；`CheckSuiteID` 与 `CheckRun.CheckSuiteID` 相同，`PullRequests` 把 run 关联到 check request，`StartedAt` 取 GitHub 的 `run_started_at`，`UpdatedAt` 用于完成时间 |
+| `WorkflowRun` | `ID`、`Name`、`Event`、`Status`、`Conclusion`、`HeadSHA`、`HeadBranch`、`CheckSuiteID`、`RunAttempt`、`StartedAt`、`UpdatedAt`、`URL`、`PullRequests []int` | 一次 Actions 运行；`CheckSuiteID` 与 `CheckRun.CheckSuiteID` 相同，`PullRequests` 把 run 关联到 check request，`HeadBranch` 是触发这个 run 的分支名、GitHub 没有给出时为空，`StartedAt` 取 GitHub 的 `run_started_at`，`UpdatedAt` 用于完成时间 |
 | `Job` | `ID`、`RunID`、`Name`、`Status`、`Conclusion`、`Labels []string`、`Steps []Step`、`URL` | run 内的执行单元；`Step` 含 `Name`、`Status`、`Conclusion` |
 | `RequiredChecks` | `All bool`、`Checks []RequiredCheck`、`Sources []string` | `All=true` 表示没有声明，请求上的全部检查都算必须通过；`Sources` 为 `branch_protection`、`ruleset` |
 | `RequiredCheck` | `Context string`、`AppID int64` | `AppID` 为 0 表示不绑定 app |
@@ -442,8 +444,8 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 - `Client` 的方法允许多个 goroutine 并发调用。所有 target actor 共享一个底层客户端、一个连接池、一个 ETag 缓存、一个限流门与一个全局预算；每个 target 视图持有自己的 tick 计数。
 - 同一 target 的 tick 内串行调用；提交、动作执行器与 tick 可能同时调用。共享结构的读写由互斥锁与原子量保护，临界区只覆盖状态读取与更新，不覆盖 HTTP 往返。
 - 连接池：`MaxIdleConns` 64、`MaxIdleConnsPerHost` 32、`IdleConnTimeout` 90 秒、`TLSHandshakeTimeout` 10 秒、`ResponseHeaderTimeout` 15 秒。单次请求上限 20 秒，且不超过调用方 ctx 的截止时间。
-- 请求预算由全局令牌桶与每 tick 计数共同约束。全局令牌桶按主配额的 80% 补充，保留量取配额的 10% 与 200 中的较大者；每个 target 视图另有每个 tick 开始时重置的计数，上限 64，分页计入。请求按用途分档：落地 ref 更新、删除分支、取消 run 与关闭 check request 最高，创建 check request 与重跑次之，判定读（check-run、commit status、workflow run、job、required checks、compare）再次，发现读（runner 与 hosted 在跑 job）最低。保留量以下拒绝可选读取，返回 `rate-limited` 且不发送请求。
-- `InProgressJobs` 与 `Runners` 是仓库级发现读，由项目轮询器每个 `poll_interval` 取一次并缓存，所有 target 共用，不计入单个 target 的 64 次 tick 预算。`InProgressJobs` 按 `status=queued` 与 `status=in_progress` 分别分页列出 workflow run，再逐个 run 读取 job 并统计 queued 与 in_progress 数；单次最多读取 200 个 run，超过返回 `github-error` 并沿用上次缓存值。
+- 请求预算由全局令牌桶与每 tick 计数共同约束。全局令牌桶按主配额的 80% 补充，保留量取配额的 10% 与 200 中的较大者；每个 target 视图另有每个 tick 开始时重置的计数，上限 64，分页计入。请求按用途分档：落地 ref 更新、删除分支、取消 run 与关闭 check request 最高，创建 check request 与重跑次之，判定读（check-run、commit status、workflow run、job、required checks、compare）再次，发现读（`WorkflowRunAttempt`、runner 与 hosted 在跑 job）最低。保留量以下拒绝可选读取，返回 `rate-limited` 且不发送请求。
+- `WorkflowRunAttempt` 同样归入发现读，与其他读取一样使用条件请求与 ETag 缓存，304 时复用缓存的响应。`InProgressJobs` 与 `Runners` 是仓库级发现读，由项目轮询器每个 `poll_interval` 取一次并缓存，所有 target 共用，不计入单个 target 的 64 次 tick 预算。`InProgressJobs` 按 `status=queued` 与 `status=in_progress` 分别分页列出 workflow run，再逐个 run 读取 job 并统计 queued 与 in_progress 数；单次最多读取 200 个 run，超过返回 `github-error` 并沿用上次缓存值。
 - 门按到达顺序放行，但优先级更高的请求可以消费最后的令牌；因此配额紧张时，一个 target 的大批轮询不会挡住另一个 target 的落地。每 tick 计数防止单个 target 用尽共享预算。
 - 模块没有事务。每次方法调用是一个逻辑操作；`EnsureCheckRequest` 的查询与创建、`UpdateRef` 的更新与复核都可能发多个请求，原子性由幂等规则与 train 的 `actions` 意图记录保证。模块不在后台重试非幂等写，也不跨调用保留未完成的操作。
 
@@ -461,7 +463,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 | 读取 target 分支 head | 已实现 | `internal/github/read_checks.go` `BranchHead` |
 | 比较两个提交的祖先关系 | 已实现 | `internal/github/read_compare.go` `CompareCommits` |
 | 读取 check-run 与 commit status | 已实现 | `internal/github/read_checks.go` `CheckRuns`、`internal/github/read_checks.go` `CommitStatuses` |
-| 读取 workflow run 与 job | 已实现 | `internal/github/read_runs.go` `WorkflowRuns`、`internal/github/read_runs.go` `WorkflowRun`、`internal/github/read_runs.go` `RunJobs` |
+| 读取 workflow run 与 job | 已实现 | `internal/github/read_runs.go` `WorkflowRuns`、`internal/github/read_runs.go` `WorkflowRun`、`internal/github/read_runs.go` `WorkflowRunAttempt`、`internal/github/read_runs.go` `RunJobs` |
 | 读取 required checks | 已实现 | `internal/github/read_meta.go` `RequiredChecks`、`internal/github/filter.go` `mergeRequiredChecks` |
 | 读取 self-hosted runner 状态 | 已实现 | `internal/github/read_meta.go` `Runners`、`internal/github/filter.go` `summarizeRunners` |
 | 创建与关闭 check request | 已实现 | `internal/github/write_checks.go` `EnsureCheckRequest`、`internal/github/write_checks.go` `CloseCheckRequest` |

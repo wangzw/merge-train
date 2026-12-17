@@ -549,7 +549,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 字段包括 `target`、`from`、`to`、`landed`、`voided`、`checks`、`rates`、`breakages`、`retries`、`urgent_inserts`、`performance` 与 `has_more`。`landed` 每项含 `segment_id`、`tag`、`base`、`head`、`landed_at`、`duration_seconds`，`base..head` 是落地提交范围；`voided` 每项含 `segment_id`、`tag`、`reason`（枚举）、`reason_detail`（自由文本）、`voided_at`；`breakages` 每项含 `since`、`failing`，已关闭时含 `closed_at`。`tag` 取提交时传给 `train.submit` 的 `tag` 原值，不截断也不转换，长度不设上限，很长的 `tag` 会让应答变大；MCP 调用超过 `mcp.max-result-bytes` 时，用 `limit` 或 `since` 缩小范围。提交时未提供 `tag`，或已作废的合并段记录已按 `train.history-retention` 清理时，`tag` 为空字符串，字段不省略，也不返回 `null`；记录已清理只在保留期边界上出现：`train.history-retention` 最短 30 天，与报告窗口相同。已作废的合并段记录缺失时，该作废条目仍照常返回。
 
-统计口径：`checks.runs` 是窗口内、在所属合并段仍处于检查中时结束的工作流运行数，合并段判定后才结束的运行不计入；`checks.passed` 与 `checks.failed` 按首次判定结果计数；`checks.median_run_seconds` 是这些运行 `ended_at - started_at` 的中位数。`checks` 只计入合并段仍处于检查中时结束的工作流运行，`performance.jobs` 在每个检查完成时计数，因此仍在运行的工作流里已完成的检查只出现在后者。`landed[].duration_seconds = landed_at - accepted_at`，向下取整到秒。`rates.first_pass = first_pass_numerator / first_pass_denominator`，其中分母是窗口内已落地的合并段数，分子是其中第一次检查运行即通过、未发生 retry 或 accept 的合并段数；没有已落地段时两个字段为 0，`first_pass` 省略。`rates.median_time_to_land_seconds` 是已落地 `duration_seconds` 的中位数，偶数取中间两值平均并向下取整。`retries` 是窗口内 `train.retry` 操作接受的次数，按 `segment_retry_requested` 事件计数；一次操作重跑多个 run 仍计一次。`urgent_inserts` 是窗口内 `kind=urgent` 合并段的接收数，按 `segment_accepted` 事件计数。计数与直方图按事件发生时间或检查完成时间落在 `[from, to]` 统计。
+统计口径：`checks.runs` 是窗口内结束的工作流运行数，计入所属合并段判定之后才结束的运行，也计入判定前在检查中结束的运行；服务自己停掉的运行不计入 `checks` 的任何字段与 `merge_train_check_run_duration_seconds`，判断条件是 `actions` 里有该 run id 的 `cancel_run` 动作，不论动作状态，且运行的 `conclusion` 为 `cancelled`。run 开始满 24 小时仍未结束的，服务不再跟踪，其 `ended` 保持为空，不计入 `checks`。`checks.passed` 与 `checks.failed` 按运行的判定结果计数，`cancelled` 按失败归类，但服务自己停掉的运行已排除；`checks.median_run_seconds` 是这些运行 `ended_at - started_at` 的中位数。`performance.jobs` 在每个检查完成时计数，因此仍在运行的工作流里已完成的检查只出现在后者。`landed[].duration_seconds = landed_at - accepted_at`，向下取整到秒。`rates.first_pass = first_pass_numerator / first_pass_denominator`，其中分母是窗口内已落地的合并段数，分子是其中第一次检查运行即通过、未发生 retry 或 accept 的合并段数；没有已落地段时两个字段为 0，`first_pass` 省略。`rates.median_time_to_land_seconds` 是已落地 `duration_seconds` 的中位数，偶数取中间两值平均并向下取整。`retries` 是窗口内 `train.retry` 操作接受的次数，按 `segment_retry_requested` 事件计数；一次操作重跑多个 run 仍计一次。`urgent_inserts` 是窗口内 `kind=urgent` 合并段的接收数，按 `segment_accepted` 事件计数。计数与直方图按事件发生时间或检查完成时间落在 `[from, to]` 统计。
 
 `performance` 供优化 CI 使用，包含 `histograms` 与 `jobs`：
 
@@ -711,8 +711,8 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 |---|---|---|---|
 | `segment_accepted` | `train.submit` 校验通过，合并段写入 `accepted` | `segment_id`、`kind`、`branch`、`base`、`head`、`tag`、`requested_by`；urgent 时另有 `reason` 与 `voided_segments` | 提交已接收；urgent 时同时告知取消的后续合并段 |
 | `segment_retry_requested` | `train.retry` 接受重跑请求 | `segment_id`、`requested_by`、`run_ids` | 记录一次重试操作；一次操作重跑多个 run 仍只有一条 |
-| `run_started` | tick 首次观察到属于该合并段的 required workflow run 或新的 run attempt | `segment_id`、`run_id`、`run_url`、`trigger`（`initial` 或 `retry`）、`started_at`（取 GitHub run 的开始时间） | 合并段进入检查；用 `run_url` 查看日志；check request 已创建但尚无 run 时不发此事件 |
-| `run_finished` | 对应 run 的 attempt 完成 | `segment_id`、`run_id`、`run_url`、`verdict`、`conclusion`、`started_at`、`ended_at`、`failed_jobs`、`failed_tests` | 记录原始运行结果；合并段状态由后续事件给出 |
+| `run_started` | tick 或 run 跟踪循环首次观察到属于该合并段的 required workflow run 或新的 run attempt | `segment_id`、`run_id`、`run_url`、`trigger`（`initial` 或 `retry`）、`started_at`（取 GitHub run 的开始时间） | 合并段进入检查；用 `run_url` 查看日志；check request 已创建但尚无 run 时不发此事件；作废段查找在 `segment_voided` 之后发现新 run 时由 run 跟踪循环追加（失败段重试回到 `checking` 后新 attempt 的 `run_started` 另计） |
+| `run_finished` | 对应 run 的 attempt 完成，或 run 跟踪循环补记其完成 | `segment_id`、`run_id`、`run_url`、`verdict`、`conclusion`、`started_at`、`ended_at`、`failed_jobs`、`failed_tests` | 记录原始运行结果；合并段状态由后续事件给出；可能晚于合并段的判定、落地或作废 |
 | `segment_failed` | required checks 失败，合并段进入 `failed` | `segment_id`、`run_ids`、`failure`，含按失败检查项分组的证据、diff 文件与尝试次数 | 合并段等待 retry、accept 或 cancel |
 | `segment_passed` | 检查通过，或 `train.accept` 后回到 `passed`，或重跑通过 | `segment_id`、`run_ids`、`accepted_failure`、`reason` | 检查阶段结束，等待前序合并段落地 |
 | `segment_voided` | 取消、urgent 插入、失败超时、target 外部改动、target 缺失、分支内容变化、前序合并段失效 | `segment_id`、`reason`（`cancelled`、`superseded`、`timeout`、`target_changed`、`urgent_insert`、`branch_changed`、`target_missing`）、`reason_detail`、`by`、`next_base` | 合并段已作废；按 `next_base` 重新提交 |
@@ -726,7 +726,7 @@ MCP 侧把每条完整 SSE 事件转成一条 `notifications/progress`：`messag
 
 段级事件的 payload 带 `segment_id`、`branch`、`head` 等定位字段，调用方据此更新自己的记录。每条事件的 payload 另带整数 `schema_version`，当前为 1；同一主版本只追加字段与事件类型，删除、改名或改变语义进入新的主版本。断枝事件与 `target_changed_externally` 是 target 级事件，用 `target` 与相关 commit 定位，不带 `segment_id`。
 
-同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.watch` 在事件提交后推送给订阅者，`train.events` 按 cursor 回读增量。每条事件的 `at` 取写入该事件的事务时间，按 `id` 顺序不倒退。tick 记录的 `observed_at` 是这一轮开始读 target head 的时间，可能早于同一轮写入的事件；落地写入的 `observed_at` 取该提交的事务时间。
+检查中结束的 run 在同一 tick 内先发 `run_finished`，再发 `segment_failed` 或 `segment_passed`；`run_finished` 也可能晚于段的判定、落地或作废，由 run 跟踪循环追加；`run_started` 由 run 跟踪循环在作废段查找中追加时，可能晚于 `segment_voided`。`segment_voided` 每个作废合并段一条；urgent 插入时，插入点之后的合并段都用 `reason=urgent_insert`。事件追加写入；`train.watch` 在事件提交后推送给订阅者，`train.events` 按 cursor 回读增量。每条事件的 `at` 取写入该事件的事务时间，按 `id` 顺序不倒退。tick 记录的 `observed_at` 是这一轮开始读 target head 的时间，可能早于同一轮写入的事件；落地写入的 `observed_at` 取该提交的事务时间。
 
 事件负载预算：`reason` 与 `reason_detail` 最大 1024 字节，超过的请求返回 `invalid-request`；`failure.diff_files` 最多 100 条并附 `diff_file_count`，完整列表留在 `failures` 表；单条事件 JSON 控制在 256 KiB 以内，低于 `mcp.max-event-bytes`。
 
@@ -914,7 +914,7 @@ sequenceDiagram
 
 ### 一个 tick
 
-作废一个已有检查运行的合并段统一包含三步：经 `github.CancelRun` 停止它的检查运行，经 `github.CloseCheckRequest` 关闭它的 check request，然后把状态改为 `voided`、写 `ended` 并追加 `segment_voided` 事件。`CancelRun` 以 workflow run 为单位，同 run 内不属于 required check 的 job 也随运行停止；服务只取消关联到该合并段的 run，不取消无关 workflow 的 run。尚未启动检查的合并段没有前两步。作废不删除分支，作废合并段的分支由调用方删除。
+作废一个已有检查运行的合并段统一包含三步：经 `github.CancelRun` 停止它的检查运行，经 `github.CloseCheckRequest` 关闭它的 check request，然后把状态改为 `voided`、写 `ended` 并追加 `segment_voided` 事件。`CancelRun` 以 workflow run 为单位，同 run 内不属于 required check 的 job 也随运行停止；服务只取消关联到该合并段的 run，不取消无关 workflow 的 run。尚未启动检查的合并段没有前两步。作废不删除分支，作废合并段的分支由调用方删除。作废之后 10 分钟内才出现的 run 由 run 跟踪循环取消，见“判定之后的检查运行”。
 
 tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 的一个事务：
 
@@ -965,6 +965,46 @@ tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 
 target head 的检查采用相同的身份规则与过滤。声明了 required checks 时按身份判定，不因触发事件排除；检查运行的 job 与失败证据只映射到 `push` 事件触发的 run。没有保护规则（`All=true`）时，只保留由 `push` 事件 run 的 check suite 关联的 check-run，加上该 commit 上的全部 commit status；`schedule`、`workflow_dispatch`、`release` 等其他事件的 run 及其 check-run 不参与断枝判定。项目在 target 上运行的其他 push workflow 仍在这份全量集合中；项目要排除它们，需要在分支保护或 ruleset 声明 required checks。非 Actions app 的 check-run 没有 workflow run，在 `All=true` 时不归入 push 触发集合；声明为 required check 时按身份参与判定。pending 或 in_progress 不改变断枝状态，只有 completed 失败才开断枝。
 
 全部 required check 完成后才判定：全部通过时合并段 `passed`，任一失败进入 `failed`，仍有未完成时保持 `checking`（REQ-checking-003）。超时由项目 workflow 的 `timeout-minutes` 决定，GitHub 返回 `timed_out`，服务按失败处理。
+
+### 判定之后的检查运行
+
+检查判定之后仍有两件事要由项目级 run 跟踪循环完成：补记判定之后才结束的 run 的结束时间，取消段作废之后才出现的 run。循环是项目级的，一个服务一个，所有 target 共用；它不放进 tick，因为 tick 里的请求会推迟判定与落地，而周期 tick 在一个协程里逐个处理 target，一个请求变慢会推迟所有 target。循环在 actor 之外访问 GitHub，写入时经 actor 提交一次，在事务里重新检查它依赖的行；取得 actor 只用 `actorByTarget`，不用 `ensureActor`，没有 actor 时跳过这一项。到期表与下次查询时间只放在进程内存里，不写数据库。
+
+run 跟踪循环按下面的期限与间隔查询：
+
+| 名称 | 取值 | 从什么时候算起 |
+|---|---|---|
+| 跟踪期限 | 24 小时 | run 的 `started`；它为空时用段的 `accepted_at` |
+| 跟踪间隔 | run 已开始时长的十分之一，最短是 `train.poll-interval`，最长是 10 分钟；`train.poll-interval` 大于 10 分钟时取 `train.poll-interval` | 上一次查询 |
+| 查找期限 | 10 分钟 | 段的 `ended` |
+| 查找间隔 | 1 分钟；`train.poll-interval` 更大时取 `train.poll-interval` | 段的 `ended`：按间隔对齐，超过查找期限时截到期限，期限之后不再查找 |
+| 每轮上限 | 5 项 | 一个 run 的一次查询算一项，一个作废段的一次查找算一项 |
+
+run 跟踪的候选是 `ended` 为空、所属段属于本项目且 target 已登记并有效、在跟踪期限之内，并且段的状态不是 `checking` 或同一 `github_run_id` 已有更大的 `run_attempt` 的 `runs` 行。每一轮把新出现的候选立即排期，到期项按到期时间升序最多取 5 项。run 项每处理一项不论结果都从处理完的时间起按跟踪间隔重新排期；作废段项按段 `ended` 对齐到查找间隔，首轮之后的下一次查找可能不足一个查找间隔，下一次对齐点超过查找期限时截到期限，期限之后不再查找。循环读取每个 attempt 的当前状态，读到 attempt 已结束时在事务里重新读取该行，`ended` 仍为空才写入结束时间、判定与结论，并追加一条 `run_finished`；`failed_jobs` 与 `failed_tests` 取该行已有值，不再读取 job 与日志。一个 attempt 的结束是事实，段这时回到 `checking` 也照样补记。读不到 actor 或提交返回 actor 已停止时重新排期，不写日志；`not-found` 在本进程内不再查询并写 INFO；其他错误写 WARN 并结束本轮，未处理的项下一轮再处理。`run_started` 与 `run_finished` 的含义仍是观察到 run 开始与 attempt 完成，与段是否已经结束无关，载荷不变。
+
+跟踪一个 run 的请求数，按默认的 20 秒轮询间隔计算，每次查询是一个请求：
+
+| run 开始 1 分钟后段被判定，run 的总时长 | 请求数 | 结束之后最多多久被记录 |
+|---|---|---|
+| 10 分钟 | 16 | 1 分钟 |
+| 30 分钟 | 27 | 3 分钟 |
+| 2 小时 | 41 | 10 分钟 |
+| 6 小时 | 65 | 10 分钟 |
+| 一直不结束 | 24 小时内约 175 个，之后为零 | 不记录 |
+
+跟踪期限取 24 小时，因为 GitHub 托管的 job 最长执行 6 小时，自托管的 job 最多排队 24 小时，而一个 run 最长可以存在 35 天。满 24 小时仍没有结束的 run 不再查询，写一条 WARN，带 `segment_id`、`run_id` 与 attempt，`ended` 保持为空，不计入报告；首次扫描时就已过期的 run 也写这条 WARN，每个进程里每个 run 在候选集合中最多写一条，run 离开候选集合后清除记录。服务停机超过 24 小时，期间结束的 run 不再补记；升级之前留下的、开始超过 24 小时的记录也不补记。
+
+作废段的查找同时满足下面的条件：状态是 `voided`，在查找期限之内，target 已登记而且有效；有过检查请求，即 `check_pr` 非空，或有一个 `created` 不早于段 `ended` 的 `close_check_request` 动作且意图里的 `segment_id` 是它，后一种对应作废时检查请求正在创建、`check_pr` 没有写入；同一项目里没有 id 更大、分支和 `head` 都相同的段，不论那个段的 target 与状态，有的话新出现的 run 分不清属于哪一个。查找与 run 的查询共用一张到期表、同一个每轮上限和同一张错误处理表。查找期限是段 `ended` 后 10 分钟，到点的那一轮仍可查找，期限之后不再查找这个段。
+
+处理一个作废段时，先按 `head` 与 `pull_request` 事件查询 workflow run，留下 `HeadBranch` 等于段的分支、尚未结束且 `(ID, attempt)` 在 `runs` 表里没有记录的 run，`attempt` 小于 1 时按 1 处理。没有这样的 run 时重新排期。随后读取 target 的 required checks 与段 head 的 check-runs，过滤方式与检查判定相同，只留下 `CheckSuiteID` 与某个返回的 check-run 相同的 run；没有时重新排期。最后在一个事务里重新检查段、target、上面没有新段的条件与每个 run 是否已有记录，对仍然符合的 run 插入 `runs` 行，`verdict` 是 `other`，`demand_json` 是 `{}`，追加一条 `run_started`；同一 `run_id` 在该段下已有处于 `pending` 的 `cancel_run` 动作时不再写第二条；`done` 或 `failed` 的旧动作不阻止写新动作。写新动作时意图与作废动作相同，并唤醒动作执行器；提交后对每条新动作写一条 INFO，带 `segment_id` 与 `run_id`。找到 run 之后查找继续到期限为止，同一个段可能还有别的 run 或新的 attempt；新插入的行由 run 跟踪补记结束。
+
+查找只取 `pull_request` 事件，因为 push 等其他事件触发的 run 不是服务启动的检查。同一个提交可能已经出现在 target 上，target 的 push run 有相同的 head 与同名检查，取消它会让 target 进入断枝；段的分支上若配置了 push 触发的 workflow，它也不是服务启动的检查。查找按 `HeadBranch` 与段的分支关联，不按 pull request 编号过滤，也不看 `PullRequests`，因为检查请求在作废时已经关闭，而 `pull_requests` 可能只列出仍然打开的 pull request。
+
+tick 读到的新 run 在写入之前段被作废时，tick 的提交看到段已结束或不再处于 `checking`，丢弃这一轮结果，随后由查找取消这个 run。tick 不覆盖已经结束的 run：它在提交事务里重新读取同一个 attempt 的行，库里已有 `ended` 而刚读到的 run 还没有结束时，保留库里的 `ended`、`verdict` 与 `conclusion`，其他列照常更新，不产生事件；两边都已结束时与原来相同。反过来不需要额外处理，补记只更新 `ended` 为空的行。
+
+所有的读取都是条件请求，没有变化时 GitHub 返回 304，不消耗主配额，只消耗服务自己的令牌桶。查找一个作废段在 10 分钟内最多 11 次；没有新 run 时每次一个请求，有新 run 时另外读取 target 的 required checks 与段 head 的 check-run，一般是 2 个请求加上每个 required check 一个。整个服务每小时最多处理 900 项，令牌桶每小时补充 4000 个。
+
+已接受的限制：required check 的 job 要等别的 job 完成才创建时，作废之后服务在它出现之前认不出这个 run，也不取消它。
 
 ### 资源调度
 
@@ -1047,7 +1087,7 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 - `cancel_run`：用 `WorkflowRun(runID)` 查状态；已结束、已取消、不存在或取消返回 409 即视为完成，否则调用 `CancelRun`。
 - `rerun_failed_jobs`：用 `WorkflowRun(runID)` 比较当前 `RunAttempt` 与 intent 记录的重跑前 attempt；attempt 已增加即已生效，写 `done`；未增加则按 `MayHaveSucceeded` 与 attempt 决定补发一次，仍不确定时保持 pending 到下一 tick。
 
-检查运行按合并段记录的 check request 重新查询状态。`accepted` 合并段重新进入调度；`checking` 合并段重新查询检查运行；`passed` 合并段等待前序落地；`failed` 合并段保持等待动作，超过 `failure-timeout` 按超时作废。对账完成后执行一次完整 tick。
+检查运行按合并段记录的 check request 重新查询状态。`accepted` 合并段重新进入调度；`checking` 合并段重新查询检查运行；`passed` 合并段等待前序落地；`failed` 合并段保持等待动作，超过 `failure-timeout` 按超时作废。对账完成后执行一次完整 tick。服务重启后，run 跟踪循环在第一轮查询未结束的 run；作废段的查找期限仍从段的 `ended` 算起。
 
 `accepted` 合并段重新进入调度；`checking` 合并段重新查询检查运行；`passed` 合并段等待前序落地；`failed` 合并段保持等待动作，超过 `failure-timeout` 按超时作废。对账完成后执行一次完整 tick。
 
@@ -1101,7 +1141,7 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 
 状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。pending 的 `land` 意图表示推送可能已经发出；它存在时该合并段视为落地结果未定，取消与 urgent 提交不把它作废；作废合并段时在同一个事务里结束它的 `land` 意图。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
 
-服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
+服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。run 跟踪循环在 actor 之外访问 GitHub，不取工作锁，写入经 actor 提交一次，在事务里重新检查它依赖的行；它的到期表只放在内存里。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限，否则停机时会截断正在等待事件的请求。多个项目由多个进程隔离，进程之间不共享任何可变状态。
 
 ## 实现状态
 

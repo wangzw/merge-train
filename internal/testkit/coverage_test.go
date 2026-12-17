@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	coverageMappingRowCount = 36
+	coverageMappingRowCount = 37
 	coveragePRDReqCount     = 61
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
@@ -211,6 +211,13 @@ var coverageCatalog = []coverageCatalogEntry{
 			"TestObservabilityConfigSourcesAndCredentials",
 			"TestObservabilitySyncReturnsCursor",
 			"TestObservabilityResponsesExcludeToken",
+		),
+	},
+	{
+		UseCase: "判定之后的检查运行",
+		Tests: coverageTestRefs(coveragePkgL2,
+			"TestRunEndingAfterDecision",
+			"TestRunAppearingAfterVoid",
 		),
 	},
 	{
