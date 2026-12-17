@@ -568,7 +568,14 @@ func TestObserveTrainsAndTrainContract(t *testing.T) {
 		}
 
 		branch, head := observeTestPushSegment(t, h, "observe-contract", "main", "contract", map[string]string{"contract.txt": "v1\n"})
+		h.GitHub().Inject(testkit.Fault{
+			Endpoint: "POST /repos/example/project/pulls",
+			Status:   http.StatusUnauthorized,
+			Body:     `{"message":"Bad credentials"}`,
+			Times:    1,
+		})
 		submitted := observeTestSubmit(t, h, "main", branch, head, base, "", "")
+		h.WaitIdle()
 		segmentID := observeTestInt(t, submitted, "segment_id")
 		if observeTestString(t, submitted, "state") != "accepted" || observeTestInt(t, submitted, "position") != 1 {
 			t.Errorf("submit response = %v", submitted)

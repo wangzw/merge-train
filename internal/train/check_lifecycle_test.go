@@ -1942,6 +1942,80 @@ func TestCancelInFlightCreateCheckRequestClosesPR(t *testing.T) {
 	}
 }
 
+// TestCloseCheckRequestSkipsActiveSegmentClaim checks a closure leaves a pull
+// request claimed by an unfinished checking segment untouched.
+func TestCloseCheckRequestSkipsActiveSegmentClaim(t *testing.T) {
+	cases := []struct {
+		name         string
+		activeBranch string
+		activeHead   string
+		activePR     int
+		closeBranch  string
+		closeHead    string
+	}{
+		{
+			name: "check pr claimed", activeBranch: "train/main/reused", activeHead: "head-reused",
+			activePR: 77, closeBranch: "train/main/old", closeHead: "head-old",
+		},
+		{
+			name: "same branch and head", activeBranch: "train/main/old", activeHead: "head-old",
+			closeBranch: "train/main/old", closeHead: "head-old",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCheckLifecycleEnv(t, nil)
+			env.seedTarget(nil)
+			var activePR *int
+			if tc.activePR > 0 {
+				number := tc.activePR
+				activePR = &number
+			}
+			env.seedSegment(tc.activeBranch, tc.activeHead, "segment", "checking", activePR, nil)
+			id, err := env.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
+				Kind: actionKindCloseCheckRequest, Target: "main", Number: 77,
+				Branch: tc.closeBranch, Head: tc.closeHead,
+			})
+			if err != nil {
+				t.Fatalf("Enqueue close action: %v", err)
+			}
+			if err := env.act.ReconcilePending(context.Background()); err != nil {
+				t.Fatalf("ReconcilePending: %v", err)
+			}
+			env.waitIdle()
+			if closed := env.gh.closedCheckRequests(); len(closed) != 0 {
+				t.Fatalf("closed pull requests = %v, want none", closed)
+			}
+			actions := env.actions()
+			if len(actions) != 1 || actions[0].ID != id || actions[0].Status != string(actionDone) {
+				t.Fatalf("actions = %+v, want the close action done", actions)
+			}
+		})
+	}
+}
+
+// TestFinalizeCreatedCheckRequestSkipsActiveCheckPR checks a late create result
+// does not enqueue a close for a PR already used by another checking segment.
+func TestFinalizeCreatedCheckRequestSkipsActiveCheckPR(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	ended := env.now
+	old := env.seedSegment("train/main/old", "head-old", "segment", "voided", nil, func(seg *segmentRow) {
+		seg.Ended = &ended
+	})
+	number := 88
+	env.seedSegment("train/main/reused", "head-reused", "segment", "checking", &number, nil)
+	if err := finalizeCreatedCheckRequest(context.Background(), env.svc, env.arb, "main", actionIntent{
+		Kind: actionKindCreateCheckRequest, Target: "main", SegmentID: old.ID,
+		Branch: old.Branch, Head: old.Head,
+	}, number); err != nil {
+		t.Fatalf("finalizeCreatedCheckRequest: %v", err)
+	}
+	if actions := env.actions(); len(actions) != 0 {
+		t.Fatalf("actions = %+v, want no close action for an in-use pull request", actions)
+	}
+}
+
 // TestStartCheckRechecksTargetPauseAcrossTargets checks a cross-target admission releases when the queued target became paused.
 func TestStartCheckRechecksTargetPauseAcrossTargets(t *testing.T) {
 	env := newCheckLifecycleEnv(t, nil)

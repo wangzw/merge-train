@@ -234,6 +234,7 @@ func TestHarnessKillRestart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}
+	h.WaitIdle()
 	h.Kill("")
 	if h.Service() != nil {
 		t.Fatal("Service() is non-nil after Kill")
@@ -246,8 +247,8 @@ func TestHarnessKillRestart(t *testing.T) {
 	if err := db.QueryRow("SELECT state FROM segments WHERE id = ?", submitted.SegmentID).Scan(&state); err != nil {
 		t.Fatalf("reading segment after Kill: %v", err)
 	}
-	if state != "accepted" {
-		t.Fatalf("segment state after Kill = %q, want accepted", state)
+	if state != "checking" {
+		t.Fatalf("segment state after Kill = %q, want checking", state)
 	}
 	h.Restart()
 	if h.Service() == nil {

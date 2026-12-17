@@ -1088,7 +1088,7 @@ func TestMCPWatchReadyRegistrationAtomic(t *testing.T) {
 
 // TestMCPWatchConcurrentSubmitArrivesOnce checks concurrent submissions produce one accepted event delivered once in order.
 func TestMCPWatchConcurrentSubmitArrivesOnce(t *testing.T) {
-	h := mcpWatchHarness(t)
+	h := mcpWatchHarness(t, testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}))
 	h.Start()
 	base, ok := h.Repo().RemoteHead("main")
 	if !ok {

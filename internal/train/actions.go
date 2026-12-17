@@ -781,6 +781,9 @@ func (x *actionExecutor) handlerFor(kind string) (actionHandler, bool) {
 }
 
 func (x *actionExecutor) defaultCloseCheckRequest(ctx context.Context, _ *gorm.DB, row actionRow) (actionResult, actionOutcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	intent, err := decodeActionIntent(row)
 	if err != nil {
 		return actionResult{Error: err.Error(), ErrorKind: "invalid-request"}, actionFailed, nil
@@ -788,7 +791,29 @@ func (x *actionExecutor) defaultCloseCheckRequest(ctx context.Context, _ *gorm.D
 	if intent.Number <= 0 {
 		return actionResult{Error: "close_check_request intent is missing number", ErrorKind: "invalid-request"}, actionFailed, nil
 	}
-	client := x.clientFor(actionTarget(row, intent))
+	if x == nil || x.db == nil {
+		return actionResult{}, "", errors.New("train: database is not configured")
+	}
+	repo := row.Repo
+	if repo == "" {
+		repo = x.repo
+	}
+	target := actionTarget(row, intent)
+	if target == "" && x.s != nil {
+		target = x.s.cfg.DefaultTarget
+	}
+	inUse := false
+	if err := x.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var checkErr error
+		inUse, checkErr = activeSegmentClaimsCheckPR(tx, repo, target, intent.Number, intent.Branch, intent.Head, 0)
+		return checkErr
+	}); err != nil {
+		return actionResult{}, "", err
+	}
+	if inUse {
+		return actionResult{}, actionDone, nil
+	}
+	client := x.clientFor(target)
 	if client == nil {
 		return actionResult{}, "", errors.New("GitHub client is not configured")
 	}

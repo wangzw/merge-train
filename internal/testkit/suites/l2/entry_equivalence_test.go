@@ -646,6 +646,8 @@ func TestEntryEquivalenceWriteOperationsMatch(t *testing.T) {
 			t.Fatalf("MCP train.submit: %v", err)
 		}
 		entryEquivalenceRequireMCPMatchesHTTP(t, "train.submit", result, httpBody)
+		hHTTP.WaitIdle()
+		hMCP.WaitIdle()
 		decoded := entryEquivalenceDecode(t, httpBody, "submit response")
 		if decoded["state"] != "accepted" {
 			t.Errorf("submit state = %v, want accepted", decoded["state"])
@@ -661,8 +663,8 @@ func TestEntryEquivalenceWriteOperationsMatch(t *testing.T) {
 			t.Errorf("submit voided_segments = %v, want empty array", decoded["voided_segments"])
 		}
 		id := frRequireIntField(t, decoded, "segment_id")
-		if frDBState(t, hMCP, id) != "accepted" {
-			t.Errorf("MCP submit segment %d state = %q, want accepted", id, frDBState(t, hMCP, id))
+		if frDBState(t, hMCP, id) != "checking" {
+			t.Errorf("MCP submit segment %d state = %q, want checking", id, frDBState(t, hMCP, id))
 		}
 		if statusAccepted := entryEquivalenceStatusSegmentAcceptedAt(t, entryEquivalenceStatusDocument(t, hHTTP, "main"), id); statusAccepted != acceptedAt {
 			t.Errorf("HTTP submit accepted_at = %q, train.status accepted_at = %q", acceptedAt, statusAccepted)
@@ -716,6 +718,8 @@ func TestEntryEquivalenceWriteOperationsMatch(t *testing.T) {
 			t.Fatalf("MCP urgent train.submit: %v", err)
 		}
 		entryEquivalenceRequireMCPMatchesHTTP(t, "train.submit urgent", result, httpBody)
+		hHTTP.WaitIdle()
+		hMCP.WaitIdle()
 		decoded := entryEquivalenceDecode(t, httpBody, "urgent submit response")
 		if decoded["state"] != "accepted" {
 			t.Errorf("urgent submit state = %v, want accepted", decoded["state"])

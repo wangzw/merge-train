@@ -183,16 +183,18 @@ func crashHTTPRequest(method, target string, payload any) (int, []byte, error) {
 	return response.StatusCode, data, nil
 }
 
-func newCrashRun(t *testing.T) (*crashRun, string) {
+func newCrashRun(t *testing.T, extra ...testkit.Option) (*crashRun, string) {
 	t.Helper()
-	h := testkit.NewHarness(t,
+	options := []testkit.Option{
 		testkit.WithTier(testkit.TierL3),
 		testkit.WithRepoFixture("linear"),
 		testkit.WithGitHubToken("crash-recovery-token"),
 		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 		testkit.WithConfigOverride("train.failure-timeout", time.Hour),
-	)
+	}
+	options = append(options, extra...)
+	h := testkit.NewHarness(t, options...)
 	c := &crashRun{t: t, h: h}
 	h.Start()
 	base, ok := h.Repo().RemoteHead("main")
@@ -1170,13 +1172,12 @@ func TestCrashRecoveryCheckRequestCreate(t *testing.T) {
 	t.Run("not applied creates after restart", func(t *testing.T) {
 		c, base := newCrashRun(t)
 		const branch = "train/main/seg1"
-		segmentID, head := c.submit(base, "seg1", branch)
 		c.h.GitHub().Inject(testkit.Fault{
 			Endpoint: "POST " + crashPullsPath(),
 			Delay:    crashDelayedWait,
 			Times:    1,
 		})
-		syncDone := c.triggerSyncAsync()
+		segmentID, head := c.submit(base, "seg1", branch)
 		c.eventually("delayed pull request creation arrives", func() bool {
 			return len(c.requests(http.MethodPost, crashPullsPath())) == 1
 		})
@@ -1185,7 +1186,6 @@ func TestCrashRecoveryCheckRequestCreate(t *testing.T) {
 			return len(create) == 1 && create[0].Status == "pending"
 		})
 		c.h.Kill("")
-		c.drain(syncDone)
 		c.capture()
 
 		segment := c.mustSegmentRow(segmentID)
@@ -1225,14 +1225,20 @@ func crashCheckRequestCreateHook(t *testing.T, hook testkit.Hook, before bool) {
 	t.Helper()
 	c, base := newCrashRun(t)
 	const branch = "train/main/seg1"
-	segmentID, head := c.submit(base, "seg1", branch)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+	defer release()
+	c.h.GitHub().KillAt(http.MethodPost+" "+crashPullsPath(), crashHookPointBefore, func() {
+		<-releaseCh
+	})
 	fired := c.armHook(hook)
-	syncDone := c.triggerSyncAsync()
+	segmentID, head := c.submit(base, "seg1", branch)
+	release()
 	c.awaitHook(fired, hook)
 	if !before {
 		c.waitRequestStatus(http.MethodPost, crashPullsPath(), http.StatusCreated)
 	}
-	c.drain(syncDone)
 	c.capture()
 
 	segment := c.mustSegmentRow(segmentID)
@@ -1980,7 +1986,7 @@ func (c *crashRun) requireCrashRerunEventCounts() {
 
 // TestCrashRecoveryPreservesAcceptedSegments checks accepted segments survive restart and land in order without duplicates.
 func TestCrashRecoveryPreservesAcceptedSegments(t *testing.T) {
-	c, base := newCrashRun(t)
+	c, base := newCrashRun(t, testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}))
 	const branch1 = "train/main/seg1"
 	const branch2 = "train/main/seg2"
 	worktree := c.h.Repo().Worktree("crash-multi")
@@ -1999,6 +2005,10 @@ func TestCrashRecoveryPreservesAcceptedSegments(t *testing.T) {
 	c.require(crashEqualStrings(crashStoredEventTypes(c.h), []string{"segment_accepted", "segment_accepted"}),
 		"events before crash = %v, want two segment_accepted", crashStoredEventTypes(c.h))
 	c.h.Kill("")
+	c.h.GitHub().SetRunners(
+		testkit.Runner{ID: 1, Name: "linux-1", Status: "online", Labels: []string{"self-hosted", "linux"}},
+		testkit.Runner{ID: 2, Name: "linux-2", Status: "online", Labels: []string{"self-hosted", "linux"}},
+	)
 	c.capture()
 
 	c.restart()

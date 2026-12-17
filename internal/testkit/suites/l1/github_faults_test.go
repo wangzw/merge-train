@@ -140,9 +140,6 @@ func ghFaultSubmitSegment(t *testing.T, ctx context.Context, h *testkit.Harness,
 
 func ghFaultStartChecking(t *testing.T, ctx context.Context, h *testkit.Harness, svc *train.Service, segID int64) int {
 	t.Helper()
-	if err := svc.TickNow(ctx, "main"); err != nil {
-		t.Fatalf("TickNow starting check: %v", err)
-	}
 	h.WaitIdle()
 	var pr sql.NullInt64
 	if err := h.ReadOnlyDB().QueryRow("SELECT check_pr FROM segments WHERE id = ?", segID).Scan(&pr); err != nil {

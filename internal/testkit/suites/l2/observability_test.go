@@ -962,10 +962,17 @@ func TestObservabilityStatusSnapshotFields(t *testing.T) {
 	t1 := h.Clock().Now()
 	wt := h.Repo().Worktree("obs-status")
 	head1 := obsCommitAndPush(t, wt, "train/main/status-a", map[string]string{"status/a.txt": "a\n"})
+	h.GitHub().Inject(testkit.Fault{
+		Endpoint: "POST /repos/example/project/pulls",
+		Status:   http.StatusUnauthorized,
+		Body:     `{"message":"Bad credentials"}`,
+		Times:    2,
+	})
 	sub1 := obsSubmitSegment(t, h, "main", "train/main/status-a", head1, base, "tag-a", "session-a", "", "")
 	if sub1.SegmentID <= 0 || sub1.State != "accepted" || sub1.Position != 1 || len(sub1.VoidedSegments) != 0 {
 		t.Fatalf("first submit = %+v, want accepted segment at position 1", sub1)
 	}
+	h.WaitIdle()
 
 	h.Clock().Advance(20 * time.Second)
 	t2 := h.Clock().Now()
@@ -974,6 +981,7 @@ func TestObservabilityStatusSnapshotFields(t *testing.T) {
 	if sub2.SegmentID <= sub1.SegmentID || sub2.State != "accepted" || sub2.Position != 2 {
 		t.Fatalf("second submit = %+v, want accepted segment after %d", sub2, sub1.SegmentID)
 	}
+	h.WaitIdle()
 	if sub2.Cursor <= sub1.Cursor {
 		t.Fatalf("second submit cursor = %d, want greater than %d", sub2.Cursor, sub1.Cursor)
 	}
@@ -1037,7 +1045,14 @@ func TestObservabilityBlockedByPriority(t *testing.T) {
 		base := obsInitMain(t, h)
 		wt := h.Repo().Worktree("obs-block-none")
 		head := obsCommitAndPush(t, wt, "train/main/block-none", map[string]string{"block/none.txt": "none\n"})
+		h.GitHub().Inject(testkit.Fault{
+			Endpoint: "POST /repos/example/project/pulls",
+			Status:   http.StatusUnauthorized,
+			Body:     `{"message":"Bad credentials"}`,
+			Times:    1,
+		})
 		submitted := obsSubmitSegment(t, h, "main", "train/main/block-none", head, base, "none", "session", "", "")
+		h.WaitIdle()
 		status, _, body := obsGetStatus(t, h, "main")
 		segment := obsStatusSegment(t, status, submitted.SegmentID)
 		if segment.State != "accepted" || segment.BlockedBy != "none" || segment.BlockedDetail != nil || segment.Failure != nil {

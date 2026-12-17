@@ -222,7 +222,9 @@ func branchInvariantsMissingBranchCascade(t *testing.T) {
 // branchInvariantsNormalIdempotent checks an identical normal submit returns the existing segment
 // without appending events or changing later open segments.
 func branchInvariantsNormalIdempotent(t *testing.T) {
-	h, api, git, baseStatus := branchInvariantsStart(t)
+	h, api, git, baseStatus := branchInvariantsStart(t,
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
+	)
 	base := baseStatus.TargetHead
 	firstBranch := "train/main/inv-normal-idem-1"
 	firstHead := git.commitFrom(firstBranch, base, "normal idempotent one")
@@ -278,7 +280,9 @@ func branchInvariantsNormalIdempotent(t *testing.T) {
 // branchInvariantsUrgentIdempotent checks an urgent replay returns the original segment with empty
 // voided_segments and does not void a segment submitted after the urgent insert.
 func branchInvariantsUrgentIdempotent(t *testing.T) {
-	h, api, git, baseStatus := branchInvariantsStart(t)
+	h, api, git, baseStatus := branchInvariantsStart(t,
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
+	)
 	base := baseStatus.TargetHead
 	firstBranch := "train/main/inv-urgent-idem-1"
 	firstHead := git.commitFrom(firstBranch, base, "urgent idempotent first")
@@ -397,7 +401,9 @@ func branchInvariantsUrgentIdempotent(t *testing.T) {
 // branchInvariantsCrossModeConflict checks an open branch conflicts with a submit using the other mode
 // while urgent insertion at the queue tail remains accepted without voiding anything.
 func branchInvariantsCrossModeConflict(t *testing.T) {
-	h, api, git, baseStatus := branchInvariantsStart(t)
+	h, api, git, baseStatus := branchInvariantsStart(t,
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
+	)
 	base := baseStatus.TargetHead
 	normalBranch := "train/main/inv-mode-normal"
 	normalHead := git.commitFrom(normalBranch, base, "normal segment")
@@ -469,6 +475,7 @@ func branchInvariantsCrossModeConflict(t *testing.T) {
 func branchInvariantsOtherTargetNoShortcut(t *testing.T) {
 	h, api, git, baseStatus := branchInvariantsStart(t,
 		testkit.WithConfigOverride("train.allowed-targets", []string{"main", "release"}),
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
 	)
 	base := baseStatus.TargetHead
 	h.Repo().ForcePush("release", base)
@@ -544,7 +551,9 @@ func branchInvariantsOtherTargetNoShortcut(t *testing.T) {
 // branchInvariantsSameBranchNewHead checks a new head on an open branch conflicts until the old
 // segment is cancelled, after which the new head can be submitted.
 func branchInvariantsSameBranchNewHead(t *testing.T) {
-	h, api, git, baseStatus := branchInvariantsStart(t)
+	h, api, git, baseStatus := branchInvariantsStart(t,
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
+	)
 	base := baseStatus.TargetHead
 	branch := "train/main/inv-same-branch"
 	firstHead := git.commitFrom(branch, base, "same branch version one")
@@ -595,7 +604,9 @@ func branchInvariantsSameBranchNewHead(t *testing.T) {
 // branchInvariantsLinearRejections checks normal submits with a non-descendant head or a merge
 // commit are refused as conflicts without changing the open queue.
 func branchInvariantsLinearRejections(t *testing.T) {
-	h, api, git, baseStatus := branchInvariantsStart(t)
+	h, api, git, baseStatus := branchInvariantsStart(t,
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
+	)
 	base := baseStatus.TargetHead
 	firstBranch := "train/main/inv-linear-first"
 	firstHead := git.commitFrom(firstBranch, base, "linear first")
@@ -647,6 +658,7 @@ func branchInvariantsLinearRejections(t *testing.T) {
 func branchInvariantsUrgentCapacity(t *testing.T) {
 	h, api, git, baseStatus := branchInvariantsStart(t,
 		testkit.WithConfigOverride("train.train-capacity", 2),
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
 	)
 	base := baseStatus.TargetHead
 	firstBranch := "train/main/inv-cap-1"
@@ -793,6 +805,7 @@ func branchInvariantsUrgentCapacity(t *testing.T) {
 func branchInvariantsNormalCapacity(t *testing.T) {
 	h, api, git, baseStatus := branchInvariantsStart(t,
 		testkit.WithConfigOverride("train.train-capacity", 2),
+		testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
 	)
 	base := baseStatus.TargetHead
 	branches := []string{

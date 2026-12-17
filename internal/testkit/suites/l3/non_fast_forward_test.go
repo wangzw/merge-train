@@ -252,7 +252,6 @@ func TestNonFastForwardLandingConflictReconciles(t *testing.T) {
 	branch := "train/main/nff-segment"
 	segmentHead := worktree.Commit(branch, map[string]string{"nff/segment.txt": "segment\n"})
 	worktree.Push(branch)
-	h.GitHub().SetChecks(segmentHead, testkit.CheckRun{ID: 9001, Name: "unit", Status: "completed", Conclusion: "success"})
 	status, body := api.submit(train.SubmitRequest{
 		Target:      "main",
 		Branch:      branch,
@@ -281,6 +280,7 @@ func TestNonFastForwardLandingConflictReconciles(t *testing.T) {
 	if segment.State != "checking" || segment.CheckPR == nil {
 		t.Fatalf("segment after check start = %+v, want checking with check request", segment)
 	}
+	h.GitHub().SetChecks(segmentHead, testkit.CheckRun{ID: 9001, Name: "unit", Status: "completed", Conclusion: "success"})
 
 	externalHead := h.Repo().Commit("external-main", map[string]string{"external.txt": "direct\n"})
 	reached := make(chan struct{})

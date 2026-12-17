@@ -293,7 +293,8 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 
 	var resp SubmitResponse
 	if mode == submitModeNormal {
-		result, err := a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		inserted := false
+		result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
 			now := s.clockNow()
 			seg := segmentRow{
 				Repo:        a.repo,
@@ -310,6 +311,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 			if err := s.store.insertSegment(tx, &seg); err != nil {
 				return submitInsertError(tx, a.repo, req.Branch, err)
 			}
+			inserted = true
 			updated := target
 			updated.NextBase = req.Head
 			updated.Updated = now
@@ -340,6 +342,11 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 				VoidedSegments: []int64{},
 			}
 			return nil
+		}, func(hookCtx context.Context, _ commitResult) error {
+			if inserted {
+				s.queueSchedule(hookCtx, a, resp.SegmentID)
+			}
+			return nil
 		})
 		if err != nil {
 			return SubmitResponse{}, submitCommitProblem(s, a.repo, mode, target, open, req, err)
@@ -349,6 +356,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 	}
 
 	var voidedOutcome voidOutcome
+	inserted := false
 	result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
 		now := s.clockNow()
 		voided := []int64{}
@@ -387,6 +395,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		if err := s.store.insertSegment(tx, &seg); err != nil {
 			return submitInsertError(tx, a.repo, req.Branch, err)
 		}
+		inserted = true
 		updated := target
 		updated.NextBase = req.Head
 		updated.Updated = now
@@ -421,6 +430,9 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		return nil
 	}, func(hookCtx context.Context, _ commitResult) error {
 		_ = s.runVoidHooks(hookCtx, req.Target, voidedOutcome)
+		if inserted {
+			s.queueSchedule(hookCtx, a, resp.SegmentID)
+		}
 		return nil
 	})
 	if err != nil {

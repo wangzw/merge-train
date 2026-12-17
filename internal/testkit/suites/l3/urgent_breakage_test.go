@@ -400,6 +400,7 @@ func TestUrgentInsertionAndBreakageLifecycle(t *testing.T) {
 		testkit.WithRepoFixture("linear"),
 		testkit.WithTimeout(testkit.HangTimeout),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
+		testkit.WithConfigOverride("train.max-concurrent-jobs", 2),
 	)
 	h.GitHub().SetProtection("main", testkit.RequiredCheck{Context: "unit"})
 	h.Start()
@@ -432,7 +433,6 @@ func TestUrgentInsertionAndBreakageLifecycle(t *testing.T) {
 	chain.Push(branch5)
 
 	fake := h.GitHub()
-	fake.SetChecks(head1, testkit.CheckRun{ID: 9001, Name: "unit", Status: "completed", Conclusion: "failure"})
 	fake.SetChecks(head2, testkit.CheckRun{ID: 9002, Name: "unit", Status: "in_progress"})
 	fake.SetChecks(head3, testkit.CheckRun{ID: 9003, Name: "unit", Status: "in_progress"})
 
@@ -461,6 +461,7 @@ func TestUrgentInsertionAndBreakageLifecycle(t *testing.T) {
 	if seg1.State != "checking" || seg1.CheckPR == nil || snapshot.Broken != nil {
 		t.Fatalf("s1 after first tick = %+v broken=%+v, want checking with check request", seg1, snapshot.Broken)
 	}
+	fake.SetChecks(head1, testkit.CheckRun{ID: 9001, Name: "unit", Status: "completed", Conclusion: "failure"})
 	api.syncTarget("main")
 	urgentWaitActions(t, h)
 	snapshot = api.status("main")
@@ -1043,8 +1044,8 @@ func TestUrgentInsertAtTargetHeadVoidsOpenQueue(t *testing.T) {
 	if afterInsert.TargetHead != base || afterInsert.NextBase != urgentHead || len(afterInsert.Segments) != 1 {
 		t.Fatalf("status after urgent insert = target_head %q next_base %q segments %+v, want only urgent segment 4", afterInsert.TargetHead, afterInsert.NextBase, afterInsert.Segments)
 	}
-	if afterInsert.Segments[0].SegmentID != 4 || afterInsert.Segments[0].State != "accepted" {
-		t.Fatalf("status after urgent insert segment = %+v, want accepted segment 4", afterInsert.Segments[0])
+	if afterInsert.Segments[0].SegmentID != 4 || (afterInsert.Segments[0].State != "accepted" && afterInsert.Segments[0].State != "checking") {
+		t.Fatalf("status after urgent insert segment = %+v, want accepted or checking segment 4", afterInsert.Segments[0])
 	}
 
 	events, nextCursor, hasMore := api.eventsSince("main", beforeInsert.Cursor)

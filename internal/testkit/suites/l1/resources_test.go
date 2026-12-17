@@ -666,14 +666,14 @@ func TestResourcesReservationRelease(t *testing.T) {
 		base := resourcesL1Baseline(t, h, ctx)
 		wt := h.Repo().Worktree("res-l1-start-fail")
 		head := resourcesL1Commit(t, wt, "train/main/res-start-fail", "start-fail")
-		id := resourcesL1Submit(t, h, ctx, "main", "train/main/res-start-fail", head, base)
 		h.GitHub().Inject(testkit.Fault{
 			Endpoint: "POST /repos/example/project/pulls",
 			Status:   http.StatusUnauthorized,
 			Body:     `{"message":"Bad credentials"}`,
 			Times:    1,
 		})
-		resourcesL1Tick(t, h, ctx, "main")
+		id := resourcesL1Submit(t, h, ctx, "main", "train/main/res-start-fail", head, base)
+		h.WaitIdle()
 		testkit.RequireSegmentState(t, h, int(id), "accepted")
 		status := resourcesL1Status(t, h, ctx, "main")
 		resourcesL1RequireHosted(t, status, resourcesL1IntPtr(1), 0, 0, resourcesL1IntPtr(1))

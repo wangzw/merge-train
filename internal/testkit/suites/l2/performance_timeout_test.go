@@ -2,6 +2,7 @@ package l2
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -513,6 +514,77 @@ func TestEventsTimeout(t *testing.T) {
 	})
 }
 
+// TestPerformanceSubmitStartsCheck checks accepting a segment starts its check
+// immediately without waiting for the next poll tick.
+func TestPerformanceSubmitStartsCheck(t *testing.T) {
+	h := testkit.NewHarness(t,
+		testkit.WithTier(testkit.TierL2),
+		testkit.WithTimeout(testkit.HangTimeout),
+		testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
+		testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
+	)
+	h.Start()
+	status := perfGetStatus(t, h, "main")
+
+	wt := h.Repo().Worktree("perf-submit-check")
+	branch := "train/main/perf-submit-check"
+	head := wt.Commit(branch, map[string]string{"perf-submit-check.txt": "check\n"})
+	wt.Push(branch)
+	submitted := perfSubmit(t, h, "main", branch, head, status.TargetHead)
+	perfWaitCheckingWithPR(t, h, submitted.SegmentID)
+
+	urgentWT := h.Repo().Worktree("perf-submit-urgent")
+	urgentBranch := "train/main/perf-submit-urgent"
+	urgentHead := urgentWT.Commit(urgentBranch, map[string]string{"perf-submit-urgent.txt": "urgent\n"})
+	urgentWT.Push(urgentBranch)
+	body, err := json.Marshal(map[string]any{
+		"target":       "main",
+		"branch":       urgentBranch,
+		"head":         urgentHead,
+		"base":         status.TargetHead,
+		"mode":         "urgent",
+		"reason":       "urgent check start",
+		"requested_by": "performance-test",
+	})
+	if err != nil {
+		t.Fatalf("encoding urgent submit request: %v", err)
+	}
+	resp := perfDo(t, h, http.MethodPost, "/api/v1/trains/submit", string(body))
+	if resp.status != http.StatusOK {
+		t.Fatalf("POST urgent train.submit status = %d, body=%s", resp.status, resp.body)
+	}
+	var urgent perfSubmitResponse
+	perfDecodeJSON(t, resp.body, &urgent)
+	if urgent.State != "accepted" {
+		t.Fatalf("urgent submit state = %q, want accepted; body=%s", urgent.State, resp.body)
+	}
+	perfWaitCheckingWithPR(t, h, urgent.SegmentID)
+	h.WaitIdle()
+}
+
+func perfWaitCheckingWithPR(t *testing.T, h *testkit.Harness, id int64) {
+	t.Helper()
+	read := func() (string, sql.NullInt64, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), perfRequestTimeout)
+		defer cancel()
+		var state string
+		var pr sql.NullInt64
+		err := h.ReadOnlyDB().QueryRowContext(ctx, "SELECT state, check_pr FROM segments WHERE id = ?", id).Scan(&state, &pr)
+		return state, pr, err
+	}
+	h.Eventually(perfRequestTimeout, func() bool {
+		state, pr, err := read()
+		return err == nil && state == "checking" && pr.Valid && pr.Int64 > 0
+	})
+	state, pr, err := read()
+	if err != nil {
+		t.Fatalf("reading segment %d state and check_pr: %v", id, err)
+	}
+	if state != "checking" || !pr.Valid || pr.Int64 <= 0 {
+		t.Fatalf("segment %d = state %q check_pr %v, want checking with a pull request", id, state, pr)
+	}
+}
+
 // TestPerformancePollInterval checks advancing the fake clock by the configured
 // poll interval triggers a tick without waiting on real time.
 func TestPerformancePollInterval(t *testing.T) {
@@ -530,17 +602,21 @@ func TestPerformancePollInterval(t *testing.T) {
 	head := wt.Commit("train/main/perf-poll", map[string]string{"perf-poll.txt": "poll\n"})
 	wt.Push("train/main/perf-poll")
 	submitted := perfSubmit(t, h, "main", "train/main/perf-poll", head, status.TargetHead)
-	perfRequireSegmentState(t, h, submitted.SegmentID, "accepted")
+	h.WaitIdle()
+	perfWaitSegmentState(t, h, submitted.SegmentID, "checking")
+	h.GitHub().SetChecks(head, testkit.CheckRun{
+		ID: 1, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 1, HeadSHA: head,
+	})
 
 	before := perfCountRefHeadRequests(h, "main")
 	h.Clock().Advance(29 * time.Second)
-	perfRequireSegmentState(t, h, submitted.SegmentID, "accepted")
+	perfRequireSegmentState(t, h, submitted.SegmentID, "checking")
 	if got := perfCountRefHeadRequests(h, "main"); got != before {
 		t.Fatalf("tick ran before the poll interval elapsed: ref-head requests %d -> %d", before, got)
 	}
 
 	h.Clock().Advance(time.Second)
-	perfWaitSegmentState(t, h, submitted.SegmentID, "checking")
+	perfWaitSegmentState(t, h, submitted.SegmentID, "landed")
 	after := perfCountRefHeadRequests(h, "main")
 	if after <= before {
 		t.Fatalf("advancing the poll interval did not trigger a tick: ref-head requests %d -> %d", before, after)
@@ -573,6 +649,13 @@ func TestPerformanceMultiTargetConcurrency(t *testing.T) {
 	releaseHeadCommit := releaseWT.Commit("train/release/perf", map[string]string{"perf-release.txt": "release\n"})
 	releaseWT.Push("train/release/perf")
 	releaseSubmitted := perfSubmit(t, h, "release", "train/release/perf", releaseHeadCommit, releaseStatus.TargetHead)
+	h.WaitIdle()
+	h.GitHub().SetChecks(mainHeadCommit, testkit.CheckRun{
+		ID: 1, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 1, HeadSHA: mainHeadCommit,
+	})
+	h.GitHub().SetChecks(releaseHeadCommit, testkit.CheckRun{
+		ID: 2, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 1, HeadSHA: releaseHeadCommit,
+	})
 
 	mainEntered := make(chan struct{})
 	gate := make(chan struct{})
@@ -614,7 +697,7 @@ func TestPerformanceMultiTargetConcurrency(t *testing.T) {
 	if releaseRes.resp.status != http.StatusOK {
 		t.Fatalf("release train.sync status = %d, body=%s", releaseRes.resp.status, releaseRes.resp.body)
 	}
-	perfWaitSegmentState(t, h, releaseSubmitted.SegmentID, "checking")
+	perfWaitSegmentState(t, h, releaseSubmitted.SegmentID, "landed")
 	perfAssertNotReturned(t, mainCh, "while the main target was gated at its GitHub request")
 
 	releaseGate()
@@ -622,7 +705,7 @@ func TestPerformanceMultiTargetConcurrency(t *testing.T) {
 	if mainRes.resp.status != http.StatusOK {
 		t.Fatalf("main train.sync status = %d, body=%s", mainRes.resp.status, mainRes.resp.body)
 	}
-	perfWaitSegmentState(t, h, mainSubmitted.SegmentID, "checking")
+	perfWaitSegmentState(t, h, mainSubmitted.SegmentID, "landed")
 	h.WaitIdle()
 }
 
@@ -709,6 +792,7 @@ func TestPerformanceResourceGrowth(t *testing.T) {
 			testkit.WithTier(testkit.TierL2),
 			testkit.WithTimeout(testkit.HangTimeout),
 			testkit.WithConfigOverride("train.train-capacity", 64),
+			testkit.WithConfigOverride("train.self-hosted-labels", []string{"linux"}),
 			testkit.WithConfigOverride("train.poll-interval", perfIdleInterval),
 			testkit.WithConfigOverride("train.cleanup-interval", perfIdleInterval),
 		)

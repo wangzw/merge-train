@@ -250,11 +250,19 @@ func resourcesL2Cancel(t *testing.T, h *testkit.Harness, id int64) train.CancelR
 // TestResourcesMultiTargetContention checks concurrent cross-target requests never oversell and releasing capacity starts the waiting target.
 func TestResourcesMultiTargetContention(t *testing.T) {
 	h := resourcesL2Harness(t,
-		testkit.WithConfigOverride("train.allowed-targets", []string{"main", "integ/a"}),
+		testkit.WithConfigOverride("train.allowed-targets", []string{"main", "integ/a", "integ/hold"}),
 		testkit.WithConfigOverride("train.max-concurrent-jobs", 1),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
-	base := resourcesL2InitTargets(t, h, "main", "integ/a")
+	base := resourcesL2InitTargets(t, h, "main", "integ/a", "integ/hold")
+	wtHold := h.Repo().Worktree("res-l2-hold")
+	headHold := resourcesL2Commit(t, wtHold, "train/integ/hold/res-l2-hold", "l2-hold")
+	hold := resourcesL2Submit(t, h, "integ/hold", "train/integ/hold/res-l2-hold", headHold, base, "", "")
+	h.WaitIdle()
+	holdSeg := resourcesL2Segment(t, resourcesL2Status(t, h, "integ/hold"), hold.SegmentID)
+	if holdSeg.State != "checking" || holdSeg.CheckPR == nil {
+		t.Fatalf("hold segment = %+v, want checking with check_pr", holdSeg)
+	}
 
 	wtMain := h.Repo().Worktree("res-l2-main")
 	headMain := resourcesL2Commit(t, wtMain, "train/main/res-l2-main", "l2-main")
@@ -285,6 +293,8 @@ func TestResourcesMultiTargetContention(t *testing.T) {
 		}
 		segmentIDs[index] = resp.SegmentID
 	}
+	h.WaitIdle()
+	resourcesL2Cancel(t, h, hold.SegmentID)
 
 	targets := []string{"main", "integ/a"}
 	syncResults := resourcesL2RunConcurrent(t, len(targets), func(index int) (int, []byte, error) {
@@ -375,7 +385,15 @@ func TestResourcesAdmissionOrdering(t *testing.T) {
 		testkit.WithConfigOverride("train.max-concurrent-jobs", 1),
 		testkit.WithConfigOverride("train.poll-interval", time.Hour),
 	)
-	base := resourcesL2InitTargets(t, h, "main", "integ/a", "integ/b")
+	base := resourcesL2InitTargets(t, h, "main", "integ/a", "integ/b", "integ/hold")
+	wtHold := h.Repo().Worktree("res-l2-order-hold")
+	headHold := resourcesL2Commit(t, wtHold, "train/integ/hold/res-l2-order-hold", "order-hold")
+	hold := resourcesL2Submit(t, h, "integ/hold", "train/integ/hold/res-l2-order-hold", headHold, base, "", "")
+	h.WaitIdle()
+	holdSeg := resourcesL2Segment(t, resourcesL2Status(t, h, "integ/hold"), hold.SegmentID)
+	if holdSeg.State != "checking" || holdSeg.CheckPR == nil {
+		t.Fatalf("hold segment = %+v, want checking with check_pr", holdSeg)
+	}
 
 	wtA := h.Repo().Worktree("res-l2-order-a")
 	headA := resourcesL2Commit(t, wtA, "train/main/res-l2-order-a", "order-a")
@@ -389,6 +407,8 @@ func TestResourcesAdmissionOrdering(t *testing.T) {
 	respU := resourcesL2Submit(t, h, "integ/a", "train/integ/a/res-l2-order-u", headU, base, "urgent", "urgent fix")
 	h.Clock().Advance(time.Second)
 	respC := resourcesL2Submit(t, h, "integ/b", "train/integ/b/res-l2-order-c", headC, base, "", "")
+	h.WaitIdle()
+	resourcesL2Cancel(t, h, hold.SegmentID)
 
 	acceptedA := resourcesL2Segment(t, resourcesL2Status(t, h, "main"), respA.SegmentID).AcceptedAt
 	acceptedU := resourcesL2Segment(t, resourcesL2Status(t, h, "integ/a"), respU.SegmentID).AcceptedAt

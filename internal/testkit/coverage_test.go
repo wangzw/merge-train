@@ -410,6 +410,7 @@ var coverageCatalog = []coverageCatalogEntry{
 		Tests: coverageTestRefs(coveragePkgL2,
 			"TestEventsTimeout",
 			"TestPerformancePollInterval",
+			"TestPerformanceSubmitStartsCheck",
 			"TestPerformanceMultiTargetConcurrency",
 			"TestPerformanceResourceGrowth",
 		),

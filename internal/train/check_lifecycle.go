@@ -1001,6 +1001,13 @@ func startCheck(ctx context.Context, s *Service, arb *arbiter, act *actionExecut
 	stale := false
 	post := releaseReservationPostHook(arb, target, int64(adm.SegmentID), func() bool { return stale })
 	_, err := actor.commitWithHooks(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+		s.mu.Lock()
+		stopping := s.stopping
+		s.mu.Unlock()
+		if stopping {
+			stale = true
+			return nil
+		}
 		seg, found, err := s.store.segmentByID(tx, int64(adm.SegmentID))
 		if err != nil {
 			return err
@@ -1247,6 +1254,13 @@ func finalizeCreatedCheckRequest(ctx context.Context, s *Service, arb *arbiter, 
 		if found && seg.CheckPR != nil && *seg.CheckPR == number {
 			return nil
 		}
+		inUse, err := activeSegmentClaimsCheckPR(tx, repo, target, number, "", "", intent.SegmentID)
+		if err != nil {
+			return err
+		}
+		if inUse {
+			return nil
+		}
 		exists, err := hasEquivalentCloseCheckAction(s, tx, repo, target, intent, number)
 		if err != nil {
 			return err
@@ -1274,6 +1288,33 @@ func finalizeCreatedCheckRequest(ctx context.Context, s *Service, arb *arbiter, 
 		act.Kick()
 	}
 	return nil
+}
+
+func activeSegmentClaimsCheckPR(db *gorm.DB, repo, target string, number int, branch, head string, excludeSegmentID int64) (bool, error) {
+	if db == nil {
+		return false, errors.New("train: database is not configured")
+	}
+	claims := []string{"check_pr = ?"}
+	args := []any{number}
+	if branch != "" && head != "" {
+		claims = append(claims, "(branch = ? AND head = ?)")
+		args = append(args, branch, head)
+	}
+	query := db.Table("segments").Where("ended IS NULL AND state = ?", "checking")
+	if repo != "" {
+		query = query.Where("repo = ?", repo)
+	}
+	if target != "" {
+		query = query.Where("target = ?", target)
+	}
+	if excludeSegmentID > 0 {
+		query = query.Where("id <> ?", excludeSegmentID)
+	}
+	var count int64
+	if err := query.Where("("+strings.Join(claims, " OR ")+")", args...).Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func hasEquivalentCloseCheckAction(s *Service, db *gorm.DB, repo, target string, intent actionIntent, number int) (bool, error) {

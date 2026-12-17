@@ -1153,6 +1153,13 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 	startCursor := submit1.Cursor
 
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	if err := h.svc.WaitIdle(waitCtx); err != nil {
+		waitCancel()
+		t.Fatalf("WaitIdle after submit1: %v", err)
+	}
+	waitCancel()
+
 	afterSubmitHTTP := h.get(t, "/api/v1/trains/main/status")
 	afterSubmitHTTP.expectStatus(t, http.StatusOK)
 	var afterSubmit StatusResponse
@@ -1165,9 +1172,9 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 	seg1 := afterSubmit.Segments[0]
 	if seg1.SegmentID != 1 || seg1.Kind != "segment" || seg1.Branch != "train/main/1" ||
-		seg1.Base != fixture.base || seg1.Head != head1 || seg1.State != "accepted" ||
-		seg1.Tag != "t1" || seg1.RequestedBy != "dev" || seg1.CheckPR != nil ||
-		seg1.Failure != nil || seg1.BlockedBy != "none" || !seg1.AcceptedAt.Equal(supportTestTime) {
+		seg1.Base != fixture.base || seg1.Head != head1 || seg1.State != "checking" ||
+		seg1.Tag != "t1" || seg1.RequestedBy != "dev" || seg1.CheckPR == nil || *seg1.CheckPR <= 0 ||
+		seg1.Failure != nil || seg1.BlockedBy != "waiting_for_check" || !seg1.AcceptedAt.Equal(supportTestTime) {
 		t.Errorf("segment after submit1 = %+v", seg1)
 	}
 
@@ -1259,6 +1266,10 @@ func TestIntegrationFullFlow(t *testing.T) {
 		accepted2.SchemaVersion != storeEventSchemaVersion {
 		t.Errorf("second segment_accepted event = %+v", accepted2)
 	}
+	scheduleEventually(t, submitScheduleHangTimeout, "segment 2 checking with check_pr", func() bool {
+		row, found, err := h.svc.store.segmentByID(h.db, 2)
+		return err == nil && found && row.State == "checking" && row.CheckPR != nil
+	})
 
 	cancelAt := resumeAt.Add(time.Minute)
 	clk.Advance(time.Minute)
@@ -1294,6 +1305,12 @@ func TestIntegrationFullFlow(t *testing.T) {
 	}
 	watch.close()
 	waitForActorWatchCount(t, actor, 0)
+	waitCtx, waitCancel = context.WithTimeout(context.Background(), submitScheduleHangTimeout)
+	if err := h.svc.WaitIdle(waitCtx); err != nil {
+		waitCancel()
+		t.Fatalf("WaitIdle after watch close: %v", err)
+	}
+	waitCancel()
 
 	eventsHTTP := h.get(t, "/api/v1/trains/main/events?since=0")
 	eventsHTTP.expectStatus(t, http.StatusOK)
@@ -1334,8 +1351,21 @@ func TestIntegrationFullFlow(t *testing.T) {
 		finalStatus.Paused.Paused || !finalStatus.ObservedAt.Equal(supportTestTime) {
 		t.Errorf("final status = %+v", finalStatus)
 	}
-	if got := submitTestCount(t, h.db, "actions"); got != 0 {
-		t.Errorf("actions rows = %d, want 0 without check requests or runs", got)
+	if got := submitTestCount(t, h.db, "actions"); got != 4 {
+		t.Errorf("actions rows = %d, want 4 check request creations and closures without land actions", got)
+	}
+	for kind, want := range map[string]int64{
+		actionKindCreateCheckRequest: 2,
+		actionKindCloseCheckRequest:  2,
+		actionKindLand:               0,
+	} {
+		var count int64
+		if err := h.db.Table("actions").Where("kind = ?", kind).Count(&count).Error; err != nil {
+			t.Fatalf("counting %s actions: %v", kind, err)
+		}
+		if count != want {
+			t.Errorf("%s actions = %d, want %d", kind, count, want)
+		}
 	}
 
 	h.stop()

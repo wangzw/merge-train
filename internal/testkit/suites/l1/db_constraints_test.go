@@ -407,7 +407,8 @@ func TestDBPartialUniqueAndRuntimeDedup(t *testing.T) {
 		if second.SegmentID <= first.SegmentID {
 			t.Fatalf("second segment id = %d, want greater than %d", second.SegmentID, first.SegmentID)
 		}
-		testkit.RequireSegmentState(t, h, int(second.SegmentID), "accepted")
+		h.WaitIdle()
+		testkit.RequireSegmentState(t, h, int(second.SegmentID), "checking")
 
 		db := h.ReadOnlyDB()
 		if total := dbConCount(t, db, "SELECT COUNT(*) FROM segments WHERE branch = ?", "train/main/reuse"); total != 2 {

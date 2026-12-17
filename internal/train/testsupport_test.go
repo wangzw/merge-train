@@ -283,6 +283,7 @@ type fakeGitHub struct {
 	logs               map[int64]string
 	inProgress         int
 	required           map[string]github.RequiredChecks
+	requiredCalls      []string
 	runners            []github.Runner
 	runnerStatus       github.RunnerStatus
 	prs                map[string]github.CheckRequestRef
@@ -293,6 +294,7 @@ type fakeGitHub struct {
 	cancelledRuns      []int64
 	rerunRuns          []int64
 	ensureRequestCalls int
+	ensureHook         func(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error, bool)
 }
 
 var _ github.Client = (*fakeGitHub)(nil)
@@ -361,6 +363,12 @@ func (f *fakeGitHub) CompareCommits(ctx context.Context, base, head string) (git
 	return github.CommitDiverged, nil
 }
 
+func (f *fakeGitHub) setEnsureHook(hook func(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error, bool)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ensureHook = hook
+}
+
 func (f *fakeGitHub) setCheckRuns(sha string, runs ...github.CheckRun) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -421,6 +429,12 @@ func (f *fakeGitHub) branchHeadCalls() []string {
 	return append([]string(nil), f.branchCalls...)
 }
 
+func (f *fakeGitHub) requiredChecksCalls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.requiredCalls...)
+}
+
 func (f *fakeGitHub) totalBranchHeadCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -473,6 +487,13 @@ func (f *fakeGitHub) ensureCheckRequestCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.ensureRequestCalls
+}
+
+func (f *fakeGitHub) openCheckRequest(branch string) (github.CheckRequestRef, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ref, ok := f.prs[branch]
+	return ref, ok
 }
 
 func (f *fakeGitHub) BranchHead(ctx context.Context, branch string) (string, error) {
@@ -597,6 +618,7 @@ func (f *fakeGitHub) JobLog(ctx context.Context, jobID int64, maxBytes int64) (s
 func (f *fakeGitHub) RequiredChecks(ctx context.Context, branch string) (github.RequiredChecks, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requiredCalls = append(f.requiredCalls, branch)
 	if checks, ok := f.required[branch]; ok {
 		return checks, nil
 	}
@@ -632,8 +654,16 @@ func (f *fakeGitHub) Runners(ctx context.Context, labels []string) (github.Runne
 
 func (f *fakeGitHub) EnsureCheckRequest(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.ensureRequestCalls++
+	hook := f.ensureHook
+	f.mu.Unlock()
+	if hook != nil {
+		if ref, err, handled := hook(ctx, req); handled {
+			return ref, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if ref, ok := f.prs[req.HeadBranch]; ok {
 		return ref, nil
 	}
