@@ -50,7 +50,7 @@
 
 命令行由 speed 的 `pkg/config` 命令树提供。根节点是非 Client 的分组节点，不带 `Do`，单独运行或给出 `-h`、`--help` 时打印帮助；`serve`、`setup`、`migrate`、`version` 是根节点下的 Client 动词，`help` 与 `completion` 由命令树生成。帮助与补全在 ClientAction 之前处理，以 `0` 退出，写标准输出，不解析项目根，也不创建运行目录。
 
-每个 Client 动词声明自己的宿主参数：`serve`、`setup`、`migrate`、`version` 都接受 `--project` 与 `--config`，`version` 接受并忽略这两个参数；`setup` 另接受 `--port`、`--daemon`、`--mcp`、`--client-name` 与 `--force`。`--project` 与 `--config` 可写在动词之前或之后，两个位置由所选动词的同一组参数解析，重复给出时后出现的值生效。动词声明的 `--config FILE` 是项目配置路径，按宿主路径语义相对项目根解析，不是 speed 的配置定位符。根帮助中另有 speed 编译器保留的 `--config LOCATOR`，它只作根帮助说明，不对任何动词生效；写在动词前的 `--config` 也由所选动词按自己的 `--config FILE` 解析。
+每个 Client 动词声明自己的宿主参数：`serve`、`setup`、`migrate`、`version` 都接受 `--project` 与 `--config`，`version` 接受并忽略这两个参数；`setup` 另接受 `--port`、`--daemon`、`--mcp`、`--client-name` 与 `--force`。`--project` 与 `--config` 可写在动词之前或之后，两个位置由所选动词的同一组参数解析，重复给出时后出现的值生效。动词声明的 `--config FILE` 是项目配置路径，按宿主路径语义相对项目根解析，不是 speed 的配置定位符。根命令与各动词都是 Client，命令树中没有加载主配置源的命令，speed 不在根命令声明保留的 `--config LOCATOR`，根帮助也不列出 `--config`；根命令单独给出 `--config` 时按未知键拒绝，写在动词前的 `--config` 由所选动词按自己的 `--config FILE` 解析。
 
 宿主在 ClientAction 内解码本动词的参数，解析项目根与配置路径，切换工作目录，创建运行目录并取得单例锁；`setup` 在读取项目配置之前先读取全局配置并生成或校验项目配置。随后宿主以转义后的 `file:///` URI 调用 speed 的 `config.Load` 读取项目配置并校验宿主约束，计算迁移集指纹，按需在迁移前备份 `state.db`，把取得的配置读取器 `Supply` 给注册表，按配置选择 Participants 并 `Drive`。锁、备份、目录切换、配置路径与驱动的所有权在宿主；speed 提供命令树、参数解析、帮助与补全。`version` 不进入项目解析与装配，打印 `merge-train <Version>`。
 
@@ -58,7 +58,7 @@
 
 | 命令 | 参数 | 行为 |
 |---|---|---|
-| 根命令（无动词） | `--project`、`--config LOCATOR` | 打印根帮助并退出；根节点是分组节点，不执行动作，不解析项目根。 |
+| 根命令（无动词） | `--project` | 打印根帮助并退出；根节点是分组节点，不执行动作，不解析项目根。 |
 | `serve` | `--project`、`--config` | 前台运行常驻进程，直到收到 `SIGTERM` 或 `SIGINT`。 |
 | `setup` | `--project`、`--config`、`--port`、`--daemon`、`--mcp`、`--client-name`、`--force` | 初始化或校验运行目录，生成项目配置与 MCP 注册，按需生成托管配置，施加迁移。 |
 | `migrate` | `--project`、`--config` | 取得锁，按需备份，施加待执行迁移，退出。不打开 HTTP 监听。 |
@@ -70,7 +70,6 @@
 |---|---|---|
 | `--project DIR` | 当前工作目录所在的 git 工作树顶 | 项目根。可写在动词之前或之后；路径先解析为绝对路径，再切换工作目录。 |
 | `--config FILE` | `<项目根>/.merge-train/config.yaml` | 项目配置路径。可写在动词之前或之后；相对路径相对项目根解析。每个动词自己的 `--config FILE` 是权威路径参数。 |
-| `--config LOCATOR`（仅根帮助） | 无 | speed 编译器保留在根帮助中的配置定位符说明，不对任何动词生效；动词的 `--config` 按 `FILE` 路径处理，不按 URI 定位符处理。 |
 | `--port N` | 已有配置的监听端口，否则从全局配置的端口区间分配 | `setup` 使用的回环端口，取值 1～65535。低于 1024 的端口通常需要特权，宿主不自行提权，实际可用端口通常从 1024 起。 |
 | `--daemon KIND` | 已有配置的 `host.daemon`，新建配置时取全局配置的 `host.daemon` | `none`、`auto`、`launchd` 或 `systemd`。`auto` 在 macOS 选 launchd，在 Linux 选 systemd，其他系统退回 `none`。 |
 | `--mcp BOOL` | `true` | 是否写入或更新 `.mcp.json`。 |
@@ -83,7 +82,7 @@
 
 ### 配置
 
-配置分两层。全局配置只由 `setup` 读取，提供生成项目配置时的默认值；`serve` 与 `migrate` 只从项目配置读取运行配置。宿主在装配前解析项目配置路径，以 `file:` 定位符调用 speed 的 `config.Load`；根帮助中的 `--config LOCATOR` 不参与配置读取。全局配置不含项目运行文件，也不在运行期重新读取。
+配置分两层。全局配置只由 `setup` 读取，提供生成项目配置时的默认值；`serve` 与 `migrate` 只从项目配置读取运行配置。宿主在装配前解析项目配置路径，以 `file:` 定位符调用 speed 的 `config.Load`。全局配置不含项目运行文件，也不在运行期重新读取。
 
 | 层 | 路径 | 读取者 | 内容 |
 |---|---|---|---|

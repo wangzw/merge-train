@@ -201,7 +201,7 @@ func TestMainVersionPrintsVersionWithoutProject(t *testing.T) {
 
 // TestMainHelpWritesUsageToStdout checks speed-generated help exits 0, writes usage to stdout and leaves stderr empty.
 func TestMainHelpWritesUsageToStdout(t *testing.T) {
-	rootHelp := []string{"Usage:", "serve", "setup", "migrate", "version", "help", "completion", "--project", "--config"}
+	rootHelp := []string{"Usage:", "serve", "setup", "migrate", "version", "help", "completion", "--project"}
 	cases := []struct {
 		name  string
 		args  []string
