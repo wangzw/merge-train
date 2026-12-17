@@ -76,6 +76,7 @@ type l3rpReport struct {
 
 type l3rpReportLanded struct {
 	SegmentID       int64     `json:"segment_id"`
+	Tag             string    `json:"tag"`
 	Base            string    `json:"base"`
 	Head            string    `json:"head"`
 	LandedAt        time.Time `json:"landed_at"`
@@ -84,6 +85,7 @@ type l3rpReportLanded struct {
 
 type l3rpReportVoided struct {
 	SegmentID    int64     `json:"segment_id"`
+	Tag          string    `json:"tag"`
 	Reason       string    `json:"reason"`
 	ReasonDetail string    `json:"reason_detail"`
 	VoidedAt     time.Time `json:"voided_at"`
@@ -137,6 +139,7 @@ type l3rpReportHasMore struct {
 
 type l3rpSegmentRow struct {
 	ID              int64
+	Tag             string
 	Kind            string
 	Branch          string
 	Base            string
@@ -691,7 +694,7 @@ func l3rpAssertFullReport(t *testing.T, report l3rpReport, segments []l3rpSegmen
 	}
 	for i, got := range report.Landed {
 		want := expectedLanded[i]
-		if got.SegmentID != want.SegmentID || got.Base != want.Base || got.Head != want.Head ||
+		if got.SegmentID != want.SegmentID || got.Tag != want.Tag || got.Base != want.Base || got.Head != want.Head ||
 			!got.LandedAt.Equal(want.LandedAt) || got.DurationSeconds != want.DurationSeconds {
 			t.Fatalf("landed[%d] = %+v, want %+v", i, got, want)
 		}
@@ -703,13 +706,13 @@ func l3rpAssertFullReport(t *testing.T, report l3rpReport, segments []l3rpSegmen
 		}
 	}
 
-	expectedVoided := l3rpExpectedVoided(events, report.From, report.To)
+	expectedVoided := l3rpExpectedVoided(events, segments, report.From, report.To)
 	if len(expectedVoided) != len(report.Voided) {
 		t.Fatalf("report voided = %d, expected %d from events", len(report.Voided), len(expectedVoided))
 	}
 	for i, got := range report.Voided {
 		want := expectedVoided[i]
-		if got.SegmentID != want.SegmentID || got.Reason != want.Reason ||
+		if got.SegmentID != want.SegmentID || got.Tag != want.Tag || got.Reason != want.Reason ||
 			got.ReasonDetail != want.ReasonDetail || !got.VoidedAt.Equal(want.VoidedAt) {
 			t.Fatalf("voided[%d] = %+v, want %+v", i, got, want)
 		}
@@ -1346,6 +1349,7 @@ func l3rpExpectedLanded(segments []l3rpSegmentRow, from, to time.Time) []l3rpRep
 		}
 		out = append(out, l3rpReportLanded{
 			SegmentID:       seg.ID,
+			Tag:             seg.Tag,
 			Base:            seg.Base,
 			Head:            seg.Head,
 			LandedAt:        seg.Ended.UTC(),
@@ -1361,7 +1365,11 @@ func l3rpExpectedLanded(segments []l3rpSegmentRow, from, to time.Time) []l3rpRep
 	return out
 }
 
-func l3rpExpectedVoided(events []l3rpEventRow, from, to time.Time) []l3rpReportVoided {
+func l3rpExpectedVoided(events []l3rpEventRow, segments []l3rpSegmentRow, from, to time.Time) []l3rpReportVoided {
+	tags := make(map[int64]string, len(segments))
+	for _, seg := range segments {
+		tags[seg.ID] = seg.Tag
+	}
 	type item struct {
 		event l3rpEventRow
 		value l3rpReportVoided
@@ -1371,8 +1379,10 @@ func l3rpExpectedVoided(events []l3rpEventRow, from, to time.Time) []l3rpReportV
 		if ev.Type != "segment_voided" || !l3rpInWindow(ev.At, from, to) {
 			continue
 		}
+		segmentID := l3rpPayloadInt64Payload(ev.Payload, "segment_id")
 		items = append(items, item{event: ev, value: l3rpReportVoided{
-			SegmentID:    l3rpPayloadInt64Payload(ev.Payload, "segment_id"),
+			SegmentID:    segmentID,
+			Tag:          tags[segmentID],
 			Reason:       l3rpPayloadStringPayload(ev.Payload, "reason"),
 			ReasonDetail: l3rpPayloadStringPayload(ev.Payload, "reason_detail"),
 			VoidedAt:     ev.At.UTC(),
@@ -1685,7 +1695,7 @@ func l3rpMedianIntSeconds(values []int64) int64 {
 
 func l3rpReadSegments(t *testing.T, h *testkit.Harness) []l3rpSegmentRow {
 	t.Helper()
-	rows, err := h.ReadOnlyDB().Query("SELECT id, kind, branch, base, head, state, accepted_at, ended, accepted_failure, accept_reason FROM segments WHERE target = ? ORDER BY id ASC", "main")
+	rows, err := h.ReadOnlyDB().Query("SELECT id, tag, kind, branch, base, head, state, accepted_at, ended, accepted_failure, accept_reason FROM segments WHERE target = ? ORDER BY id ASC", "main")
 	if err != nil {
 		t.Fatalf("querying segments: %v", err)
 	}
@@ -1697,7 +1707,7 @@ func l3rpReadSegments(t *testing.T, h *testkit.Harness) []l3rpSegmentRow {
 			acceptedRaw any
 			endedRaw    any
 		)
-		if err := rows.Scan(&row.ID, &row.Kind, &row.Branch, &row.Base, &row.Head, &row.State,
+		if err := rows.Scan(&row.ID, &row.Tag, &row.Kind, &row.Branch, &row.Base, &row.Head, &row.State,
 			&acceptedRaw, &endedRaw, &row.AcceptedFailure, &row.AcceptReason); err != nil {
 			t.Fatalf("scanning segment: %v", err)
 		}

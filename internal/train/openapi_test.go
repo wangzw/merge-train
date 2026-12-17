@@ -223,8 +223,8 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 		"AcceptResponse":  {"state", "cursor"},
 		"EventsResponse":  {"events", "next_cursor", "has_more"},
 		"ReportResponse":  {"target", "from", "to", "landed", "voided", "checks", "rates", "breakages", "retries", "urgent_inserts", "performance", "has_more"},
-		"ReportLanded":    {"segment_id", "base", "head", "landed_at", "duration_seconds"},
-		"ReportVoided":    {"segment_id", "reason", "reason_detail", "voided_at"},
+		"ReportLanded":    {"segment_id", "tag", "base", "head", "landed_at", "duration_seconds"},
+		"ReportVoided":    {"segment_id", "tag", "reason", "reason_detail", "voided_at"},
 		"SyncResponse":    {"cursor", "observed_at"},
 		"PauseResponse":   {"state", "since", "reason"},
 		"ResumeResponse":  {"state"},
@@ -241,6 +241,30 @@ func TestOpenAPIRequestAndResponseSchemas(t *testing.T) {
 		for _, field := range fields {
 			if _, ok := properties[field]; !ok {
 				t.Errorf("component schema %q lacks property %q", schemaName, field)
+			}
+		}
+	}
+	tagDescriptionNeedles := map[string][]string{
+		"ReportLanded": {"empty when no tag was supplied"},
+		"ReportVoided": {"empty when no tag was supplied", "segment record is no longer available"},
+	}
+	for _, schemaName := range []string{"ReportLanded", "ReportVoided"} {
+		raw, ok := schemas[schemaName].(map[string]any)
+		if !ok {
+			continue
+		}
+		if required := stringSlice(raw["required"]); !slices.Contains(required, "tag") {
+			t.Errorf("component schema %q required = %v, want tag required", schemaName, required)
+		}
+		properties, _ := raw["properties"].(map[string]any)
+		tagSchema, _ := properties["tag"].(map[string]any)
+		if tagSchema["type"] != "string" {
+			t.Errorf("component schema %q tag type = %v, want string", schemaName, tagSchema["type"])
+		}
+		description, _ := tagSchema["description"].(string)
+		for _, needle := range tagDescriptionNeedles[schemaName] {
+			if !strings.Contains(description, needle) {
+				t.Errorf("component schema %q tag description = %q, want it to mention %q", schemaName, description, needle)
 			}
 		}
 	}

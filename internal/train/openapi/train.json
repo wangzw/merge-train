@@ -984,10 +984,15 @@
             "description": "Segment identifier.",
             "format": "int64",
             "type": "integer"
+          },
+          "tag": {
+            "description": "Opaque caller tag supplied at submission; empty when no tag was supplied.",
+            "type": "string"
           }
         },
         "required": [
           "segment_id",
+          "tag",
           "base",
           "head",
           "landed_at",
@@ -1149,6 +1154,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "tag": {
+            "description": "Opaque caller tag supplied at submission; empty when no tag was supplied or when the segment record is no longer available.",
+            "type": "string"
+          },
           "voided_at": {
             "description": "When the segment was voided.",
             "format": "date-time",
@@ -1157,6 +1166,7 @@
         },
         "required": [
           "segment_id",
+          "tag",
           "reason",
           "reason_detail",
           "voided_at"

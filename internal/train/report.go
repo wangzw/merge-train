@@ -326,6 +326,7 @@ func buildReportResponse(target string, targetRow targetRow, from, to time.Time,
 		landedDurations = append(landedDurations, duration)
 		landedAll = append(landedAll, ReportLanded{
 			SegmentID:       seg.ID,
+			Tag:             seg.Tag,
 			Base:            seg.Base,
 			Head:            seg.Head,
 			LandedAt:        landedAt,
@@ -353,8 +354,13 @@ func buildReportResponse(target string, targetRow targetRow, from, to time.Time,
 	})
 	voidedAll := make([]ReportVoided, 0, len(voidedEvents))
 	for _, ev := range voidedEvents {
+		tag := ""
+		if seg, ok := segmentByID[ev.SegmentID]; ok {
+			tag = seg.Tag
+		}
 		voidedAll = append(voidedAll, ReportVoided{
 			SegmentID:    ev.SegmentID,
+			Tag:          tag,
 			Reason:       ev.Reason,
 			ReasonDetail: ev.ReasonDetail,
 			VoidedAt:     ev.At.UTC(),

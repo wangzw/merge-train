@@ -355,6 +355,8 @@ type ReportResponse struct {
 type ReportLanded struct {
 	// SegmentID is the segment identifier.
 	SegmentID int64 `json:"segment_id" required:"true" description:"Segment identifier."`
+	// Tag is the opaque caller tag supplied at submission; empty when no tag was supplied.
+	Tag string `json:"tag" required:"true" description:"Opaque caller tag supplied at submission; empty when no tag was supplied."`
 	// Base is the landed base commit.
 	Base string `json:"base" required:"true" description:"Landed base commit."`
 	// Head is the landed head commit.
@@ -369,6 +371,8 @@ type ReportLanded struct {
 type ReportVoided struct {
 	// SegmentID is the segment identifier.
 	SegmentID int64 `json:"segment_id" required:"true" description:"Segment identifier."`
+	// Tag is the opaque caller tag supplied at submission; empty when no tag was supplied or when the segment record is no longer available.
+	Tag string `json:"tag" required:"true" description:"Opaque caller tag supplied at submission; empty when no tag was supplied or when the segment record is no longer available."`
 	// Reason is the void reason.
 	Reason string `json:"reason" required:"true" enum:"cancelled,superseded,timeout,target_changed,urgent_insert,branch_changed,target_missing" description:"Void reason."`
 	// ReasonDetail is the free-form detail supplied by the caller.

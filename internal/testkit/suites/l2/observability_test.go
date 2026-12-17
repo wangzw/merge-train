@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit"
+	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
 const (
@@ -33,6 +34,8 @@ var (
 	obsFailureKeys = []string{"checks", "diff_files", "diff_file_count", "attempts"}
 	obsEventsKeys  = []string{"events", "next_cursor", "has_more"}
 	obsReportKeys  = []string{"target", "from", "to", "landed", "voided", "checks", "rates", "breakages", "retries", "urgent_inserts", "performance", "has_more"}
+	obsLandedKeys  = []string{"segment_id", "tag", "base", "head", "landed_at", "duration_seconds"}
+	obsVoidedKeys  = []string{"segment_id", "tag", "reason", "reason_detail", "voided_at"}
 	obsConfigKeys  = []string{"default_target", "allowed_targets", "max_targets", "targets", "train_capacity", "poll_interval", "failure_timeout", "max_concurrent_jobs", "self_hosted_labels", "history_retention", "event_retention", "cleanup_interval"}
 )
 
@@ -179,6 +182,7 @@ type obsReportDoc struct {
 
 type obsReportLanded struct {
 	SegmentID       int64     `json:"segment_id"`
+	Tag             string    `json:"tag"`
 	Base            string    `json:"base"`
 	Head            string    `json:"head"`
 	LandedAt        time.Time `json:"landed_at"`
@@ -187,6 +191,7 @@ type obsReportLanded struct {
 
 type obsReportVoided struct {
 	SegmentID    int64     `json:"segment_id"`
+	Tag          string    `json:"tag"`
 	Reason       string    `json:"reason"`
 	ReasonDetail string    `json:"reason_detail"`
 	VoidedAt     time.Time `json:"voided_at"`
@@ -1874,20 +1879,34 @@ func TestObservabilityReportHistory(t *testing.T) {
 	if len(report.Landed) != 2 {
 		t.Fatalf("report landed = %+v, want 2 entries", report.Landed)
 	}
-	if report.Landed[0].SegmentID != sub2.SegmentID || report.Landed[0].Base != head1 || report.Landed[0].Head != head2 ||
+	if report.Landed[0].SegmentID != sub2.SegmentID || report.Landed[0].Tag != "report" || report.Landed[0].Base != head1 || report.Landed[0].Head != head2 ||
 		!report.Landed[0].LandedAt.Equal(t5) || report.Landed[0].DurationSeconds != 145 {
-		t.Fatalf("most recent landed = %+v, want segment %d landed at %v duration 145", report.Landed[0], sub2.SegmentID, t5)
+		t.Fatalf("most recent landed = %+v, want segment %d tag report landed at %v duration 145", report.Landed[0], sub2.SegmentID, t5)
 	}
-	if report.Landed[1].SegmentID != sub1.SegmentID || report.Landed[1].Base != base || report.Landed[1].Head != head1 ||
+	if report.Landed[1].SegmentID != sub1.SegmentID || report.Landed[1].Tag != "report" || report.Landed[1].Base != base || report.Landed[1].Head != head1 ||
 		!report.Landed[1].LandedAt.Equal(t2) || report.Landed[1].DurationSeconds != 80 {
-		t.Fatalf("earlier landed = %+v, want segment %d landed at %v duration 80", report.Landed[1], sub1.SegmentID, t2)
+		t.Fatalf("earlier landed = %+v, want segment %d tag report landed at %v duration 80", report.Landed[1], sub1.SegmentID, t2)
 	}
 	if len(report.Voided) != 1 {
 		t.Fatalf("report voided = %+v, want 1 entry", report.Voided)
 	}
 	voided := report.Voided[0]
-	if voided.SegmentID != sub3.SegmentID || voided.Reason != "cancelled" || voided.ReasonDetail != "not needed" || !voided.VoidedAt.Equal(t7) {
-		t.Fatalf("voided entry = %+v, want cancelled segment %d detail not needed at %v", voided, sub3.SegmentID, t7)
+	if voided.SegmentID != sub3.SegmentID || voided.Tag != "report" || voided.Reason != "cancelled" || voided.ReasonDetail != "not needed" || !voided.VoidedAt.Equal(t7) {
+		t.Fatalf("voided entry = %+v, want cancelled segment %d tag report detail not needed at %v", voided, sub3.SegmentID, t7)
+	}
+	reportRaw := obsRawObject(t, reportBody, "train.report")
+	var landedRaw, voidedRaw []json.RawMessage
+	if err := json.Unmarshal(reportRaw["landed"], &landedRaw); err != nil {
+		t.Fatalf("decoding report landed: %v", err)
+	}
+	for i, item := range landedRaw {
+		obsRequireExactKeys(t, obsRawObject(t, item, fmt.Sprintf("report landed[%d]", i)), obsLandedKeys, fmt.Sprintf("report landed[%d]", i))
+	}
+	if err := json.Unmarshal(reportRaw["voided"], &voidedRaw); err != nil {
+		t.Fatalf("decoding report voided: %v", err)
+	}
+	for i, item := range voidedRaw {
+		obsRequireExactKeys(t, obsRawObject(t, item, fmt.Sprintf("report voided[%d]", i)), obsVoidedKeys, fmt.Sprintf("report voided[%d]", i))
 	}
 	if report.Checks.Runs != 2 || report.Checks.Passed != 1 || report.Checks.Failed != 1 || report.Checks.MedianRunSeconds != 90 {
 		t.Fatalf("report checks = %+v, want runs 2 passed 1 failed 1 median 90", report.Checks)
@@ -1931,6 +1950,27 @@ func TestObservabilityReportHistory(t *testing.T) {
 		t.Fatalf("limited aggregates = checks %+v rates %+v, want full window %+v/%+v", limited.Checks, limited.Rates, report.Checks, report.Rates)
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	session, err := h.MCP().Connect(ctx, mcp.ConnectOptions{})
+	if err != nil {
+		t.Fatalf("MCP Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	result, err := session.Call(ctx, "train.report", map[string]any{"target": "main"})
+	if err != nil {
+		t.Fatalf("MCP train.report: %v", err)
+	}
+	if result.IsError {
+		t.Fatalf("MCP train.report returned error result: %v", result.Content)
+	}
+	if len(result.Content) != 1 {
+		t.Fatalf("MCP train.report content = %q, want one JSON block", result.Content)
+	}
+	if !bytes.Equal([]byte(result.Content[0]), reportBody) {
+		t.Fatalf("MCP train.report body differs from HTTP:\nMCP:  %s\nHTTP: %s", result.Content[0], reportBody)
+	}
+
 	eventsPage, _ := obsGetEvents(t, h, "main", url.Values{"since": {"0"}, "limit": {"1000"}})
 	events := eventsPage.Events
 	testkit.RequireEvent(t, events, "segment_accepted", func(event testkit.Event) bool {
@@ -1967,6 +2007,43 @@ func TestObservabilityReportHistory(t *testing.T) {
 	testkit.RequireEvent(t, events, "target_breakage_opened", func(event testkit.Event) bool {
 		return event.Target == "main" && event.SegmentID == nil && event.Fields["since"] != nil && event.Fields["failing"] != nil
 	})
+}
+
+// TestObservabilityReportTagPassThrough checks train.report returns the exact submitted tag bytes for landed and voided segments.
+func TestObservabilityReportTagPassThrough(t *testing.T) {
+	h := obsStartHarness(t)
+	base := obsInitMain(t, h)
+	obsProtectMain(h)
+	wt := h.Repo().Worktree("obs-report-tag-pass-through")
+	long := strings.Repeat("标签", 400)
+	landedTag := " \tissue-63 中文标签 " + long + " \n"
+	voidedTag := "\t issue-63 作废标签 " + long + "  \n"
+
+	seg1, head1, pr1 := obsStartChecking(t, h, wt, base, "train/main/tag-1", landedTag, "session-tag", nil)
+	start := h.Clock().Now()
+	obsCompleteSegmentPass(t, h, head1, pr1, 8301, 8401, 8501, start.Add(5*time.Second), start.Add(65*time.Second))
+	h.Clock().Advance(80 * time.Second)
+	obsSyncIdle(t, h, "main")
+	testkit.RequireSegmentState(t, h, int(seg1), "landed")
+
+	head2 := obsCommitAndPush(t, wt, "train/main/tag-2", map[string]string{"tag/two.txt": "2\n"})
+	sub2 := obsSubmitSegment(t, h, "main", "train/main/tag-2", head2, head1, voidedTag, "session-tag", "", "")
+	h.Clock().Advance(5 * time.Second)
+	obsCancelSegment(t, h, sub2.SegmentID, "done", "session-tag")
+
+	report, _ := obsGetReport(t, h, "main", nil)
+	if len(report.Landed) != 1 || report.Landed[0].SegmentID != seg1 {
+		t.Fatalf("report landed = %+v, want segment %d", report.Landed, seg1)
+	}
+	if !bytes.Equal([]byte(report.Landed[0].Tag), []byte(landedTag)) {
+		t.Fatalf("landed tag = %q (%d bytes), want %q (%d bytes)", report.Landed[0].Tag, len(report.Landed[0].Tag), landedTag, len(landedTag))
+	}
+	if len(report.Voided) != 1 || report.Voided[0].SegmentID != sub2.SegmentID {
+		t.Fatalf("report voided = %+v, want segment %d", report.Voided, sub2.SegmentID)
+	}
+	if !bytes.Equal([]byte(report.Voided[0].Tag), []byte(voidedTag)) {
+		t.Fatalf("voided tag = %q (%d bytes), want %q (%d bytes)", report.Voided[0].Tag, len(report.Voided[0].Tag), voidedTag, len(voidedTag))
+	}
 }
 
 // TestObservabilityConfigSourcesAndCredentials checks train.config separates configured and implicit targets and omits credentials.

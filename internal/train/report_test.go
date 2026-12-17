@@ -438,6 +438,150 @@ func TestReportDurationSecondsAndMedianRounding(t *testing.T) {
 	}
 }
 
+// TestReportSegmentTags checks landed and voided entries carry the submitted tag, using empty strings when absent or missing.
+func TestReportSegmentTags(t *testing.T) {
+	svc, db, _ := newReportTestService(t)
+	reportTestCreateTarget(t, svc, db, "main", nil, "")
+	from := reportTestNow.Add(-time.Hour)
+
+	landedTagged := reportTestInsertSegment(t, svc, db, segmentRow{
+		Tag:        "issue-41",
+		State:      "landed",
+		AcceptedAt: from.Add(time.Minute),
+		Ended:      reportTestTimePtr(from.Add(10 * time.Minute)),
+	})
+	landedUntagged := reportTestInsertSegment(t, svc, db, segmentRow{
+		State:      "landed",
+		AcceptedAt: from.Add(2 * time.Minute),
+		Ended:      reportTestTimePtr(from.Add(20 * time.Minute)),
+	})
+	voidedTagged := reportTestInsertSegment(t, svc, db, segmentRow{
+		Tag:        "issue-42",
+		State:      "voided",
+		AcceptedAt: from.Add(3 * time.Minute),
+		Ended:      reportTestTimePtr(from.Add(30 * time.Minute)),
+	})
+	voidedUntagged := reportTestInsertSegment(t, svc, db, segmentRow{
+		State:      "voided",
+		AcceptedAt: from.Add(4 * time.Minute),
+		Ended:      reportTestTimePtr(from.Add(35 * time.Minute)),
+	})
+
+	const missingSegmentID int64 = 999999
+	reportTestAppendEvents(t, svc, db, "main",
+		EventDraft{
+			Type: "segment_voided",
+			At:   from.Add(40 * time.Minute),
+			Payload: map[string]any{
+				"segment_id":    voidedTagged.ID,
+				"reason":        "cancelled",
+				"reason_detail": "tagged",
+				"by":            "tester",
+				"next_base":     "base",
+			},
+		},
+		EventDraft{
+			Type: "segment_voided",
+			At:   from.Add(45 * time.Minute),
+			Payload: map[string]any{
+				"segment_id":    voidedUntagged.ID,
+				"reason":        "cancelled",
+				"reason_detail": "untagged",
+				"by":            "tester",
+				"next_base":     "base",
+			},
+		},
+		EventDraft{
+			Type: "segment_voided",
+			At:   from.Add(50 * time.Minute),
+			Payload: map[string]any{
+				"segment_id":    missingSegmentID,
+				"reason":        "cancelled",
+				"reason_detail": "missing segment record",
+				"by":            "tester",
+				"next_base":     "base",
+			},
+		},
+	)
+
+	response, err := svc.Report(context.Background(), ReportRequest{Target: "main", Since: from.Format(time.RFC3339)})
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if len(response.Landed) != 2 {
+		t.Fatalf("landed = %+v, want 2 entries", response.Landed)
+	}
+	wantLanded := []struct {
+		id  int64
+		tag string
+	}{
+		{landedUntagged.ID, ""},
+		{landedTagged.ID, "issue-41"},
+	}
+	for i, want := range wantLanded {
+		if response.Landed[i].SegmentID != want.id {
+			t.Fatalf("landed[%d] segment_id = %d, want %d", i, response.Landed[i].SegmentID, want.id)
+		}
+	}
+	if len(response.Voided) != 3 {
+		t.Fatalf("voided = %+v, want 3 entries", response.Voided)
+	}
+	wantVoided := []struct {
+		id           int64
+		tag          string
+		reasonDetail string
+	}{
+		{missingSegmentID, "", "missing segment record"},
+		{voidedUntagged.ID, "", "untagged"},
+		{voidedTagged.ID, "issue-42", "tagged"},
+	}
+	for i, want := range wantVoided {
+		if response.Voided[i].SegmentID != want.id || response.Voided[i].ReasonDetail != want.reasonDetail {
+			t.Fatalf("voided[%d] = %+v, want segment %d detail %q", i, response.Voided[i], want.id, want.reasonDetail)
+		}
+	}
+
+	raw, err := json.Marshal(response)
+	if err != nil {
+		t.Fatalf("marshaling report: %v", err)
+	}
+	var document struct {
+		Landed []map[string]json.RawMessage `json:"landed"`
+		Voided []map[string]json.RawMessage `json:"voided"`
+	}
+	if err := json.Unmarshal(raw, &document); err != nil {
+		t.Fatalf("unmarshaling report: %v", err)
+	}
+	rawTag := func(item map[string]json.RawMessage, label string) string {
+		t.Helper()
+		value, ok := item["tag"]
+		if !ok {
+			t.Fatalf("%s is missing tag: %v", label, item)
+		}
+		var tag *string
+		if err := json.Unmarshal(value, &tag); err != nil {
+			t.Fatalf("%s tag = %s: %v", label, value, err)
+		}
+		if tag == nil {
+			t.Fatalf("%s tag = null, want a string", label)
+		}
+		return *tag
+	}
+	if len(document.Landed) != len(wantLanded) || len(document.Voided) != len(wantVoided) {
+		t.Fatalf("JSON lists = %d landed / %d voided, want %d/%d", len(document.Landed), len(document.Voided), len(wantLanded), len(wantVoided))
+	}
+	for i, want := range wantLanded {
+		if got := rawTag(document.Landed[i], fmt.Sprintf("landed[%d]", i)); got != want.tag {
+			t.Fatalf("landed[%d] tag = %q, want %q", i, got, want.tag)
+		}
+	}
+	for i, want := range wantVoided {
+		if got := rawTag(document.Voided[i], fmt.Sprintf("voided[%d]", i)); got != want.tag {
+			t.Fatalf("voided[%d] tag = %q, want %q", i, got, want.tag)
+		}
+	}
+}
+
 // TestReportFirstPassRates checks first_pass counts across retries, accepts, attempts, truncation, and window boundaries.
 func TestReportFirstPassRates(t *testing.T) {
 	svc, db, _ := newReportTestService(t)
