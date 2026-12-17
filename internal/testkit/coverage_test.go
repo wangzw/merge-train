@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	coverageMappingRowCount = 34
+	coverageMappingRowCount = 35
 	coveragePRDReqCount     = 60
 	coverageRequiredJourney = "journey-land-a-change.md"
 	coveragePkgL1           = "internal/testkit/suites/l1"
@@ -101,6 +101,10 @@ var coverageCatalog = []coverageCatalogEntry{
 	{
 		UseCase: "正常提交与顺序落地",
 		Tests:   coverageTestRefs(coveragePkgL3, "TestNormalJourney"),
+	},
+	{
+		UseCase: "落地结果未知",
+		Tests:   coverageTestRefs(coveragePkgL2, "TestUnknownLandingEndToEnd"),
 	},
 	{
 		UseCase: "失败后重试",

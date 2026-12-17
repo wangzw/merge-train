@@ -204,6 +204,13 @@ func (f *FakeGitHub) Inject(fault Fault) {
 	f.mu.Unlock()
 }
 
+// ClearFaults removes all queued faults, consumed or not.
+func (f *FakeGitHub) ClearFaults() {
+	f.mu.Lock()
+	f.faults = nil
+	f.mu.Unlock()
+}
+
 // Requests returns a copy of all recorded requests in arrival order.
 func (f *FakeGitHub) Requests() []Request {
 	f.mu.Lock()
