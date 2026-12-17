@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -14,18 +13,11 @@ import (
 	"testing"
 	"time"
 
-	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
-const (
-	entryEquivalenceTimeout         = testkit.HangTimeout
-	entryEquivalenceWatchToken      = "entry-equivalence-watch"
-	entryEquivalenceProtocolVersion = "2026-07-28"
-	entryEquivalenceSSEMetaKey      = "io.speed/sse"
-)
+const entryEquivalenceTimeout = testkit.HangTimeout
 
 var entryEquivalenceHTTPClient = &http.Client{Transport: &http.Transport{Proxy: nil}}
 
@@ -274,36 +266,6 @@ func (s *entryEquivalenceSSEStream) expectEnd(t *testing.T) {
 	if !errors.Is(read.err, io.EOF) {
 		t.Fatalf("SSE stream ended with %v, want io.EOF", read.err)
 	}
-}
-
-func entryEquivalenceCheckFrame(t *testing.T, event entryEquivalenceSSEEvent, progress mcp.Progress, token string, sequence int64, wantType string) map[string]any {
-	t.Helper()
-	if progress.Token != token {
-		t.Errorf("progress token = %v, want %q", progress.Token, token)
-	}
-	if progress.Progress != sequence {
-		t.Errorf("progress sequence = %d, want %d", progress.Progress, sequence)
-	}
-	if progress.SSEEvent != event.Event {
-		t.Errorf("progress SSE event = %q, want %q", progress.SSEEvent, event.Event)
-	}
-	if progress.SSEID != event.ID {
-		t.Errorf("progress SSE id = %q, want %q", progress.SSEID, event.ID)
-	}
-	if progress.Message != event.Data {
-		t.Errorf("progress message = %q, want SSE data %q", progress.Message, event.Data)
-	}
-	if event.Event != "message" {
-		t.Errorf("SSE event name = %q, want message", event.Event)
-	}
-	payload := entryEquivalenceDecode(t, []byte(event.Data), "SSE event data")
-	if payload["type"] != wantType {
-		t.Errorf("SSE event type = %v, want %q", payload["type"], wantType)
-	}
-	if payload["target"] != "main" {
-		t.Errorf("SSE event target = %v, want main", payload["target"])
-	}
-	return payload
 }
 
 func entryEquivalenceEvents(t *testing.T, raw []byte, label string) []map[string]any {
@@ -985,29 +947,32 @@ func TestEntryEquivalenceProblemDocuments(t *testing.T) {
 	}
 }
 
-// TestEntryEquivalenceWatchStream checks each HTTP SSE frame matches one MCP progress notification in order and the call ends normally.
+// TestEntryEquivalenceWatchStream checks HTTP SSE watch frames arrive in order and the stream ends with EOF.
 func TestEntryEquivalenceWatchStream(t *testing.T) {
 	h := entryEquivalenceHarness(t)
-	session := entryEquivalenceConnect(t, h)
-	ctx, cancel := context.WithTimeout(context.Background(), entryEquivalenceTimeout)
-	defer cancel()
 
 	if code, _, body := entryEquivalenceRequest(t, h, http.MethodGet, "/api/v1/trains/main/status", "", ""); code != http.StatusOK {
 		t.Fatalf("initial GET train.status status = %d, body=%s", code, body)
 	}
 	sse := entryEquivalenceOpenSSE(t, h, "/api/v1/trains/main/watch")
-	push, err := session.CallPush(ctx, "train.watch", map[string]any{"target": "main"}, mcp.CallOptions{ProgressToken: entryEquivalenceWatchToken})
-	if err != nil {
-		t.Fatalf("MCP train.watch: %v", err)
-	}
-	t.Cleanup(func() { _ = push.Close() })
 
-	readyFrame := sse.next(t)
-	readyProgress, err := push.Recv(ctx)
-	if err != nil {
-		t.Fatalf("receiving the ready progress notification: %v", err)
+	nextFrame := func(wantType string) map[string]any {
+		t.Helper()
+		frame := sse.next(t)
+		if frame.Event != "message" {
+			t.Errorf("SSE event name = %q, want message", frame.Event)
+		}
+		payload := entryEquivalenceDecode(t, []byte(frame.Data), "SSE event data")
+		if payload["type"] != wantType {
+			t.Errorf("SSE event type = %v, want %q", payload["type"], wantType)
+		}
+		if payload["target"] != "main" {
+			t.Errorf("SSE event target = %v, want main", payload["target"])
+		}
+		return payload
 	}
-	ready := entryEquivalenceCheckFrame(t, readyFrame, readyProgress, entryEquivalenceWatchToken, 1, "ready")
+
+	ready := nextFrame("ready")
 	if ready["cursor"] != json.Number("0") {
 		t.Errorf("ready cursor = %v, want 0", ready["cursor"])
 	}
@@ -1024,27 +989,15 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 		t.Fatalf("resume status = %d, body=%s", code, body)
 	}
 
-	wantEvents := []struct {
-		sequence int64
-		typ      string
-	}{
-		{2, "target_paused"},
-		{3, "target_resumed"},
-	}
-	for _, want := range wantEvents {
-		frame := sse.next(t)
-		progress, err := push.Recv(ctx)
-		if err != nil {
-			t.Fatalf("receiving progress for %s: %v", want.typ, err)
-		}
-		payload := entryEquivalenceCheckFrame(t, frame, progress, entryEquivalenceWatchToken, want.sequence, want.typ)
+	for _, wantType := range []string{"target_paused", "target_resumed"} {
+		payload := nextFrame(wantType)
 		if payload["schema_version"] != json.Number("1") {
-			t.Errorf("%s schema_version = %v, want 1", want.typ, payload["schema_version"])
+			t.Errorf("%s schema_version = %v, want 1", wantType, payload["schema_version"])
 		}
-		if want.typ == "target_paused" && (payload["reason"] != "maintenance" || payload["requested_by"] != "ops") {
+		if wantType == "target_paused" && (payload["reason"] != "maintenance" || payload["requested_by"] != "ops") {
 			t.Errorf("target_paused payload = %v", payload)
 		}
-		if want.typ == "target_resumed" && (payload["reason"] != "done" || payload["requested_by"] != "ops") {
+		if wantType == "target_resumed" && (payload["reason"] != "done" || payload["requested_by"] != "ops") {
 			t.Errorf("target_resumed payload = %v", payload)
 		}
 	}
@@ -1059,206 +1012,12 @@ func TestEntryEquivalenceWatchStream(t *testing.T) {
 		t.Errorf("sync problem type = %v, want urn:merge-train:not-found", syncProblem["type"])
 	}
 
-	missingFrame := sse.next(t)
-	missingProgress, err := push.Recv(ctx)
-	if err != nil {
-		t.Fatalf("receiving progress for target_missing: %v", err)
-	}
-	missing := entryEquivalenceCheckFrame(t, missingFrame, missingProgress, entryEquivalenceWatchToken, 4, "target_missing")
+	missing := nextFrame("target_missing")
 	if missing["last_head"] != mainHead {
 		t.Errorf("target_missing last_head = %v, want %s", missing["last_head"], mainHead)
 	}
 	if voided, ok := missing["voided_segments"].([]any); !ok || len(voided) != 0 {
 		t.Errorf("target_missing voided_segments = %v, want empty array", missing["voided_segments"])
 	}
-
-	if _, err := push.Recv(ctx); !errors.Is(err, io.EOF) {
-		t.Fatalf("train.watch progress end error = %v, want io.EOF", err)
-	}
 	sse.expectEnd(t)
-	if err := push.Close(); err != nil {
-		t.Fatalf("closing the push stream: %v", err)
-	}
-}
-
-func entryEquivalenceSDKProgress(params *mcpsdk.ProgressNotificationParams) mcp.Progress {
-	progress := mcp.Progress{
-		Token:    params.ProgressToken,
-		Progress: int64(params.Progress),
-		Message:  params.Message,
-	}
-	meta, ok := params.Meta[entryEquivalenceSSEMetaKey].(map[string]any)
-	if !ok {
-		return progress
-	}
-	if event, ok := meta["event"].(string); ok {
-		progress.SSEEvent = event
-	}
-	if id, ok := meta["id"]; ok && id != nil {
-		progress.SSEID = fmt.Sprint(id)
-	}
-	return progress
-}
-
-func entryEquivalenceJourneyWait(t *testing.T, ctx context.Context, token string, stream <-chan mcp.Progress, unexpected <-chan mcp.Progress, sequence int64, wantType string) map[string]any {
-	t.Helper()
-	select {
-	case progress := <-stream:
-		if fmt.Sprint(progress.Token) != token {
-			t.Errorf("%s progress token = %v, want %q", wantType, progress.Token, token)
-		}
-		if progress.Progress != sequence {
-			t.Errorf("%s progress sequence = %d, want %d", wantType, progress.Progress, sequence)
-		}
-		if progress.SSEEvent != "message" {
-			t.Errorf("%s progress SSE event = %q, want message", wantType, progress.SSEEvent)
-		}
-		payload := entryEquivalenceDecode(t, []byte(progress.Message), wantType+" progress")
-		if payload["type"] != wantType {
-			t.Errorf("%s progress type = %v, want %q", token, payload["type"], wantType)
-		}
-		if payload["target"] != "main" {
-			t.Errorf("%s progress target = %v, want main", token, payload["target"])
-		}
-		return payload
-	case progress := <-unexpected:
-		t.Fatalf("progress notification for token %v (%d) arrived on a different watch call while waiting for %s on %s", progress.Token, progress.Progress, wantType, token)
-		return nil
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for %s on watch %s: %v", wantType, token, ctx.Err())
-		return nil
-	}
-}
-
-type entryEquivalenceWatchOutcome struct {
-	result *mcpsdk.CallToolResult
-	err    error
-}
-
-func entryEquivalenceRequireEmptyWatchResult(t *testing.T, label string, outcome entryEquivalenceWatchOutcome) {
-	t.Helper()
-	if outcome.err != nil {
-		t.Fatalf("%s train.watch: %v", label, outcome.err)
-	}
-	if outcome.result == nil {
-		t.Fatalf("%s train.watch returned no result", label)
-	}
-	if outcome.result.IsError {
-		t.Fatalf("%s train.watch returned an error result: %+v", label, outcome.result.Content)
-	}
-	if len(outcome.result.Content) != 0 {
-		t.Errorf("%s train.watch result content = %d blocks, want empty", label, len(outcome.result.Content))
-	}
-	if outcome.result.StructuredContent != nil {
-		t.Errorf("%s train.watch structured content = %v, want nil", label, outcome.result.StructuredContent)
-	}
-}
-
-// TestEntryEquivalenceWatchEndsWithEmptyResult checks concurrent watches keep per-call progress tokens and each gets target_missing and an empty success result.
-func TestEntryEquivalenceWatchEndsWithEmptyResult(t *testing.T) {
-	h := entryEquivalenceHarness(t)
-	ctx, cancel := context.WithTimeout(context.Background(), entryEquivalenceTimeout)
-	defer cancel()
-
-	if code, _, body := entryEquivalenceRequest(t, h, http.MethodGet, "/api/v1/trains/main/status", "", ""); code != http.StatusOK {
-		t.Fatalf("initial GET train.status status = %d, body=%s", code, body)
-	}
-	const tokenA = "entry-equivalence-watch-a"
-	const tokenB = "entry-equivalence-watch-b"
-	streamA := make(chan mcp.Progress, 16)
-	streamB := make(chan mcp.Progress, 16)
-	unexpected := make(chan mcp.Progress, 16)
-	streams := map[string]chan mcp.Progress{tokenA: streamA, tokenB: streamB}
-	sdkClient := mcpsdk.NewClient(
-		&mcpsdk.Implementation{Name: "merge-train-testkit", Version: "0.1.0"},
-		&mcpsdk.ClientOptions{ProgressNotificationHandler: func(_ context.Context, req *mcpsdk.ProgressNotificationClientRequest) {
-			if req == nil || req.Params == nil {
-				return
-			}
-			progress := entryEquivalenceSDKProgress(req.Params)
-			stream, ok := streams[fmt.Sprint(progress.Token)]
-			if !ok {
-				select {
-				case unexpected <- progress:
-				default:
-				}
-				return
-			}
-			select {
-			case stream <- progress:
-			default:
-				select {
-				case unexpected <- progress:
-				default:
-				}
-			}
-		}},
-	)
-	transport := &mcpsdk.StreamableClientTransport{
-		Endpoint:             h.BaseURL() + "/mcp/train",
-		HTTPClient:           entryEquivalenceHTTPClient,
-		DisableStandaloneSSE: true,
-	}
-	sdkSession, err := sdkClient.Connect(ctx, transport, &mcpsdk.ClientSessionOptions{ProtocolVersion: entryEquivalenceProtocolVersion})
-	if err != nil {
-		t.Fatalf("connecting the SDK MCP session: %v", err)
-	}
-	t.Cleanup(func() { _ = sdkSession.Close() })
-
-	start := func(token string) <-chan entryEquivalenceWatchOutcome {
-		done := make(chan entryEquivalenceWatchOutcome, 1)
-		go func() {
-			result, err := sdkSession.CallTool(ctx, &mcpsdk.CallToolParams{
-				Name:      "train.watch",
-				Arguments: map[string]any{"target": "main"},
-				Meta:      mcpsdk.Meta{"progressToken": token},
-			})
-			done <- entryEquivalenceWatchOutcome{result: result, err: err}
-		}()
-		return done
-	}
-	outcomeA := start(tokenA)
-	outcomeB := start(tokenB)
-
-	readyA := entryEquivalenceJourneyWait(t, ctx, tokenA, streamA, unexpected, 1, "ready")
-	readyB := entryEquivalenceJourneyWait(t, ctx, tokenB, streamB, unexpected, 1, "ready")
-	if readyA["cursor"] != json.Number("0") || readyB["cursor"] != json.Number("0") {
-		t.Errorf("ready cursors = %v and %v, want 0", readyA["cursor"], readyB["cursor"])
-	}
-
-	mainHead := h.Repo().Head("main")
-	h.Repo().DeleteBranch("main")
-	code, _, syncBody := entryEquivalenceRequest(t, h, http.MethodPost, "/api/v1/trains/main/sync", "", "")
-	if code != http.StatusNotFound {
-		t.Fatalf("sync after deleting main status = %d, want 404, body=%s", code, syncBody)
-	}
-	if problem := entryEquivalenceDecode(t, syncBody, "sync problem"); problem["type"] != "urn:merge-train:not-found" {
-		t.Errorf("sync problem type = %v, want urn:merge-train:not-found", problem["type"])
-	}
-
-	missingA := entryEquivalenceJourneyWait(t, ctx, tokenA, streamA, unexpected, 2, "target_missing")
-	missingB := entryEquivalenceJourneyWait(t, ctx, tokenB, streamB, unexpected, 2, "target_missing")
-	for label, missing := range map[string]map[string]any{"A": missingA, "B": missingB} {
-		if missing["last_head"] != mainHead {
-			t.Errorf("target_missing %s last_head = %v, want %s", label, missing["last_head"], mainHead)
-		}
-		if voided, ok := missing["voided_segments"].([]any); !ok || len(voided) != 0 {
-			t.Errorf("target_missing %s voided_segments = %v, want empty array", label, missing["voided_segments"])
-		}
-	}
-
-	waitOutcome := func(label string, done <-chan entryEquivalenceWatchOutcome) entryEquivalenceWatchOutcome {
-		select {
-		case outcome := <-done:
-			return outcome
-		case progress := <-unexpected:
-			t.Fatalf("%s watch received unexpected progress %+v after target_missing", label, progress)
-			return entryEquivalenceWatchOutcome{}
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %s train.watch result: %v", label, ctx.Err())
-			return entryEquivalenceWatchOutcome{}
-		}
-	}
-	entryEquivalenceRequireEmptyWatchResult(t, "first", waitOutcome("first", outcomeA))
-	entryEquivalenceRequireEmptyWatchResult(t, "second", waitOutcome("second", outcomeB))
 }

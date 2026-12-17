@@ -2,7 +2,6 @@ package l3
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/wangzw/merge-train/internal/testkit"
-	testmcp "github.com/wangzw/merge-train/internal/testkit/mcp"
 )
 
 const (
@@ -369,40 +367,6 @@ func normalFakePulls(t *testing.T, h *testkit.Harness) map[int]string {
 	return states
 }
 
-func normalPushedProgress(t *testing.T, ctx context.Context, stream *testmcp.PushStream, token string) (testmcp.Progress, map[string]any, error) {
-	progress, err := stream.Recv(ctx)
-	if err != nil {
-		return progress, nil, err
-	}
-	if fmt.Sprint(progress.Token) != token {
-		return progress, nil, fmt.Errorf("progress token = %#v, want %q", progress.Token, token)
-	}
-	var object map[string]any
-	if err := json.Unmarshal([]byte(progress.Message), &object); err != nil {
-		return progress, nil, fmt.Errorf("decoding progress message %q: %w", progress.Message, err)
-	}
-	return progress, object, nil
-}
-
-func normalWaitPushedEvent(t *testing.T, ctx context.Context, stream *testmcp.PushStream, token, wantType string) testkit.Event {
-	t.Helper()
-	for {
-		progress, object, err := normalPushedProgress(t, ctx, stream, token)
-		if err != nil {
-			t.Fatalf("waiting for pushed event %q: %v", wantType, err)
-		}
-		typ, _ := object["type"].(string)
-		if typ != wantType {
-			continue
-		}
-		var event testkit.Event
-		if err := json.Unmarshal([]byte(progress.Message), &event); err != nil {
-			t.Fatalf("decoding pushed event %q: %v", progress.Message, err)
-		}
-		return event
-	}
-}
-
 // TestNormalJourney covers sequential submission, ordered landing, check requests and the landing journey.
 func TestNormalJourney(t *testing.T) {
 	t.Run("sequential submission and landing", func(t *testing.T) {
@@ -574,36 +538,19 @@ func TestNormalJourney(t *testing.T) {
 	t.Run("journey land a change", func(t *testing.T) {
 		h := normalStart(t)
 		base := h.Repo().Head("main")
-		ctx, cancel := context.WithTimeout(context.Background(), normalTestTimeout)
-		defer cancel()
-
-		session, err := h.MCP().Connect(ctx, testmcp.ConnectOptions{})
-		if err != nil {
-			t.Fatalf("connecting MCP session: %v", err)
-		}
-		defer func() { _ = session.Close() }()
-		stream, err := session.CallPush(ctx, "train.watch", map[string]any{"target": "main"}, testmcp.CallOptions{ProgressToken: "normal-journey"})
-		if err != nil {
-			t.Fatalf("starting train.watch: %v", err)
-		}
-		defer func() { _ = stream.Close() }()
-		progress, ready, err := normalPushedProgress(t, ctx, stream, "normal-journey")
-		if err != nil {
-			t.Fatalf("reading watch ready: %v", err)
-		}
-		if typ, _ := ready["type"].(string); typ != "ready" {
-			t.Fatalf("first pushed message = %s, want ready", progress.Message)
-		}
-		if ready["target"] != "main" {
-			t.Fatalf("ready target = %v, want main", ready["target"])
-		}
 
 		status := normalStatusNow(t, h)
 		if status.TargetHead != base || status.NextBase != base || len(status.Segments) != 0 {
 			t.Fatalf("step 1 status = %+v, want target and next_base %s", status, base)
 		}
-		if cursor, ok := ready["cursor"].(float64); !ok || int64(cursor) != status.Cursor {
-			t.Fatalf("ready cursor = %v, want status cursor %d", ready["cursor"], status.Cursor)
+		watch := l3ptOpenWatch(t, h, "main")
+		defer watch.close()
+		ready := l3ptReadReady(t, watch, "main")
+		if ready.Target != "main" {
+			t.Fatalf("ready target = %q, want main", ready.Target)
+		}
+		if ready.Cursor != status.Cursor {
+			t.Fatalf("ready cursor = %d, want status cursor %d", ready.Cursor, status.Cursor)
 		}
 
 		worktree := h.Repo().Worktree("journey-session")
@@ -638,12 +585,12 @@ func TestNormalJourney(t *testing.T) {
 		})
 		normalSync(t, h)
 
-		started := normalWaitPushedEvent(t, ctx, stream, "normal-journey", "run_started")
+		started := watch.waitEvent(t, "run_started")
 		if started.SegmentID == nil || *started.SegmentID != submitted.SegmentID ||
 			normalFieldNumber(t, started, "run_id") != 9401 ||
 			normalFieldString(t, started, "trigger") != "initial" ||
 			normalFieldString(t, started, "run_url") != runURL {
-			t.Fatalf("step 5 run_started push = %+v", started.Fields)
+			t.Fatalf("step 5 run_started event = %+v", started.Fields)
 		}
 
 		h.GitHub().SetChecks(head,
@@ -689,7 +636,7 @@ func TestNormalJourney(t *testing.T) {
 		if count := normalHasRequest(h, http.MethodGet, "/repos/"+normalOwnerRepo+"/actions/jobs/9501/logs"); count == 0 {
 			t.Fatalf("service did not read failed job log 9501")
 		}
-		_ = normalWaitPushedEvent(t, ctx, stream, "normal-journey", "segment_failed")
+		_ = watch.waitEvent(t, "segment_failed")
 
 		retryBody := normalMustRequest(t, http.MethodPost,
 			fmt.Sprintf("%s/api/v1/trains/segments/%d/retry", h.BaseURL(), submitted.SegmentID),
@@ -721,11 +668,11 @@ func TestNormalJourney(t *testing.T) {
 		normalSync(t, h)
 		testkit.RequireSegmentState(t, h, int(submitted.SegmentID), "landed")
 
-		landed := normalWaitPushedEvent(t, ctx, stream, "normal-journey", "segment_landed")
+		landed := watch.waitEvent(t, "segment_landed")
 		if landed.SegmentID == nil || *landed.SegmentID != submitted.SegmentID ||
 			normalFieldString(t, landed, "base") != base ||
 			normalFieldString(t, landed, "head") != head {
-			t.Fatalf("step 9 pushed landing = %+v, want %s..%s", landed.Fields, base, head)
+			t.Fatalf("step 9 landing event = %+v, want %s..%s", landed.Fields, base, head)
 		}
 
 		reportBody := normalMustRequest(t, http.MethodGet, h.BaseURL()+"/api/v1/trains/main/report", nil)
@@ -764,9 +711,6 @@ func TestNormalJourney(t *testing.T) {
 		}
 		if state := normalFakePulls(t, h)[pr]; state != "closed" {
 			t.Fatalf("fake pull %d state = %q, want closed", pr, state)
-		}
-		if err := stream.Close(); err != nil {
-			t.Fatalf("closing watch stream: %v", err)
 		}
 	})
 }

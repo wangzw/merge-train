@@ -357,8 +357,8 @@ func TestDynamicTargetsAutoRegistrationAndSource(t *testing.T) {
 
 	watchWorktree := h.Repo().Worktree("dynamic-watch")
 	l3ptCommitBranch(t, watchWorktree, "integ/watch", map[string]string{"dynamic/watch.txt": "watch\n"})
-	watch := l3ptOpenWatch(t, h, "integ/watch", "dynamic-watch-token")
-	ready := l3ptReadReady(t, watch, "integ/watch", "dynamic-watch-token")
+	watch := l3ptOpenWatch(t, h, "integ/watch")
+	ready := l3ptReadReady(t, watch, "integ/watch")
 	if ready.Cursor < 0 {
 		t.Fatalf("ready cursor = %d, want non-negative", ready.Cursor)
 	}
@@ -594,8 +594,8 @@ func TestDynamicTargetsBranchRemovalLifecycle(t *testing.T) {
 		t.Fatalf("unfinished runs for temp segment before deletion = %d, want 1", got)
 	}
 
-	watch := l3ptOpenWatch(t, h, "integ/temp", "dynamic-delete-watch")
-	ready := l3ptReadReady(t, watch, "integ/temp", "dynamic-delete-watch")
+	watch := l3ptOpenWatch(t, h, "integ/temp")
+	ready := l3ptReadReady(t, watch, "integ/temp")
 	if ready.Cursor < 1 {
 		t.Fatalf("integ/temp ready cursor = %d, want at least 1 after segment acceptance", ready.Cursor)
 	}
@@ -782,8 +782,8 @@ func TestDynamicTargetsRecoveryFirstCall(t *testing.T) {
 		l3ptInvalidateTargetBranch(t, h, target, head)
 		worktree.Push(target)
 
-		watch := l3ptOpenWatch(t, h, target, "dynamic-recover-watch")
-		ready := l3ptReadReady(t, watch, target, "dynamic-recover-watch")
+		watch := l3ptOpenWatch(t, h, target)
+		ready := l3ptReadReady(t, watch, target)
 		watch.close()
 		if ready.Cursor < 0 {
 			t.Fatalf("recovered watch ready cursor = %d, want non-negative", ready.Cursor)

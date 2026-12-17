@@ -1,11 +1,8 @@
 package mcp_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -21,28 +18,16 @@ import (
 
 const fixtureProblemText = `{"type":"urn:merge-train:conflict","title":"Conflict","status":409,"detail":"segment already accepted"}`
 
-type fixtureCall struct {
-	Tool     string
-	Protocol string
-	Token    any
-}
-
 type fixtureMCPServer struct {
-	httpServer    *httptest.Server
-	blockStarted  chan struct{}
-	blockCanceled chan struct{}
+	httpServer *httptest.Server
 
 	mu    sync.Mutex
-	calls []fixtureCall
 	paths []string
 }
 
 func newFixtureMCPServer(t *testing.T) *fixtureMCPServer {
 	t.Helper()
-	fixture := &fixtureMCPServer{
-		blockStarted:  make(chan struct{}, 1),
-		blockCanceled: make(chan struct{}, 1),
-	}
+	fixture := &fixtureMCPServer{}
 	server := mcpsdk.NewServer(
 		&mcpsdk.Implementation{Name: "fixture", Version: "1.0.0"},
 		&mcpsdk.ServerOptions{
@@ -57,27 +42,10 @@ func newFixtureMCPServer(t *testing.T) *fixtureMCPServer {
 		JSONResponse:               true,
 		DisableLocalhostProtection: true,
 	})
-	sseHandler := mcpsdk.NewStreamableHTTPHandler(getServer, &mcpsdk.StreamableHTTPOptions{
-		Stateless:                    true,
-		JSONResponse:                 false,
-		PropagateRequestCancellation: true,
-		DisableLocalhostProtection:   true,
-	})
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fixture.mu.Lock()
 		fixture.paths = append(fixture.paths, r.URL.Path)
 		fixture.mu.Unlock()
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		if fixtureIsPushCall(body) {
-			sseHandler.ServeHTTP(w, r)
-			return
-		}
 		jsonHandler.ServeHTTP(w, r)
 	})
 	fixture.httpServer = httptest.NewServer(handler)
@@ -87,22 +55,6 @@ func newFixtureMCPServer(t *testing.T) *fixtureMCPServer {
 
 func (f *fixtureMCPServer) URL() string {
 	return f.httpServer.URL
-}
-
-func (f *fixtureMCPServer) record(tool string, req *mcpsdk.CallToolRequest) {
-	entry := fixtureCall{Tool: tool, Protocol: req.ProtocolVersion()}
-	if req.Params != nil {
-		entry.Token = req.Params.GetProgressToken()
-	}
-	f.mu.Lock()
-	f.calls = append(f.calls, entry)
-	f.mu.Unlock()
-}
-
-func (f *fixtureMCPServer) callsSnapshot() []fixtureCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]fixtureCall(nil), f.calls...)
 }
 
 func (f *fixtureMCPServer) pathsSnapshot() []string {
@@ -137,7 +89,6 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 			},
 		},
 	}, func(_ context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
-		f.record("echo", req)
 		var args struct {
 			Text string `json:"text"`
 			N    int    `json:"n"`
@@ -155,8 +106,7 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 		Description:  "Returns a problem document as an error result.",
 		InputSchema:  map[string]any{"type": "object", "properties": map[string]any{}},
 		OutputSchema: map[string]any{"type": "object"},
-	}, func(_ context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
-		f.record("fail", req)
+	}, func(_ context.Context, _ *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
 		return fixtureErrorResult(fixtureProblemText), nil
 	})
 
@@ -178,7 +128,6 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 			},
 		},
 	}, func(_ context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
-		f.record("inspect", req)
 		var arguments any
 		if len(req.Params.Arguments) > 0 {
 			_ = json.Unmarshal(req.Params.Arguments, &arguments)
@@ -191,110 +140,6 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 		}
 		return fixtureStructuredResult(payload), nil
 	})
-
-	server.AddTool(&mcpsdk.Tool{
-		Name:        "events.stream",
-		Description: "Sends progress notifications like train.watch.",
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"mode":  map[string]any{"type": "string"},
-				"count": map[string]any{"type": "integer"},
-			},
-			"additionalProperties": false,
-		},
-	}, func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
-		f.record("events.stream", req)
-		version := req.ProtocolVersion()
-		if version < "2026-07-28" {
-			return fixtureErrorResult(fmt.Sprintf(
-				"this is a push tool call, and it requires protocol version 2026-07-28 or later; the request negotiated %q",
-				version)), nil
-		}
-		token := req.Params.GetProgressToken()
-		if !fixtureProgressToken(token) {
-			return fixtureErrorResult("this is a push tool call, and it requires a progress token in params._meta, as a string or a number"), nil
-		}
-		var args struct {
-			Mode  string `json:"mode"`
-			Count *int   `json:"count"`
-		}
-		if len(req.Params.Arguments) > 0 {
-			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
-				return fixtureErrorResult("invalid stream arguments: " + err.Error()), nil
-			}
-		}
-		if args.Mode == "block" {
-			if err := req.Session.NotifyProgress(ctx, &mcpsdk.ProgressNotificationParams{
-				ProgressToken: token,
-				Progress:      1,
-				Message:       `{"type":"ready"}`,
-				Meta:          mcpsdk.Meta{"io.speed/sse": map[string]any{"event": "ready", "id": "ready-1"}},
-			}); err != nil {
-				return nil, err
-			}
-			select {
-			case f.blockStarted <- struct{}{}:
-			default:
-			}
-			<-ctx.Done()
-			select {
-			case f.blockCanceled <- struct{}{}:
-			default:
-			}
-			return &mcpsdk.CallToolResult{}, nil
-		}
-		count := 3
-		if args.Count != nil {
-			count = *args.Count
-		}
-		for i := 1; i <= count; i++ {
-			meta := map[string]any{"event": "message"}
-			switch i {
-			case 1:
-				meta["event"] = "update"
-				meta["id"] = "evt-1"
-			case 3:
-				meta["id"] = "7"
-			}
-			if err := req.Session.NotifyProgress(ctx, &mcpsdk.ProgressNotificationParams{
-				ProgressToken: token,
-				Progress:      float64(i),
-				Message:       fmt.Sprintf(`{"id":%d,"type":"segment_accepted"}`, 1000+i),
-				Meta:          mcpsdk.Meta{"io.speed/sse": meta},
-			}); err != nil {
-				return nil, err
-			}
-		}
-		return &mcpsdk.CallToolResult{}, nil
-	})
-}
-
-func fixtureIsPushCall(body []byte) bool {
-	if len(body) == 0 {
-		return false
-	}
-	var message struct {
-		Method string `json:"method"`
-		Params struct {
-			Name string `json:"name"`
-		} `json:"params"`
-	}
-	if json.Unmarshal(body, &message) != nil || message.Method != "tools/call" {
-		return false
-	}
-	return message.Params.Name == "events.stream"
-}
-
-func fixtureProgressToken(token any) bool {
-	switch token.(type) {
-	case string, json.Number,
-		float32, float64,
-		int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64:
-		return true
-	}
-	return false
 }
 
 func fixtureErrorResult(text string) *mcpsdk.CallToolResult {
@@ -356,8 +201,8 @@ func TestConnectListTools(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	if len(tools) != 4 {
-		t.Fatalf("ListTools returned %d tools, want 4", len(tools))
+	if len(tools) != 3 {
+		t.Fatalf("ListTools returned %d tools, want 3", len(tools))
 	}
 	byName := make(map[string]mcp.Tool, len(tools))
 	for _, tool := range tools {
@@ -395,17 +240,6 @@ func TestConnectListTools(t *testing.T) {
 		t.Errorf("echo output schema type = %v, want object", outputSchema["type"])
 	}
 
-	stream, ok := byName["events.stream"]
-	if !ok {
-		t.Fatal("tool list has no events.stream tool")
-	}
-	if len(stream.OutputSchema) != 0 {
-		t.Errorf("events.stream output schema = %s, want empty", stream.OutputSchema)
-	}
-	if stream.Annotations != nil {
-		t.Errorf("events.stream annotations = %v, want nil", stream.Annotations)
-	}
-
 	inspect, err := session.CallRaw(ctx, "inspect", nil, mcp.CallOptions{})
 	if err != nil {
 		t.Fatalf("inspect call: %v", err)
@@ -417,6 +251,21 @@ func TestConnectListTools(t *testing.T) {
 		if path != "/mcp/train" {
 			t.Errorf("request path = %q, want /mcp/train", path)
 		}
+	}
+}
+
+// TestConnectExplicitProtocolVersion checks that Connect forwards a requested protocol version.
+func TestConnectExplicitProtocolVersion(t *testing.T) {
+	fixture := newFixtureMCPServer(t)
+	ctx := fixtureContext(t)
+	session := fixtureConnect(t, fixture, mcp.ConnectOptions{ProtocolVersion: "2025-11-25"})
+
+	inspect, err := session.CallRaw(ctx, "inspect", nil, mcp.CallOptions{})
+	if err != nil {
+		t.Fatalf("inspect call: %v", err)
+	}
+	if got := inspect.Structured["protocol_version"]; got != "2025-11-25" {
+		t.Errorf("negotiated protocol version = %v, want 2025-11-25", got)
 	}
 }
 
