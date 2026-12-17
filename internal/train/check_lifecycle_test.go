@@ -2,12 +2,14 @@ package train
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2980,4 +2982,825 @@ func TestCreateCheckRequestReconcilesPersistedPRWithoutNewRequest(t *testing.T) 
 	if res := decodeCheckLifecycleResult(t, actions[0].Result); res.Number != 101 || res.URL != want.URL || res.HeadSHA != seg.Head {
 		t.Errorf("create action result = %+v, want %+v", res, want)
 	}
+}
+
+type advancingCheckRunsGitHub struct {
+	*checkLifecycleFakeGitHub
+	sha     string
+	clk     *testClock
+	advance time.Duration
+	once    sync.Once
+}
+
+var _ github.Client = (*advancingCheckRunsGitHub)(nil)
+
+func (g *advancingCheckRunsGitHub) CheckRuns(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error) {
+	runs, err := g.checkLifecycleFakeGitHub.CheckRuns(ctx, sha, filter)
+	if err == nil && sha == g.sha {
+		g.once.Do(func() { g.clk.Advance(g.advance) })
+	}
+	return runs, err
+}
+
+// TestPollChecksEventTimesSampledAtCommit checks poll and finalize events use the commit clock while observed_at stays tick start.
+func TestPollChecksEventTimesSampledAtCommit(t *testing.T) {
+	const advance = time.Minute
+	t.Run("passed", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		env.svc.tickExtension = &pipelineDeps{
+			svc:            env.svc,
+			arb:            env.arb,
+			act:            env.act,
+			repoRoot:       env.svc.repoRoot,
+			failureTimeout: env.svc.cfg.FailureTimeout,
+		}
+		env.seedTarget(func(row *targetRow) {
+			row.Paused = true
+			row.PausedSince = supportTimePtr(env.now)
+			row.PausedReason = "maintenance"
+		})
+		pr := 131
+		seg := env.seedSegment("train/main/times-pass", "head-times-pass", "segment", "checking", &pr, nil)
+		env.gh.setBranch("main", "target-head")
+		env.gh.setBranch(seg.Branch, seg.Head)
+		env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+		started := supportTestTime.Add(-2 * time.Minute)
+		ended := supportTestTime.Add(-time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 631, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 700, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+		})
+		run := checkLifecycleSuccessfulRun(seg, pr)
+		env.gh.setWorkflowRuns(run)
+		env.gh.setJobs(run.ID, github.Job{ID: 131, RunID: run.ID, Name: "unit", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+		env.svc.githubClient = &advancingCheckRunsGitHub{checkLifecycleFakeGitHub: env.gh, sha: seg.Head, clk: env.clk, advance: advance}
+		tickStart := env.now
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		commitAt := tickStart.Add(advance)
+		row, found, err := env.st.targetByKey(env.db, env.repo, "main")
+		if err != nil || !found {
+			t.Fatalf("loading target: found=%v err=%v", found, err)
+		}
+		if row.ObservedAt == nil || !row.ObservedAt.Equal(tickStart) {
+			t.Fatalf("observed_at = %v, want tick start %v", row.ObservedAt, tickStart)
+		}
+		events := env.events()
+		wantTypes := []string{"run_started", "run_finished", "segment_passed"}
+		if types := checkLifecycleEventTypes(events); !checkLifecycleEqualStrings(types, wantTypes) {
+			t.Fatalf("event types = %v, want %v", types, wantTypes)
+		}
+		for i, ev := range events {
+			if !ev.At.Equal(commitAt) {
+				t.Errorf("event %d %s at = %v, want commit time %v", i, ev.Type, ev.At, commitAt)
+			}
+		}
+		if got := env.segment(seg.ID); got.State != "passed" {
+			t.Fatalf("segment state = %q, want passed", got.State)
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		repo := newTestGitRepo(t)
+		base := repo.Commit("base", map[string]string{"base.txt": "base\n"})
+		head := repo.Commit("head", map[string]string{"change.txt": "change\n"})
+		env := newCheckLifecycleEnv(t, nil)
+		env.svc.repoRoot = repo.Dir()
+		env.svc.tickExtension = &pipelineDeps{
+			svc:            env.svc,
+			arb:            env.arb,
+			act:            env.act,
+			repoRoot:       env.svc.repoRoot,
+			failureTimeout: env.svc.cfg.FailureTimeout,
+		}
+		env.seedTarget(func(row *targetRow) {
+			row.Paused = true
+			row.PausedSince = supportTimePtr(env.now)
+			row.PausedReason = "maintenance"
+		})
+		pr := 132
+		seg := env.seedSegment("train/main/times-fail", head, "segment", "checking", &pr, func(row *segmentRow) {
+			row.Base = base
+			row.Head = head
+		})
+		env.gh.setBranch("main", "target-head")
+		env.gh.setBranch(seg.Branch, seg.Head)
+		env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 9})
+		started := supportTestTime.Add(-2 * time.Minute)
+		ended := supportTestTime.Add(-time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 632, Name: "unit", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 761, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+			DetailsURL: "https://example.test/check/632",
+		})
+		run := github.WorkflowRun{
+			ID: 962, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadSHA: seg.Head,
+			CheckSuiteID: 761, RunAttempt: 1, StartedAt: started, UpdatedAt: ended,
+			URL: "https://example.test/runs/962", PullRequests: []int{pr},
+		}
+		env.gh.setWorkflowRuns(run)
+		env.gh.setJobs(run.ID, github.Job{ID: 132, RunID: run.ID, Name: "unit", Status: "completed", Conclusion: "failure", Labels: []string{"ubuntu-latest"}})
+		env.gh.setJobLog(132, "--- FAIL: TestTimes\n")
+		env.svc.githubClient = &advancingCheckRunsGitHub{checkLifecycleFakeGitHub: env.gh, sha: seg.Head, clk: env.clk, advance: advance}
+		tickStart := env.now
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		commitAt := tickStart.Add(advance)
+		row, found, err := env.st.targetByKey(env.db, env.repo, "main")
+		if err != nil || !found {
+			t.Fatalf("loading target: found=%v err=%v", found, err)
+		}
+		if row.ObservedAt == nil || !row.ObservedAt.Equal(tickStart) {
+			t.Fatalf("observed_at = %v, want tick start %v", row.ObservedAt, tickStart)
+		}
+		got := env.segment(seg.ID)
+		if got.State != "failed" || got.FailedAt == nil || !got.FailedAt.Equal(commitAt) {
+			t.Fatalf("failed segment = %+v, want failed_at %v", got, commitAt)
+		}
+		events := env.events()
+		wantTypes := []string{"run_started", "run_finished", "segment_failed"}
+		if types := checkLifecycleEventTypes(events); !checkLifecycleEqualStrings(types, wantTypes) {
+			t.Fatalf("event types = %v, want %v", types, wantTypes)
+		}
+		for i, ev := range events {
+			if !ev.At.Equal(commitAt) {
+				t.Errorf("event %d %s at = %v, want commit time %v", i, ev.Type, ev.At, commitAt)
+			}
+		}
+	})
+}
+
+type pollReservationSnapshot struct {
+	eventType    string
+	reservations map[string]arbiterReservation
+}
+
+type pollReservationWatcher struct {
+	actor     *targetActor
+	arb       *arbiter
+	target    string
+	segmentID int64
+	out       chan pollReservationSnapshot
+}
+
+func (w *pollReservationWatcher) enqueue(ev Event) bool {
+	switch ev.Type {
+	case "run_started", "segment_passed", "segment_failed":
+		eventType := ev.Type
+		_ = w.actor.submit(func() error {
+			w.out <- pollReservationSnapshot{
+				eventType:    eventType,
+				reservations: pollArbiterSegmentReservations(w.arb, w.target, w.segmentID),
+			}
+			return nil
+		})
+	}
+	return true
+}
+
+func (w *pollReservationWatcher) close() {}
+
+func pollArbiterSegmentReservations(arb *arbiter, target string, segmentID int64) map[string]arbiterReservation {
+	out := make(map[string]arbiterReservation)
+	arb.mu.Lock()
+	defer arb.mu.Unlock()
+	for key, reservation := range arb.reservations {
+		if key.Target == target && key.SegmentID == int(segmentID) {
+			out[key.Pool] = *reservation
+		}
+	}
+	return out
+}
+
+func waitPollReservationSnapshots(t *testing.T, ch <-chan pollReservationSnapshot, want int) map[string]map[string]arbiterReservation {
+	t.Helper()
+	out := make(map[string]map[string]arbiterReservation, want)
+	deadline := time.After(testHangTimeout)
+	for len(out) < want {
+		select {
+		case snapshot := <-ch:
+			out[snapshot.eventType] = snapshot.reservations
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d reservation snapshots, got %d", want, len(out))
+		}
+	}
+	return out
+}
+
+// TestPollChecksReservationAdjustmentsRunBeforeNextActorTask checks reservation changes finish in the commit task before a queued watcher task observes them.
+func TestPollChecksReservationAdjustmentsRunBeforeNextActorTask(t *testing.T) {
+	t.Run("passed", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		env.seedTarget(nil)
+		pr := 141
+		seg := env.seedSegment("train/main/hook-pass", "head-hook-pass", "segment", "checking", &pr, nil)
+		env.rebuildHostedReservation(seg.ID, 1)
+		env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 1})
+		started := supportTestTime.Add(-2 * time.Minute)
+		ended := supportTestTime.Add(-time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 641, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success",
+			CheckSuiteID: 700, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+		})
+		run := checkLifecycleSuccessfulRun(seg, pr)
+		env.gh.setWorkflowRuns(run)
+		env.gh.setJobs(run.ID,
+			github.Job{ID: 141, RunID: run.ID, Name: "unit", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}},
+			github.Job{ID: 142, RunID: run.ID, Name: "lint", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}},
+		)
+		watcher := &pollReservationWatcher{actor: env.actor, arb: env.arb, target: env.target, segmentID: seg.ID, out: make(chan pollReservationSnapshot, 8)}
+		if _, ok := env.actor.subscribeWatch(context.Background(), watcher); !ok {
+			t.Fatal("subscribeWatch returned false")
+		}
+		if err := env.pollChecks(); err != nil {
+			t.Fatalf("stagePollChecks() error = %v", err)
+		}
+		snapshots := waitPollReservationSnapshots(t, watcher.out, 2)
+		startedRes := snapshots["run_started"]
+		reservation, ok := startedRes[arbiterHostedPool]
+		if !ok || reservation.Demand != 2 {
+			t.Fatalf("run_started reservation = %+v ok=%v, want hosted demand 2 after job observation", reservation, ok)
+		}
+		if passedRes := snapshots["segment_passed"]; len(passedRes) != 0 {
+			t.Fatalf("segment_passed reservation = %+v, want released", passedRes)
+		}
+	})
+
+	t.Run("failed", func(t *testing.T) {
+		repo := newTestGitRepo(t)
+		base := repo.Commit("base", map[string]string{"base.txt": "base\n"})
+		head := repo.Commit("head", map[string]string{"change.txt": "change\n"})
+		env := newCheckLifecycleEnv(t, nil)
+		env.svc.repoRoot = repo.Dir()
+		env.seedTarget(nil)
+		pr := 142
+		seg := env.seedSegment("train/main/hook-fail", head, "segment", "checking", &pr, func(row *segmentRow) {
+			row.Base = base
+			row.Head = head
+		})
+		env.rebuildHostedReservation(seg.ID, 1)
+		env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 9})
+		started := supportTestTime.Add(-2 * time.Minute)
+		ended := supportTestTime.Add(-time.Minute)
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 642, Name: "unit", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 771, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+			DetailsURL: "https://example.test/check/642",
+		})
+		run := github.WorkflowRun{
+			ID: 972, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadSHA: seg.Head,
+			CheckSuiteID: 771, RunAttempt: 1, StartedAt: started, UpdatedAt: ended,
+			URL: "https://example.test/runs/972", PullRequests: []int{pr},
+		}
+		env.gh.setWorkflowRuns(run)
+		env.gh.setJobs(run.ID,
+			github.Job{ID: 143, RunID: run.ID, Name: "unit", Status: "completed", Conclusion: "failure", Labels: []string{"ubuntu-latest"}},
+			github.Job{ID: 144, RunID: run.ID, Name: "lint", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}},
+		)
+		env.gh.setJobLog(143, "--- FAIL: TestHook\n")
+		watcher := &pollReservationWatcher{actor: env.actor, arb: env.arb, target: env.target, segmentID: seg.ID, out: make(chan pollReservationSnapshot, 8)}
+		if _, ok := env.actor.subscribeWatch(context.Background(), watcher); !ok {
+			t.Fatal("subscribeWatch returned false")
+		}
+		if err := env.pollChecks(); err != nil {
+			t.Fatalf("stagePollChecks() error = %v", err)
+		}
+		snapshots := waitPollReservationSnapshots(t, watcher.out, 2)
+		startedRes := snapshots["run_started"]
+		reservation, ok := startedRes[arbiterHostedPool]
+		if !ok || reservation.Demand != 2 {
+			t.Fatalf("run_started reservation = %+v ok=%v, want hosted demand 2 after job observation", reservation, ok)
+		}
+		if failedRes := snapshots["segment_failed"]; len(failedRes) != 0 {
+			t.Fatalf("segment_failed reservation = %+v, want released", failedRes)
+		}
+	})
+}
+
+func checkLifecycleCreateActionRow(t *testing.T, env *checkLifecycleEnv, seg segmentRow, prior *actionResult) actionRow {
+	t.Helper()
+	intent := actionIntent{
+		Kind:      actionKindCreateCheckRequest,
+		Target:    env.target,
+		SegmentID: seg.ID,
+		Branch:    seg.Branch,
+		Base:      seg.Base,
+		Head:      seg.Head,
+		Title:     checkRequestTitle(seg),
+		Body:      checkRequestBody(seg),
+	}
+	rawIntent, err := json.Marshal(intent)
+	if err != nil {
+		t.Fatalf("encoding create intent: %v", err)
+	}
+	row := actionRow{
+		Repo:    env.repo,
+		Target:  env.target,
+		Kind:    actionKindCreateCheckRequest,
+		Intent:  string(rawIntent),
+		Status:  string(actionPending),
+		Created: env.now,
+	}
+	if prior != nil {
+		rawResult, err := json.Marshal(*prior)
+		if err != nil {
+			t.Fatalf("encoding create result: %v", err)
+		}
+		row.Result = string(rawResult)
+	}
+	return row
+}
+
+func checkLifecycleQueryTouchesSegments(db *gorm.DB) bool {
+	if db.Statement.Table == "segments" {
+		return true
+	}
+	sqlText := strings.ToLower(db.Statement.SQL.String())
+	return strings.Contains(sqlText, "`segments`") || strings.Contains(sqlText, `"segments"`) || strings.Contains(sqlText, " segments")
+}
+
+func seedFailedSegmentForRetry(t *testing.T, env *checkLifecycleEnv, branch, head string) segmentRow {
+	t.Helper()
+	seg := env.seedSegment(branch, head, "segment", "failed", nil, func(row *segmentRow) {
+		row.FailedAt = supportTimePtr(env.now)
+	})
+	run := runRow{
+		SegmentID:   seg.ID,
+		GitHubRunID: 611,
+		RunAttempt:  1,
+		URL:         "https://example.test/runs/611",
+		Verdict:     "failed",
+		DemandJSON:  `{"hosted":1}`,
+		Conclusion:  "failure",
+		FailedJobs:  `["unit"]`,
+		FailedTests: `["TestFail"]`,
+	}
+	supportInsertRun(t, env.db, env.st, &run)
+	runID := run.ID
+	if err := env.st.insertFailure(env.db, seg.ID, failureRow{
+		RunID:      &runID,
+		Source:     "check_run",
+		CheckName:  "unit",
+		AppID:      9,
+		Test:       "TestFail",
+		Job:        "unit",
+		Conclusion: "failure",
+		Evidence:   `{"check":"unit","source":"check_run"}`,
+	}, "[]", 0); err != nil {
+		t.Fatalf("inserting failure for retryable segment: %v", err)
+	}
+	env.arb.RestoreReservation(env.target, int(seg.ID), seg.Kind, seg.AcceptedAt, map[string]int{arbiterHostedPool: 1}, env.now)
+	return seg
+}
+
+// TestCreateCheckRequestRetryDuringInactiveDecisionKeepsReservation checks a retry committed after the inactive read is not undone by the old create action.
+func TestCreateCheckRequestRetryDuringInactiveDecisionKeepsReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prior *actionResult
+	}{
+		{name: "without result"},
+		{name: "with recorded pull request", prior: &actionResult{Number: 101, URL: "https://example.test/pulls/101"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newCheckLifecycleEnv(t, nil)
+			env.seedTarget(nil)
+			env.svc.pendingActionHook = &recordingVoidHooks{}
+			seg := seedFailedSegmentForRetry(t, env, "train/main/retry-inactive", "head-retry-inactive")
+			row := checkLifecycleCreateActionRow(t, env, seg, tc.prior)
+			if _, err := env.st.insertAction(env.db, row); err != nil {
+				t.Fatalf("inserting pending create action: %v", err)
+			}
+			var retryErr error
+			var fired atomic.Bool
+			const callbackName = "test:retry_after_inactive_segment_read"
+			env.db.Callback().Query().After("gorm:query").Register(callbackName, func(queryDB *gorm.DB) {
+				if _, ok := queryDB.Statement.ConnPool.(*sql.Tx); ok {
+					return
+				}
+				if !checkLifecycleQueryTouchesSegments(queryDB) {
+					return
+				}
+				if !fired.CompareAndSwap(false, true) {
+					return
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := env.svc.Retry(context.Background(), RetryRequest{ID: seg.ID, RequestedBy: "ops"})
+					done <- err
+				}()
+				select {
+				case retryErr = <-done:
+				case <-time.After(testHangTimeout):
+					retryErr = fmt.Errorf("timed out waiting for Retry during inactive decision")
+				}
+			})
+			t.Cleanup(func() { env.db.Callback().Query().Remove(callbackName) })
+			handler := createCheckRequestHandler(env.svc, env.arb)
+			res, out, err := handler(context.Background(), nil, row)
+			if err != nil {
+				t.Fatalf("create check request handler error = %v", err)
+			}
+			if retryErr != nil {
+				t.Fatalf("Retry during inactive decision: %v", retryErr)
+			}
+			if !fired.Load() {
+				t.Fatal("query hook did not trigger after the inactive segment read")
+			}
+			if out != actionDone {
+				t.Fatalf("handler outcome = %q, want done", out)
+			}
+			got := env.segment(seg.ID)
+			if got.State != "checking" || got.FailedAt != nil {
+				t.Fatalf("segment after handler = %+v, want retry-restored checking", got)
+			}
+			if _, ok := arbiterTestReservation(env.arb, env.target, int(seg.ID), arbiterHostedPool); !ok {
+				t.Fatal("reservation was released after retry restored it")
+			}
+			if tc.prior != nil {
+				if got.CheckPR == nil || *got.CheckPR != tc.prior.Number {
+					t.Fatalf("segment check_pr = %v, want %d backfilled", got.CheckPR, tc.prior.Number)
+				}
+				if res.Number != tc.prior.Number || res.HeadSHA != seg.Head {
+					t.Fatalf("reconciled result = %+v, want number %d head %s", res, tc.prior.Number, seg.Head)
+				}
+			} else if res != (actionResult{}) {
+				t.Fatalf("result = %+v, want empty", res)
+			}
+		})
+	}
+}
+
+// TestCreateCheckRequestAcceptedSegmentKeepsAdmittedReservation checks an old create action does not release a reservation for a new admission.
+func TestCreateCheckRequestAcceptedSegmentKeepsAdmittedReservation(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	seg := env.seedSegment("train/main/accepted-reservation", "head-accepted-r", "segment", "accepted", nil, nil)
+	env.arb.Submit(segmentCandidate{
+		Target:     env.target,
+		SegmentID:  int(seg.ID),
+		Kind:       seg.Kind,
+		AcceptedAt: seg.AcceptedAt,
+		Pools:      map[string]int{arbiterHostedPool: 1},
+	})
+	if results := env.arb.Admit(env.now); len(results) != 1 || !results[0].Granted {
+		t.Fatalf("Admit() = %+v, want one granted admission", results)
+	}
+	row := checkLifecycleCreateActionRow(t, env, seg, nil)
+	handler := createCheckRequestHandler(env.svc, env.arb)
+	res, out, err := handler(context.Background(), nil, row)
+	if err != nil {
+		t.Fatalf("create check request handler error = %v", err)
+	}
+	if out != actionDone || res != (actionResult{}) {
+		t.Fatalf("handler result/outcome = %+v/%q, want empty/done", res, out)
+	}
+	if got := env.segment(seg.ID); got.State != "accepted" {
+		t.Fatalf("segment state = %q, want accepted", got.State)
+	}
+	if _, ok := arbiterTestReservation(env.arb, env.target, int(seg.ID), arbiterHostedPool); !ok {
+		t.Fatal("accepted segment's new admission reservation was released")
+	}
+}
+
+// TestCreateCheckRequestVoidedSegmentReleasesReservation checks an old create action still releases a leftover reservation for a voided segment.
+func TestCreateCheckRequestVoidedSegmentReleasesReservation(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	ended := env.now
+	seg := env.seedSegment("train/main/voided-reservation", "head-voided-r", "segment", "voided", nil, func(row *segmentRow) {
+		row.Ended = &ended
+		row.Why = "cancelled"
+	})
+	env.arb.RestoreReservation(env.target, int(seg.ID), seg.Kind, seg.AcceptedAt, map[string]int{arbiterHostedPool: 1}, env.now)
+	row := checkLifecycleCreateActionRow(t, env, seg, nil)
+	handler := createCheckRequestHandler(env.svc, env.arb)
+	res, out, err := handler(context.Background(), nil, row)
+	if err != nil {
+		t.Fatalf("create check request handler error = %v", err)
+	}
+	if out != actionDone || res != (actionResult{}) {
+		t.Fatalf("handler result/outcome = %+v/%q, want empty/done", res, out)
+	}
+	if _, ok := arbiterTestReservation(env.arb, env.target, int(seg.ID), arbiterHostedPool); ok {
+		t.Fatal("voided segment's leftover reservation was not released")
+	}
+}
+
+// TestCreateCheckRequestCanceledSegmentDoesNotWaitForActor checks the create action and cancel_run complete while the actor is occupied.
+func TestCreateCheckRequestCanceledSegmentDoesNotWaitForActor(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	ended := env.now
+	seg := env.seedSegment("train/main/cancel-no-actor-wait", "head-cnaw", "segment", "voided", nil, func(row *segmentRow) {
+		row.Ended = &ended
+		row.Why = "cancelled"
+	})
+	createRow := checkLifecycleCreateActionRow(t, env, seg, nil)
+	createID, err := env.st.insertAction(env.db, createRow)
+	if err != nil {
+		t.Fatalf("inserting create action: %v", err)
+	}
+	cancelIntent := actionIntent{Kind: actionKindCancelRun, Target: env.target, SegmentID: seg.ID, RunID: 777}
+	rawCancel, err := json.Marshal(cancelIntent)
+	if err != nil {
+		t.Fatalf("encoding cancel_run intent: %v", err)
+	}
+	cancelID, err := env.st.insertAction(env.db, actionRow{
+		Repo:    env.repo,
+		Target:  env.target,
+		Kind:    actionKindCancelRun,
+		Intent:  string(rawCancel),
+		Status:  string(actionPending),
+		Created: env.now,
+	})
+	if err != nil {
+		t.Fatalf("inserting cancel_run action: %v", err)
+	}
+	env.gh.setWorkflowRuns(github.WorkflowRun{ID: 777, Status: "in_progress"})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	blockerDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBlocker := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	defer releaseBlocker()
+	go func() {
+		_ = env.actor.run(context.Background(), func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+		close(blockerDone)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for actor blocker")
+	}
+	reconcileDone := make(chan error, 1)
+	go func() {
+		reconcileDone <- env.act.ReconcilePending(context.Background())
+	}()
+	select {
+	case err := <-reconcileDone:
+		if err != nil {
+			t.Fatalf("ReconcilePending error = %v", err)
+		}
+	case <-time.After(testHangTimeout):
+		t.Fatal("action executor waited for the occupied actor")
+	}
+	statuses := make(map[int64]string)
+	for _, row := range env.actions() {
+		statuses[row.ID] = row.Status
+	}
+	if statuses[createID] != string(actionDone) {
+		t.Fatalf("create action status = %q, want done", statuses[createID])
+	}
+	if statuses[cancelID] != string(actionDone) {
+		t.Fatalf("cancel_run action status = %q, want done", statuses[cancelID])
+	}
+	if calls := env.gh.cancelledRunCalls(); !slicesContainsInt64(calls, 777) {
+		t.Fatalf("CancelRun calls = %v, want 777", calls)
+	}
+	releaseBlocker()
+	select {
+	case <-blockerDone:
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for actor blocker to exit")
+	}
+}
+
+func slicesContainsInt64(values []int64, want int64) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestCreateCheckRequestInactiveCommitFailureKeepsPendingAndReservation checks a failed release commit keeps the action pending and reservation until retried.
+func TestCreateCheckRequestInactiveCommitFailureKeepsPendingAndReservation(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	env.svc.pendingActionHook = &recordingVoidHooks{}
+	seg := env.seedSegment("train/main/inactive-commit-fail", "head-icf", "segment", "failed", nil, func(row *segmentRow) {
+		row.FailedAt = supportTimePtr(env.now)
+	})
+	env.arb.RestoreReservation(env.target, int(seg.ID), seg.Kind, seg.AcceptedAt, map[string]int{arbiterHostedPool: 1}, env.now)
+	row := checkLifecycleCreateActionRow(t, env, seg, nil)
+	id, err := env.st.insertAction(env.db, row)
+	if err != nil {
+		t.Fatalf("inserting create action: %v", err)
+	}
+	row.ID = id
+
+	baseHandler := createCheckRequestHandler(env.svc, env.arb)
+	var mu sync.Mutex
+	var lastRes actionResult
+	var lastOut actionOutcome
+	var lastErr error
+	env.act.Register(actionKindCreateCheckRequest, func(ctx context.Context, tx *gorm.DB, action actionRow) (actionResult, actionOutcome, error) {
+		res, out, err := baseHandler(ctx, tx, action)
+		mu.Lock()
+		lastRes, lastOut, lastErr = res, out, err
+		mu.Unlock()
+		return res, out, err
+	})
+
+	var failed atomic.Bool
+	const callbackName = "test:fail_inactive_release_commit"
+	env.db.Callback().Query().Before("gorm:query").Register(callbackName, func(queryDB *gorm.DB) {
+		if _, ok := queryDB.Statement.ConnPool.(*sql.Tx); !ok {
+			return
+		}
+		if !failed.CompareAndSwap(false, true) {
+			return
+		}
+		_ = queryDB.AddError(fmt.Errorf("injected inactive release commit failure"))
+	})
+	t.Cleanup(func() { env.db.Callback().Query().Remove(callbackName) })
+
+	if err := env.act.processRow(context.Background(), row, false); err != nil {
+		t.Fatalf("first processRow error = %v", err)
+	}
+	mu.Lock()
+	gotRes, gotOut, gotErr := lastRes, lastOut, lastErr
+	mu.Unlock()
+	if gotErr == nil {
+		t.Fatal("handler did not return the commit failure")
+	}
+	if gotOut != actionPending {
+		t.Fatalf("handler outcome = %q, want pending", gotOut)
+	}
+	if gotRes != (actionResult{}) {
+		t.Fatalf("handler result = %+v, want empty", gotRes)
+	}
+	if !failed.Load() {
+		t.Fatal("injected commit failure did not run")
+	}
+	var stored actionRow
+	if err := env.db.Table("actions").Where("id = ?", row.ID).Take(&stored).Error; err != nil {
+		t.Fatalf("loading action after commit failure: %v", err)
+	}
+	if stored.Status != string(actionPending) {
+		t.Fatalf("action status after commit failure = %q, want pending", stored.Status)
+	}
+	if got := env.segment(seg.ID); got.State != "failed" {
+		t.Fatalf("segment state after commit failure = %q, want failed", got.State)
+	}
+	if _, ok := arbiterTestReservation(env.arb, env.target, int(seg.ID), arbiterHostedPool); !ok {
+		t.Fatal("reservation changed on a failed commit")
+	}
+
+	env.db.Callback().Query().Remove(callbackName)
+	if err := env.act.processRow(context.Background(), row, false); err != nil {
+		t.Fatalf("second processRow error = %v", err)
+	}
+	mu.Lock()
+	gotRes, gotOut, gotErr = lastRes, lastOut, lastErr
+	mu.Unlock()
+	if gotErr != nil || gotOut != actionDone || gotRes != (actionResult{}) {
+		t.Fatalf("retry handler result/outcome/error = %+v/%q/%v, want empty/done/nil", gotRes, gotOut, gotErr)
+	}
+	if err := env.db.Table("actions").Where("id = ?", row.ID).Take(&stored).Error; err != nil {
+		t.Fatalf("loading action after retry: %v", err)
+	}
+	if stored.Status != string(actionDone) {
+		t.Fatalf("action status after retry = %q, want done", stored.Status)
+	}
+	if _, ok := arbiterTestReservation(env.arb, env.target, int(seg.ID), arbiterHostedPool); ok {
+		t.Fatal("reservation was not released after the commit succeeded")
+	}
+}
+
+type releaseHookProbe struct {
+	fired atomic.Bool
+	seen  chan int
+}
+
+func registerReleaseHookProbe(t *testing.T, env *checkLifecycleEnv, name string, current *atomic.Pointer[releaseHookProbe]) {
+	t.Helper()
+	err := env.db.Callback().Query().After("gorm:query").Register(name, func(q *gorm.DB) {
+		if _, ok := q.Statement.ConnPool.(*sql.Tx); !ok || !checkLifecycleQueryTouchesSegments(q) {
+			return
+		}
+		probe := current.Load()
+		if probe == nil || !probe.fired.CompareAndSwap(false, true) {
+			return
+		}
+		_ = env.actor.submit(func() error {
+			probe.seen <- env.arbiterReservationCount()
+			return nil
+		})
+	})
+	if err != nil {
+		t.Fatalf("registering release hook probe %s: %v", name, err)
+	}
+	t.Cleanup(func() { env.db.Callback().Query().Remove(name) })
+}
+
+func seedReservedFailedSegment(t *testing.T, env *checkLifecycleEnv, branch, head string, checkPR *int) segmentRow {
+	t.Helper()
+	seg := env.seedSegment(branch, head, "segment", "failed", checkPR, func(row *segmentRow) {
+		row.FailedAt = supportTimePtr(env.now)
+	})
+	env.arb.RestoreReservation(env.target, int(seg.ID), seg.Kind, seg.AcceptedAt, map[string]int{arbiterHostedPool: 1}, env.now)
+	return seg
+}
+
+// TestCreateCheckRequestExecutorReleaseRunsInCommitPostHook checks each create action release path runs before a queued actor task observes reservations.
+func TestCreateCheckRequestExecutorReleaseRunsInCommitPostHook(t *testing.T) {
+	const iterations = 30
+
+	t.Run("inactive branch without result", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		env.seedTarget(nil)
+		env.svc.pendingActionHook = &recordingVoidHooks{}
+		var current atomic.Pointer[releaseHookProbe]
+		registerReleaseHookProbe(t, env, "test:release_hook_inactive", &current)
+		handler := createCheckRequestHandler(env.svc, env.arb)
+		for i := 0; i < iterations; i++ {
+			seg := seedReservedFailedSegment(t, env,
+				fmt.Sprintf("train/main/release-inactive-%d", i),
+				fmt.Sprintf("head-release-inactive-%d", i), nil)
+			probe := &releaseHookProbe{seen: make(chan int, 1)}
+			current.Store(probe)
+			res, out, err := handler(context.Background(), nil, checkLifecycleCreateActionRow(t, env, seg, nil))
+			if err != nil || out != actionDone || res != (actionResult{}) {
+				t.Fatalf("iteration %d handler result/outcome/error = %+v/%q/%v, want empty/done/nil", i, res, out, err)
+			}
+			if !probe.fired.Load() {
+				t.Fatalf("iteration %d transaction hook did not observe a segments query", i)
+			}
+			if got := <-probe.seen; got != 0 {
+				t.Fatalf("iteration %d next actor task saw %d reservations, want 0", i, got)
+			}
+		}
+	})
+
+	t.Run("inactive branch with recorded pull request", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		env.seedTarget(nil)
+		env.svc.pendingActionHook = &recordingVoidHooks{}
+		var current atomic.Pointer[releaseHookProbe]
+		registerReleaseHookProbe(t, env, "test:release_hook_prior_pr", &current)
+		handler := createCheckRequestHandler(env.svc, env.arb)
+		for i := 0; i < iterations; i++ {
+			number := 101 + i
+			pr := number
+			seg := seedReservedFailedSegment(t, env,
+				fmt.Sprintf("train/main/release-prior-%d", i),
+				fmt.Sprintf("head-release-prior-%d", i), &pr)
+			prior := &actionResult{Number: number, URL: fmt.Sprintf("https://example.test/pulls/%d", number)}
+			probe := &releaseHookProbe{seen: make(chan int, 1)}
+			current.Store(probe)
+			res, out, err := handler(context.Background(), nil, checkLifecycleCreateActionRow(t, env, seg, prior))
+			if err != nil || out != actionDone {
+				t.Fatalf("iteration %d handler outcome/error = %q/%v, want done/nil", i, out, err)
+			}
+			if res.Number != number || res.HeadSHA != seg.Head {
+				t.Fatalf("iteration %d reconciled result = %+v, want number %d head %s", i, res, number, seg.Head)
+			}
+			if !probe.fired.Load() {
+				t.Fatalf("iteration %d transaction hook did not observe a segments query", i)
+			}
+			if got := <-probe.seen; got != 0 {
+				t.Fatalf("iteration %d next actor task saw %d reservations, want 0", i, got)
+			}
+		}
+	})
+
+	t.Run("revert check start on permanent create failure", func(t *testing.T) {
+		env := newCheckLifecycleEnv(t, nil)
+		env.seedTarget(nil)
+		env.gh.setEnsureError(&github.Error{Kind: github.Auth, Status: 401, Message: "unauthorized"})
+		var current atomic.Pointer[releaseHookProbe]
+		registerReleaseHookProbe(t, env, "test:release_hook_revert", &current)
+		handler := createCheckRequestHandler(env.svc, env.arb)
+		for i := 0; i < iterations; i++ {
+			branch := fmt.Sprintf("train/main/release-revert-%d", i)
+			seg := env.seedSegment(branch, fmt.Sprintf("head-release-revert-%d", i), "segment", "checking", nil, nil)
+			env.arb.RestoreReservation(env.target, int(seg.ID), seg.Kind, seg.AcceptedAt, map[string]int{arbiterHostedPool: 1}, env.now)
+			probe := &releaseHookProbe{seen: make(chan int, 1)}
+			current.Store(probe)
+			res, out, err := handler(context.Background(), nil, checkLifecycleCreateActionRow(t, env, seg, nil))
+			if err == nil || out != actionFailed || res.ErrorKind != "auth-error" {
+				t.Fatalf("iteration %d handler result/outcome/error = %+v/%q/%v, want auth-error/failed/error", i, res, out, err)
+			}
+			if !probe.fired.Load() {
+				t.Fatalf("iteration %d transaction hook did not observe a segments query", i)
+			}
+			if got := <-probe.seen; got != 0 {
+				t.Fatalf("iteration %d next actor task saw %d reservations, want 0", i, got)
+			}
+			if got := env.segment(seg.ID); got.State != "accepted" || got.CheckPR != nil {
+				t.Fatalf("iteration %d segment after revert = state %q check_pr %v, want accepted/nil", i, got.State, got.CheckPR)
+			}
+		}
+	})
 }

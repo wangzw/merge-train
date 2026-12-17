@@ -1390,3 +1390,258 @@ func TestActionRetryTimestampsSampledAtCommit(t *testing.T) {
 		t.Errorf("segment_retry_requested at = %v, want commit time %v", events[0].At, commitAt)
 	}
 }
+
+// TestFailureTimeoutUsesCommitTime checks timeout voids stamp commit time while the deadline comparison keeps the passed tick time.
+func TestFailureTimeoutUsesCommitTime(t *testing.T) {
+	t.Run("void uses commit clock", func(t *testing.T) {
+		env := newFailureActionsEnv(t, nil)
+		env.svc.pendingActionHook = nil
+		env.seedTarget(nil)
+		pr := 77
+		failedAt := env.now.Add(-30 * time.Minute)
+		seg := env.seedSegment("train/main/timeout-commit", "head-to", "segment", "failed", func(row *segmentRow) {
+			row.FailedAt = &failedAt
+			row.CheckPR = &pr
+		})
+		const advance = 5 * time.Minute
+		env.clk.Advance(advance)
+		commitAt := env.now.Add(advance)
+		voided, err := stageFailureTimeout(context.Background(), env.svc, env.arb, env.act, env.actor, env.tickStateAt(env.now), env.now, 30*time.Minute)
+		if err != nil {
+			t.Fatalf("stageFailureTimeout: %v", err)
+		}
+		if !slices.Equal(voided, []int64{seg.ID}) {
+			t.Fatalf("voided = %v, want [%d]", voided, seg.ID)
+		}
+		got := env.segment(seg.ID)
+		if got.State != "voided" || got.Ended == nil || !got.Ended.Equal(commitAt) {
+			t.Fatalf("voided segment = %+v, want ended %v", got, commitAt)
+		}
+		events := env.events()
+		if len(events) != 1 || events[0].Type != "segment_voided" || !events[0].At.Equal(commitAt) {
+			t.Fatalf("events = %+v, want segment_voided at %v", events, commitAt)
+		}
+		actions := env.actions()
+		if len(actions) != 1 || actions[0].Kind != actionKindCloseCheckRequest || !actions[0].Created.Equal(commitAt) {
+			t.Fatalf("actions = %+v, want close_check_request created at %v", actions, commitAt)
+		}
+	})
+
+	t.Run("deadline comparison keeps passed now", func(t *testing.T) {
+		env := newFailureActionsEnv(t, nil)
+		env.svc.pendingActionHook = nil
+		env.seedTarget(nil)
+		failedAt := env.now.Add(-30*time.Minute + time.Second)
+		seg := env.seedSegment("train/main/timeout-compare", "head-tc", "segment", "failed", func(row *segmentRow) {
+			row.FailedAt = &failedAt
+		})
+		env.clk.Advance(5 * time.Minute)
+		voided, err := stageFailureTimeout(context.Background(), env.svc, env.arb, env.act, env.actor, env.tickStateAt(env.now), env.now, 30*time.Minute)
+		if err != nil {
+			t.Fatalf("stageFailureTimeout: %v", err)
+		}
+		if len(voided) != 0 {
+			t.Fatalf("voided = %v, want none before tick-time deadline", voided)
+		}
+		if got := env.segment(seg.ID); got.State != "failed" {
+			t.Fatalf("segment state = %q, want failed", got.State)
+		}
+		if events := env.events(); len(events) != 0 {
+			t.Fatalf("events = %+v, want none", events)
+		}
+	})
+}
+
+func blockFailureActionsActor(t *testing.T, env *failureActionsEnv) func() {
+	t.Helper()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	var once sync.Once
+	go func() {
+		_ = env.actor.run(context.Background(), func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+		close(done)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for actor blocker")
+	}
+	return func() {
+		once.Do(func() { close(release) })
+		select {
+		case <-done:
+		case <-time.After(testHangTimeout):
+			t.Fatal("timed out waiting for actor blocker to exit")
+		}
+	}
+}
+
+// TestCancelAndAcceptTimestampsSampledAtCommit checks cancel and accept timestamps use the commit clock after waiting in the actor queue.
+func TestCancelAndAcceptTimestampsSampledAtCommit(t *testing.T) {
+	const advance = 5 * time.Minute
+
+	t.Run("cancel", func(t *testing.T) {
+		env := newFailureActionsEnv(t, nil)
+		env.svc.pendingActionHook = nil
+		env.seedTarget(nil)
+		pr := 61
+		seg := env.seedSegment("train/main/cancel-commit-time", "head-cct", "segment", "accepted", func(row *segmentRow) {
+			row.CheckPR = &pr
+		})
+		release := blockFailureActionsActor(t, env)
+		defer release()
+		type cancelCall struct {
+			resp CancelResponse
+			err  error
+		}
+		cancelDone := make(chan cancelCall, 1)
+		go func() {
+			resp, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "wait for release", RequestedBy: "ops"})
+			cancelDone <- cancelCall{resp: resp, err: err}
+		}()
+		waitForActorPending(t, env.actor, 2)
+		env.clk.Advance(advance)
+		commitAt := env.now.Add(advance)
+		release()
+		select {
+		case call := <-cancelDone:
+			if call.err != nil {
+				t.Fatalf("Cancel: %v", call.err)
+			}
+		case <-time.After(testHangTimeout):
+			t.Fatal("timed out waiting for Cancel commit")
+		}
+		got := env.segment(seg.ID)
+		if got.State != "voided" || got.Ended == nil || !got.Ended.Equal(commitAt) {
+			t.Fatalf("segment after cancel = %+v, want ended %v", got, commitAt)
+		}
+		events := env.events()
+		if len(events) != 1 || events[0].Type != "segment_voided" || !events[0].At.Equal(commitAt) {
+			t.Fatalf("events after cancel = %+v, want segment_voided at %v", events, commitAt)
+		}
+		actions := env.actions()
+		if len(actions) != 1 || actions[0].Kind != actionKindCloseCheckRequest || !actions[0].Created.Equal(commitAt) {
+			t.Fatalf("actions after cancel = %+v, want close_check_request created at %v", actions, commitAt)
+		}
+	})
+
+	t.Run("accept", func(t *testing.T) {
+		env := newFailureActionsEnv(t, nil)
+		env.svc.pendingActionHook = nil
+		env.seedTarget(nil)
+		seg := env.seedSegment("train/main/accept-commit-time", "head-act", "segment", "failed", nil)
+		release := blockFailureActionsActor(t, env)
+		defer release()
+		type acceptCall struct {
+			resp AcceptResponse
+			err  error
+		}
+		acceptDone := make(chan acceptCall, 1)
+		go func() {
+			resp, err := env.svc.Accept(context.Background(), AcceptRequest{ID: seg.ID, Reason: "known flaky", RequestedBy: "ops"})
+			acceptDone <- acceptCall{resp: resp, err: err}
+		}()
+		waitForActorPending(t, env.actor, 2)
+		env.clk.Advance(advance)
+		commitAt := env.now.Add(advance)
+		release()
+		select {
+		case call := <-acceptDone:
+			if call.err != nil {
+				t.Fatalf("Accept: %v", call.err)
+			}
+			if call.resp.State != "passed" {
+				t.Fatalf("Accept state = %q, want passed", call.resp.State)
+			}
+		case <-time.After(testHangTimeout):
+			t.Fatal("timed out waiting for Accept commit")
+		}
+		events := env.events()
+		if len(events) != 1 || events[0].Type != "segment_passed" || !events[0].At.Equal(commitAt) {
+			t.Fatalf("events after accept = %+v, want segment_passed at %v", events, commitAt)
+		}
+	})
+}
+
+// TestQueuedTickAndCancelEventTimesNeverGoBackwards checks a queued tick event and later cancel event keep non-decreasing at by id.
+func TestQueuedTickAndCancelEventTimesNeverGoBackwards(t *testing.T) {
+	env := newFailureActionsEnv(t, nil)
+	env.svc.pendingActionHook = nil
+	env.svc.tickExtension = &recordingTickExtension{callback: func(ctx context.Context, a *targetActor, st *tickState) error {
+		return stageLandAndBreakage(ctx, env.svc, env.arb, env.act, env.svc.repoRoot, a, st)
+	}}
+	env.seedTarget(func(row *targetRow) {
+		row.Paused = true
+		row.PausedSince = supportTimePtr(env.now)
+		row.PausedReason = "maintenance"
+	})
+	seg := env.seedSegment("train/main/order-cancel", "seg-head-order", "segment", "accepted", nil)
+	env.gh.setBranch("main", "target-head")
+	env.gh.setBranch(seg.Branch, seg.Head)
+	env.gh.setRequiredChecks(env.target, github.RequiredChecks{
+		Checks:  []github.RequiredCheck{{Context: "ci"}},
+		Sources: []string{"branch_protection"},
+	})
+	env.gh.setCheckRuns("target-head", github.CheckRun{
+		ID: 21, Name: "ci", AppID: 0, Status: "completed", Conclusion: "failure",
+		CheckSuiteID: 77, HeadSHA: "target-head", StartedAt: env.now.Add(-time.Minute),
+		DetailsURL: "https://example.test/checks/21",
+	})
+	release := blockFailureActionsActor(t, env)
+	defer release()
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- env.actor.run(context.Background(), func() error {
+			return env.actor.tick(context.Background())
+		})
+	}()
+	waitForActorPending(t, env.actor, 2)
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "order", RequestedBy: "ops"})
+		cancelDone <- err
+	}()
+	waitForActorPending(t, env.actor, 3)
+	const advance = 5 * time.Minute
+	env.clk.Advance(advance)
+	release()
+	select {
+	case err := <-tickDone:
+		if err != nil {
+			t.Fatalf("tick: %v", err)
+		}
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for queued tick")
+	}
+	select {
+	case err := <-cancelDone:
+		if err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for queued Cancel")
+	}
+	events := env.events()
+	sawBreakage := false
+	sawVoided := false
+	for i, ev := range events {
+		if i > 0 && ev.At.Before(events[i-1].At) {
+			t.Fatalf("event at went backwards: id %d %s at %v follows id %d %s at %v",
+				ev.ID, ev.Type, ev.At, events[i-1].ID, events[i-1].Type, events[i-1].At)
+		}
+		switch ev.Type {
+		case "target_breakage_opened":
+			sawBreakage = true
+		case "segment_voided":
+			sawVoided = true
+		}
+	}
+	if !sawBreakage || !sawVoided {
+		t.Fatalf("events = %+v, want target_breakage_opened and segment_voided", events)
+	}
+}

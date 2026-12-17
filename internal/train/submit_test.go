@@ -3,6 +3,7 @@ package train
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -2676,5 +2678,119 @@ func TestSubmitContextEnded(t *testing.T) {
 					perr.Status, perr.Type, perr.Title, perr.Detail)
 			}
 		})
+	}
+}
+
+func waitActorActiveCommit(t *testing.T, a *targetActor) {
+	t.Helper()
+	deadline := time.Now().Add(testHangTimeout)
+	for {
+		a.mu.Lock()
+		active := a.activeCommits
+		a.mu.Unlock()
+		if active > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for actor commit to start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestSubmitEventTimesSampledInsideTransaction checks a pause commit on another target does not make segment_accepted precede it by id.
+func TestSubmitEventTimesSampledInsideTransaction(t *testing.T) {
+	fixture := newSubmitChainFixture(t)
+	gh := fixture.githubBranches()
+	clk := newTestClock(supportTestTime)
+	db := newWALStoreTestDB(t)
+	svc, err := New(Options{
+		Config:   supportTestConfig(),
+		RepoRoot: fixture.project,
+		DB:       db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Clock:    clk,
+		GitHub:   gh,
+	})
+	if err != nil {
+		t.Fatalf("creating submit service: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancel()
+		if err := svc.Stop(ctx); err != nil {
+			t.Errorf("stopping submit service: %v", err)
+		}
+	})
+	mainActor := submitRegisterTarget(t, svc, gh, "main", fixture.base)
+	submitRegisterTarget(t, svc, gh, "integ/a", fixture.base)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var paused atomic.Bool
+	const callbackName = "test:hold_pause_transaction"
+	_ = db.Callback().Query().After("gorm:query").Register(callbackName, func(q *gorm.DB) {
+		if _, ok := q.Statement.ConnPool.(*sql.Tx); !ok || !paused.CompareAndSwap(false, true) {
+			return
+		}
+		close(entered)
+		<-release
+	})
+	t.Cleanup(func() { db.Callback().Query().Remove(callbackName) })
+
+	pauseDone := make(chan error, 1)
+	go func() {
+		_, err := svc.Pause(context.Background(), PauseRequest{Target: "integ/a", RequestedBy: "ops"})
+		pauseDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for pause transaction to hold the write lock")
+	}
+
+	type submitResult struct {
+		resp SubmitResponse
+		err  error
+	}
+	submitDone := make(chan submitResult, 1)
+	go func() {
+		resp, err := svc.Submit(context.Background(), SubmitRequest{
+			Target:      "main",
+			Branch:      "train/main/1",
+			Head:        fixture.seg1,
+			Base:        fixture.base,
+			RequestedBy: "dev",
+		})
+		submitDone <- submitResult{resp: resp, err: err}
+	}()
+	waitActorActiveCommit(t, mainActor)
+	const advance = time.Minute
+	clk.Advance(advance)
+	commitAt := supportTestTime.Add(advance)
+	close(release)
+
+	if err := <-pauseDone; err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	result := <-submitDone
+	if result.err != nil {
+		t.Fatalf("Submit: %v", result.err)
+	}
+	if !result.resp.AcceptedAt.Equal(commitAt) {
+		t.Errorf("accepted_at = %v, want %v", result.resp.AcceptedAt, commitAt)
+	}
+	var rows []eventRow
+	if err := db.Table("events").Order("id ASC").Find(&rows).Error; err != nil {
+		t.Fatalf("loading events: %v", err)
+	}
+	if len(rows) != 2 || rows[0].Type != "target_paused" || rows[1].Type != "segment_accepted" {
+		t.Fatalf("events = %+v, want target_paused then segment_accepted", rows)
+	}
+	if !rows[0].At.Equal(commitAt) {
+		t.Errorf("target_paused at = %v, want %v", rows[0].At, commitAt)
+	}
+	if !rows[1].At.Equal(commitAt) {
+		t.Errorf("segment_accepted at = %v, want %v", rows[1].At, commitAt)
 	}
 }

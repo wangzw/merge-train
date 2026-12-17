@@ -41,10 +41,10 @@ func (s *Service) Cancel(ctx context.Context, in CancelRequest) (CancelResponse,
 	if err != nil {
 		return CancelResponse{}, cancelActorProblem(s, err)
 	}
-	now := s.clock.Now().UTC()
 
 	var outcome voidOutcome
 	result, err := actor.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now := s.clockNow()
 		current, ok, err := s.store.segmentByID(tx, in.ID)
 		if err != nil {
 			return err

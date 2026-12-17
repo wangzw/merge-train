@@ -166,8 +166,8 @@ func (s *Service) Accept(ctx context.Context, in AcceptRequest) (AcceptResponse,
 	if err != nil {
 		return AcceptResponse{}, failureActionActorProblem(s, err)
 	}
-	now := s.clock.Now().UTC()
 	result, err := actor.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now := s.clockNow()
 		cur, ok, err := s.store.segmentByID(tx, in.ID)
 		if err != nil {
 			return err

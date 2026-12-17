@@ -132,7 +132,17 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 
 	internalRunIDs := make(map[int64]int64, len(planned))
 	active := true
-	_, err = a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+	post := func(context.Context, commitResult) error {
+		if !active || arb == nil {
+			return nil
+		}
+		for _, data := range planned {
+			arb.ObserveJobs(target, seg.ID, data.obs.Run.ID, data.obs.Jobs, now)
+		}
+		return nil
+	}
+	_, err = a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		txNow := s.clockNow()
 		cur, found, err := s.store.segmentByID(tx, seg.ID)
 		if err != nil {
 			return err
@@ -167,11 +177,11 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 				suiteRunIDs[data.obs.Run.CheckSuiteID] = row.ID
 			}
 			if !found {
-				b.Add(checkRunStartedDraft(target, seg.ID, data, now))
+				b.Add(checkRunStartedDraft(target, seg.ID, data, txNow))
 			}
 			wasFinished := found && existing.Ended != nil
 			if data.finished && !wasFinished {
-				b.Add(checkRunFinishedDraft(target, seg.ID, data, row, now))
+				b.Add(checkRunFinishedDraft(target, seg.ID, data, row, txNow))
 			}
 		}
 		if err := upsertObservationCheckRuns(tx, s.store, seg.ID, eval.CheckRuns, suiteRunIDs); err != nil {
@@ -182,17 +192,12 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 			return err
 		}
 		return nil
-	})
+	}, post)
 	if err != nil {
 		return newStoreProblem(s, "recording check runs", err)
 	}
 	if !active {
 		return nil
-	}
-	for _, data := range planned {
-		if arb != nil {
-			arb.ObserveJobs(target, seg.ID, data.obs.Run.ID, data.obs.Jobs, now)
-		}
 	}
 
 	switch eval.State {
@@ -415,7 +420,9 @@ func checkRunFinishedDraft(target string, segmentID int64, data checkObservation
 
 func finalizeCheckPassed(ctx context.Context, s *Service, arb *arbiter, a *targetActor, target string, seg segmentRow, st *tickState, eval checkEvaluation, now time.Time) error {
 	applied := false
-	_, err := a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+	post := releaseReservationPostHook(arb, target, seg.ID, func() bool { return applied })
+	_, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		txNow := s.clockNow()
 		cur, found, err := s.store.segmentByID(tx, seg.ID)
 		if err != nil {
 			return err
@@ -429,7 +436,7 @@ func finalizeCheckPassed(ctx context.Context, s *Service, arb *arbiter, a *targe
 		}
 		b.Add(EventDraft{
 			Type: "segment_passed",
-			At:   now,
+			At:   txNow,
 			Payload: SegmentPassedPayload{
 				Target:          target,
 				SchemaVersion:   storeEventSchemaVersion,
@@ -441,15 +448,12 @@ func finalizeCheckPassed(ctx context.Context, s *Service, arb *arbiter, a *targe
 		})
 		applied = true
 		return nil
-	})
+	}, post)
 	if err != nil {
 		return newStoreProblem(s, "recording passed check", err)
 	}
 	if !applied {
 		return nil
-	}
-	if arb != nil {
-		arb.Release(target, int(seg.ID))
 	}
 	updateTickStateSegment(st, seg.ID, curSegmentState(checkStatePassed, nil, ""))
 	return nil
@@ -493,7 +497,10 @@ func finalizeCheckFailed(ctx context.Context, s *Service, arb *arbiter, a *targe
 	}
 	diffJSON := string(diffRaw)
 	applied := false
-	_, err = a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+	var failedAt time.Time
+	post := releaseReservationPostHook(arb, target, seg.ID, func() bool { return applied })
+	_, err = a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		txNow := s.clockNow()
 		cur, found, err := s.store.segmentByID(tx, seg.ID)
 		if err != nil {
 			return err
@@ -509,7 +516,7 @@ func finalizeCheckFailed(ctx context.Context, s *Service, arb *arbiter, a *targe
 				return err
 			}
 		}
-		failedAt := now
+		failedAt = txNow
 		cur.State = checkStateFailed
 		cur.FailedAt = &failedAt
 		cur.DiffFiles = diffJSON
@@ -518,7 +525,7 @@ func finalizeCheckFailed(ctx context.Context, s *Service, arb *arbiter, a *targe
 		}
 		b.Add(EventDraft{
 			Type: "segment_failed",
-			At:   now,
+			At:   txNow,
 			Payload: SegmentFailedPayload{
 				Target:        target,
 				SchemaVersion: storeEventSchemaVersion,
@@ -529,17 +536,13 @@ func finalizeCheckFailed(ctx context.Context, s *Service, arb *arbiter, a *targe
 		})
 		applied = true
 		return nil
-	})
+	}, post)
 	if err != nil {
 		return newStoreProblem(s, "recording failed check", err)
 	}
 	if !applied {
 		return nil
 	}
-	if arb != nil {
-		arb.Release(target, int(seg.ID))
-	}
-	failedAt := now
 	updateTickStateSegment(st, seg.ID, curSegmentState(checkStateFailed, &failedAt, diffJSON))
 	return nil
 }
@@ -996,7 +999,8 @@ func startCheck(ctx context.Context, s *Service, arb *arbiter, act *actionExecut
 	applied := false
 	alreadyChecking := false
 	stale := false
-	_, err := actor.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+	post := releaseReservationPostHook(arb, target, int64(adm.SegmentID), func() bool { return stale })
+	_, err := actor.commitWithHooks(ctx, func(tx *gorm.DB, _ *eventBatch) error {
 		seg, found, err := s.store.segmentByID(tx, int64(adm.SegmentID))
 		if err != nil {
 			return err
@@ -1055,7 +1059,7 @@ func startCheck(ctx context.Context, s *Service, arb *arbiter, act *actionExecut
 		}
 		applied = true
 		return nil
-	})
+	}, post)
 	if err != nil {
 		if arb != nil {
 			arb.Release(target, adm.SegmentID)
@@ -1068,9 +1072,6 @@ func startCheck(ctx context.Context, s *Service, arb *arbiter, act *actionExecut
 	}
 	if alreadyChecking {
 		return nil
-	}
-	if stale && arb != nil {
-		arb.Release(target, adm.SegmentID)
 	}
 	return nil
 }
@@ -1100,11 +1101,8 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 			detail := "create_check_request intent requires target, segment_id, branch and head"
 			if target != "" && intent.SegmentID > 0 {
 				res := actionResult{Error: detail, ErrorKind: "invalid-request"}
-				if revertErr := revertCheckStart(ctx, s, target, intent.SegmentID); revertErr != nil {
+				if revertErr := revertCheckStart(ctx, s, arb, target, intent.SegmentID); revertErr != nil {
 					return res, actionPending, revertErr
-				}
-				if arb != nil {
-					arb.Release(target, int(intent.SegmentID))
 				}
 				return res, actionFailed, nil
 			}
@@ -1115,11 +1113,23 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 			return actionResult{Error: activeErr.Error(), ErrorKind: "github-error"}, actionPending, activeErr
 		}
 		if prior := decodeActionResult(row.Result); prior.Number > 0 {
-			return reconcileCreatedCheckRequest(ctx, s, arb, target, intent, prior, active)
+			return reconcileCreatedCheckRequest(ctx, s, arb, target, intent, prior)
 		}
 		if !active {
-			if arb != nil {
-				arb.Release(target, int(intent.SegmentID))
+			if arb == nil || !arb.TracksSegment(target, int(intent.SegmentID)) {
+				return actionResult{}, actionDone, nil
+			}
+			release := false
+			commitErr := modifyCheckSegmentTx(ctx, s, target, func(tx *gorm.DB) error {
+				seg, found, err := s.store.segmentByID(tx, intent.SegmentID)
+				if err != nil {
+					return err
+				}
+				release = checkSegmentReleaseNeeded(found, seg, false)
+				return nil
+			}, releaseReservationPostHook(arb, target, intent.SegmentID, func() bool { return release }))
+			if commitErr != nil {
+				return actionResult{}, actionPending, commitErr
 			}
 			return actionResult{}, actionDone, nil
 		}
@@ -1139,11 +1149,8 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 		if err != nil {
 			res, out, permanent := classifyCreateCheckRequestFailure(err)
 			if permanent {
-				if revertErr := revertCheckStart(ctx, s, target, intent.SegmentID); revertErr != nil {
+				if revertErr := revertCheckStart(ctx, s, arb, target, intent.SegmentID); revertErr != nil {
 					return res, actionPending, revertErr
-				}
-				if arb != nil {
-					arb.Release(target, int(intent.SegmentID))
 				}
 			}
 			return res, out, err
@@ -1156,24 +1163,21 @@ func createCheckRequestHandler(s *Service, arb *arbiter) actionHandler {
 		if err := persistCreateCheckRequestResult(context.WithoutCancel(ctx), s, row.ID, res); err != nil {
 			return res, actionPending, err
 		}
-		if err := finalizeCreatedCheckRequest(ctx, s, target, intent, ref.Number); err != nil {
+		if err := finalizeCreatedCheckRequest(ctx, s, arb, target, intent, ref.Number); err != nil {
 			return res, actionPending, err
 		}
 		return res, actionDone, nil
 	}
 }
 
-func reconcileCreatedCheckRequest(ctx context.Context, s *Service, arb *arbiter, target string, intent actionIntent, prior actionResult, active bool) (actionResult, actionOutcome, error) {
+func reconcileCreatedCheckRequest(ctx context.Context, s *Service, arb *arbiter, target string, intent actionIntent, prior actionResult) (actionResult, actionOutcome, error) {
 	if prior.HeadSHA == "" {
 		prior.HeadSHA = intent.Head
 	}
 	prior.Error = ""
 	prior.ErrorKind = ""
 	prior.ConflictHead = ""
-	if !active && arb != nil {
-		arb.Release(target, int(intent.SegmentID))
-	}
-	if err := finalizeCreatedCheckRequest(ctx, s, target, intent, prior.Number); err != nil {
+	if err := finalizeCreatedCheckRequest(ctx, s, arb, target, intent, prior.Number); err != nil {
 		return prior, actionPending, err
 	}
 	return prior, actionDone, nil
@@ -1213,14 +1217,16 @@ func checkActionSegmentActive(s *Service, segmentID int64, target, head string) 
 	return true, nil
 }
 
-func finalizeCreatedCheckRequest(ctx context.Context, s *Service, target string, intent actionIntent, number int) error {
+func finalizeCreatedCheckRequest(ctx context.Context, s *Service, arb *arbiter, target string, intent actionIntent, number int) error {
 	if number <= 0 {
 		return nil
 	}
 	act := s.failureActionExecutor()
 	repo := s.repoKey()
 	closeNeeded := false
+	release := false
 	err := modifyCheckSegmentTx(ctx, s, target, func(tx *gorm.DB) error {
+		txNow := s.clockNow()
 		seg, found, err := s.store.segmentByID(tx, intent.SegmentID)
 		if err != nil {
 			return err
@@ -1228,6 +1234,7 @@ func finalizeCreatedCheckRequest(ctx context.Context, s *Service, target string,
 		if found && seg.Repo != "" {
 			repo = seg.Repo
 		}
+		release = checkSegmentReleaseNeeded(found, seg, false)
 		active := found && seg.Ended == nil && seg.State == "checking" &&
 			(seg.Target == "" || target == "" || seg.Target == target) &&
 			(seg.Head == "" || intent.Head == "" || seg.Head == intent.Head)
@@ -1254,12 +1261,12 @@ func finalizeCreatedCheckRequest(ctx context.Context, s *Service, target string,
 			Number:    number,
 			Branch:    intent.Branch,
 			Head:      intent.Head,
-		}, s.clockNow()); err != nil {
+		}, txNow); err != nil {
 			return err
 		}
 		closeNeeded = true
 		return nil
-	})
+	}, releaseReservationPostHook(arb, target, intent.SegmentID, func() bool { return release }))
 	if err != nil {
 		return err
 	}
@@ -1357,37 +1364,78 @@ func backfillCheckPR(ctx context.Context, s *Service, target string, segmentID i
 			return nil
 		}
 		return s.store.updateSegmentCheckPR(tx, segmentID, number)
-	})
+	}, nil)
 }
 
-func revertCheckStart(ctx context.Context, s *Service, target string, segmentID int64) error {
+func checkSegmentReleaseNeeded(found bool, seg segmentRow, revertedToAccepted bool) bool {
+	if !found || seg.Ended != nil {
+		return true
+	}
+	switch seg.State {
+	case "passed", "failed":
+		return true
+	case "checking":
+		return revertedToAccepted
+	default:
+		return false
+	}
+}
+
+func releaseReservationPostHook(arb *arbiter, target string, segmentID int64, release func() bool) commitPostHook {
+	return func(context.Context, commitResult) error {
+		if release != nil && release() && arb != nil {
+			arb.Release(target, int(segmentID))
+		}
+		return nil
+	}
+}
+
+func revertCheckStart(ctx context.Context, s *Service, arb *arbiter, target string, segmentID int64) error {
 	if segmentID <= 0 {
 		return nil
 	}
+	release := false
 	return modifyCheckSegmentTx(ctx, s, target, func(tx *gorm.DB) error {
 		seg, found, err := s.store.segmentByID(tx, segmentID)
 		if err != nil {
 			return err
 		}
 		if !found || seg.Ended != nil || seg.State != "checking" {
+			release = checkSegmentReleaseNeeded(found, seg, false)
 			return nil
 		}
 		seg.State = "accepted"
 		seg.CheckPR = nil
-		return s.store.updateSegment(tx, seg)
-	})
+		if err := s.store.updateSegment(tx, seg); err != nil {
+			return err
+		}
+		release = true
+		return nil
+	}, releaseReservationPostHook(arb, target, segmentID, func() bool { return release }))
 }
 
-func modifyCheckSegmentTx(ctx context.Context, s *Service, target string, fn func(tx *gorm.DB) error) error {
+func modifyCheckSegmentTx(ctx context.Context, s *Service, target string, fn func(tx *gorm.DB) error, post commitPostHook) error {
 	if target != "" {
 		if a, err := s.ensureActor(target); err == nil {
-			_, commitErr := a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+			result, commitErr := a.commitWithHooks(ctx, func(tx *gorm.DB, _ *eventBatch) error {
 				return fn(tx)
-			})
-			return commitErr
+			}, post)
+			if commitErr != nil {
+				return commitErr
+			}
+			return result.HookErr
 		}
 	}
-	return s.db.WithContext(ctx).Transaction(fn)
+	if err := s.db.WithContext(ctx).Transaction(fn); err != nil {
+		return err
+	}
+	if post != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return post(context.WithoutCancel(ctx), commitResult{})
+	}
+	return nil
 }
 
 func checkStageTarget(a *targetActor, st *tickState) string {

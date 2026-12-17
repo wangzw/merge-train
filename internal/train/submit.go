@@ -291,10 +291,10 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 		}
 	}
 
-	now := s.clock.Now().UTC()
 	var resp SubmitResponse
 	if mode == submitModeNormal {
 		result, err := a.commit(ctx, func(tx *gorm.DB, b *eventBatch) error {
+			now := s.clockNow()
 			seg := segmentRow{
 				Repo:        a.repo,
 				Target:      req.Target,
@@ -350,6 +350,7 @@ func (s *Service) submitInActor(ctx context.Context, a *targetActor, req SubmitR
 
 	var voidedOutcome voidOutcome
 	result, err := a.commitWithHooks(ctx, func(tx *gorm.DB, b *eventBatch) error {
+		now := s.clockNow()
 		voided := []int64{}
 		if toVoidStart < len(open) {
 			outcome, err := voidSegmentsTx(ctx, tx, s.store, a.repo, b, voidRequest{

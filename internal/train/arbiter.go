@@ -811,6 +811,26 @@ func (a *arbiter) hasReservationsLocked(key arbiterSegmentKey) bool {
 	return false
 }
 
+// TracksSegment reports whether the arbiter has a reservation, conflict mark,
+// or queued candidate for the segment.
+func (a *arbiter) TracksSegment(target string, segmentID int) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	key := arbiterSegmentKey{Target: target, SegmentID: segmentID}
+	if a.conflicts[key] || a.hasReservationsLocked(key) {
+		return true
+	}
+	for _, candidate := range a.queue {
+		if candidate.Target == target && candidate.SegmentID == segmentID {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *arbiter) jobPoolLocked(job github.Job) (string, bool) {
 	labels := make(map[string]bool, len(job.Labels))
 	for _, label := range job.Labels {

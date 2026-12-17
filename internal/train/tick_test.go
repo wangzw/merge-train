@@ -2034,3 +2034,130 @@ func TestTickPeriodicFailureLogsAndRetries(t *testing.T) {
 		t.Errorf("periodic init appended events: %+v", events)
 	}
 }
+
+// TestTickEventTimesSampledAtCommit checks target and branch event timestamps use the commit clock while observed_at stays tick start.
+func TestTickEventTimesSampledAtCommit(t *testing.T) {
+	const advance = time.Minute
+	t.Run("branch head advanced during read", func(t *testing.T) {
+		env := newActorTestEnv(t, func(cfg *Config, gh *fakeGitHub) {
+			gh.setBranch("main", "head-0")
+		})
+		oldObserved := env.now.Add(-time.Hour)
+		tickSeedTarget(t, env, "main", "head-0", oldObserved)
+		seg := tickSeedSegment(t, env, "main", "train/main/time-branch", "seg-head-time", "accepted", nil)
+		env.gh.setBranch(seg.Branch, seg.Head)
+		env.svc.tickExtension = &recordingTickExtension{}
+		commitAt := env.now.Add(advance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == seg.Branch {
+				advanced.Do(func() { env.clk.Advance(advance) })
+				return "changed-head", nil, true
+			}
+			return "", nil, false
+		})
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
+		if row.ObservedAt == nil || !row.ObservedAt.Equal(env.now) {
+			t.Errorf("observed_at = %v, want tick start %v", row.ObservedAt, env.now)
+		}
+		if !row.Updated.Equal(commitAt) {
+			t.Errorf("updated = %v, want commit time %v", row.Updated, commitAt)
+		}
+		got, found, err := env.svc.store.segmentByID(env.db, seg.ID)
+		if err != nil || !found {
+			t.Fatalf("loading segment %d: found=%v err=%v", seg.ID, found, err)
+		}
+		if got.State != "voided" || got.Ended == nil || !got.Ended.Equal(commitAt) {
+			t.Errorf("segment = state %q ended %v, want voided at %v", got.State, got.Ended, commitAt)
+		}
+		events := tickEvents(t, env, "main")
+		if len(events) != 1 || events[0].Type != "segment_voided" || !events[0].At.Equal(commitAt) {
+			t.Errorf("events = %+v, want segment_voided at %v", events, commitAt)
+		}
+	})
+
+	t.Run("target head externally changed during read", func(t *testing.T) {
+		env := newActorTestEnv(t, func(cfg *Config, gh *fakeGitHub) {
+			gh.setBranch("main", "head-0")
+		})
+		oldObserved := env.now.Add(-time.Hour)
+		tickSeedTarget(t, env, "main", "head-0", oldObserved)
+		seg := tickSeedSegment(t, env, "main", "train/main/time-external", "seg-head-ext", "accepted", nil)
+		env.gh.setBranch(seg.Branch, seg.Head)
+		env.svc.tickExtension = &recordingTickExtension{}
+		commitAt := env.now.Add(advance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(advance) })
+				return "new-head", nil, true
+			}
+			return "", nil, false
+		})
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
+		if row.ObservedAt == nil || !row.ObservedAt.Equal(env.now) {
+			t.Errorf("observed_at = %v, want tick start %v", row.ObservedAt, env.now)
+		}
+		if !row.Updated.Equal(commitAt) {
+			t.Errorf("updated = %v, want commit time %v", row.Updated, commitAt)
+		}
+		got, found, err := env.svc.store.segmentByID(env.db, seg.ID)
+		if err != nil || !found {
+			t.Fatalf("loading segment %d: found=%v err=%v", seg.ID, found, err)
+		}
+		if got.State != "voided" || got.Ended == nil || !got.Ended.Equal(commitAt) {
+			t.Errorf("segment = state %q ended %v, want voided at %v", got.State, got.Ended, commitAt)
+		}
+		events := tickEvents(t, env, "main")
+		wantTypes := []string{"segment_voided", "target_changed_externally"}
+		if len(events) != len(wantTypes) {
+			t.Fatalf("events = %+v, want %v", events, wantTypes)
+		}
+		for i, want := range wantTypes {
+			if events[i].Type != want || !events[i].At.Equal(commitAt) {
+				t.Errorf("event %d = type %q at %v, want %q at %v", i, events[i].Type, events[i].At, want, commitAt)
+			}
+		}
+	})
+
+	t.Run("target head branch missing during read", func(t *testing.T) {
+		env := newActorTestEnv(t, func(cfg *Config, gh *fakeGitHub) {
+			gh.setBranch("main", "head-0")
+		})
+		oldObserved := env.now.Add(-time.Hour)
+		tickSeedTarget(t, env, "main", "head-0", oldObserved)
+		env.svc.tickExtension = &recordingTickExtension{}
+		commitAt := env.now.Add(advance)
+		var advanced sync.Once
+		env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+			if branch == "main" {
+				advanced.Do(func() { env.clk.Advance(advance) })
+				return "", &github.Error{Kind: github.NotFound, Status: 404, Message: "branch main not found"}, true
+			}
+			return "", nil, false
+		})
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		row, _, _ := env.svc.store.targetByKey(env.db, env.repo, "main")
+		if row.InvalidAt == nil || !row.InvalidAt.Equal(commitAt) {
+			t.Errorf("invalid_at = %v, want commit time %v", row.InvalidAt, commitAt)
+		}
+		if !row.Updated.Equal(commitAt) {
+			t.Errorf("updated = %v, want commit time %v", row.Updated, commitAt)
+		}
+		if row.ObservedAt == nil || !row.ObservedAt.Equal(oldObserved) {
+			t.Errorf("observed_at = %v, want unchanged %v", row.ObservedAt, oldObserved)
+		}
+		events := tickEvents(t, env, "main")
+		if len(events) != 1 || events[0].Type != "target_missing" || !events[0].At.Equal(commitAt) {
+			t.Errorf("events = %+v, want target_missing at %v", events, commitAt)
+		}
+	})
+}
