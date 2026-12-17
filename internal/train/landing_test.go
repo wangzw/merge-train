@@ -95,6 +95,11 @@ type landingTestEnv struct {
 
 func newLandingTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *landingTestEnv {
 	t.Helper()
+	return newLandingTestEnvWithDB(t, configure, nil)
+}
+
+func newLandingTestEnvWithDB(t *testing.T, configure func(*Config, *fakeGitHub), db *gorm.DB) *landingTestEnv {
+	t.Helper()
 	cfg := supportTestConfig()
 	baseGH := newFakeGitHub()
 	if configure != nil {
@@ -102,7 +107,10 @@ func newLandingTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) *land
 	}
 	gh := &landingFakeGitHub{fakeGitHub: baseGH}
 	clk := newTestClock(supportTestTime)
-	svc, db := newSupportTestService(t, cfg, gh, clk)
+	if db == nil {
+		db = newStoreTestDB(t)
+	}
+	svc, db := newSupportTestServiceWithDB(t, cfg, gh, clk, db)
 	arb := newArbiter(cfg.SelfHostedLabels, cfg.MaxConcurrentJobs)
 	act := newActionExecutor(svc)
 	hook := &postCommitHooks{arb: arb, act: act}
@@ -265,13 +273,16 @@ func (e *landingTestEnv) loadActionRow(t *testing.T, id int64) actionRow {
 func (e *landingTestEnv) runStage(t *testing.T, target string) error {
 	t.Helper()
 	a := e.actor(t, target)
-	return a.run(context.Background(), func() error {
-		st, err := a.committedTickState(e.now)
-		if err != nil {
-			return err
-		}
-		return stageLandAndBreakage(context.Background(), e.svc, e.arb, e.act, e.svc.repoRoot, a, st)
-	})
+	unlock, err := a.lockWork(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := a.committedTickState(e.now)
+	if err != nil {
+		return err
+	}
+	return stageLandAndBreakage(context.Background(), e.svc, e.arb, e.act, e.svc.repoRoot, a, st)
 }
 
 func (e *landingTestEnv) waitIdle(t *testing.T) {

@@ -144,14 +144,14 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			resp, err := u.env.svc.Submit(context.Background(), req)
 			done <- submitResult{resp: resp, err: err}
 		}()
-		waitForActorPending(t, u.actor, 2)
-		u.releasePush()
 		var result submitResult
 		select {
 		case result = <-done:
 		case <-time.After(testHangTimeout):
-			t.Fatal("timed out waiting for queued urgent submit")
+			u.releasePush()
+			t.Fatal("timed out waiting for urgent submit")
 		}
+		u.releasePush()
 		if result.err != nil {
 			t.Fatalf("urgent submit: %v", result.err)
 		}
@@ -167,8 +167,9 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 			t.Fatal("timed out waiting for TickNow")
 		}
 		firstID := result.resp.SegmentID
-		if got := u.env.loadSegment(t, firstID); got.State != "accepted" {
-			t.Fatalf("urgent segment = %q, want accepted", got.State)
+		got := u.env.loadSegment(t, firstID)
+		if got.Ended != nil || (got.State != "accepted" && got.State != "checking") {
+			t.Fatalf("urgent segment state = %q ended %v, want open accepted or checking", got.State, got.Ended)
 		}
 		if got := u.env.loadSegment(t, u.seg.ID); got.State != "passed" || got.Ended != nil {
 			t.Errorf("unknown landing segment = state %q ended %v, want passed", got.State, got.Ended)
@@ -176,9 +177,20 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 		if pending := pendingLandActions(t, u.env); len(pending) != 1 {
 			t.Errorf("pending land actions = %+v, want one", pending)
 		}
-		events := u.env.events(t, "main")
-		if len(events) != 1 || events[0].Type != "segment_accepted" || events[0].SegmentID != firstID {
-			t.Fatalf("events = %+v, want one segment_accepted for %d", events, firstID)
+		countAccepted := func(events []Event) int {
+			count := 0
+			for _, event := range events {
+				if event.Type == "segment_voided" {
+					t.Errorf("unexpected segment_voided event: %+v", event)
+				}
+				if event.Type == "segment_accepted" && event.SegmentID == firstID {
+					count++
+				}
+			}
+			return count
+		}
+		if count := countAccepted(u.env.events(t, "main")); count != 1 {
+			t.Fatalf("segment_accepted events for %d = %d, want 1; events = %+v", firstID, count, u.env.events(t, "main"))
 		}
 
 		replay, err := u.env.svc.Submit(context.Background(), req)
@@ -188,8 +200,8 @@ func TestUnknownLandingUrgentSubmitResponses(t *testing.T) {
 		if replay.SegmentID != firstID || len(replay.VoidedSegments) != 0 {
 			t.Errorf("idempotent response = %+v, want original segment %d", replay, firstID)
 		}
-		if replayEvents := u.env.events(t, "main"); len(replayEvents) != 1 {
-			t.Errorf("events after idempotent submit = %+v, want one", replayEvents)
+		if count := countAccepted(u.env.events(t, "main")); count != 1 {
+			t.Errorf("segment_accepted events after idempotent submit = %d, want 1; events = %+v", count, u.env.events(t, "main"))
 		}
 	})
 }

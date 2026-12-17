@@ -4,7 +4,7 @@ merge-train 为每个纳入管理的 git 项目运行一个常驻进程，替该
 
 ## 概览
 
-系统的边界是项目。一个项目对应一个 git 仓库、一个 `.merge-train/` 状态目录和一个服务进程。项目之间不共享内存、数据库或运行文件。服务内部按 target 分 actor，每个 actor 串行处理该 target 的合并段接收、检查、落地与失败处理。会话在服务之外构建合并段，二者只通过查询与提交接口交互。服务提供 HTTP operation、MCP 工具与 MCP events 事件订阅；与外部 skill、ledger 或 dashboard 的集成和界面实现不在系统范围内，由使用方自行接入。
+系统的边界是项目。一个项目对应一个 git 仓库、一个 `.merge-train/` 状态目录和一个服务进程。项目之间不共享内存、数据库或运行文件。服务内部按 target 分 actor，每个 actor 串行处理该 target 的合并段接收、检查状态与落地记录的写入以及失败处理；落地的网络推送在 actor 之外执行。会话在服务之外构建合并段，二者只通过查询与提交接口交互。服务提供 HTTP operation、MCP 工具与 MCP events 事件订阅；与外部 skill、ledger 或 dashboard 的集成和界面实现不在系统范围内，由使用方自行接入。
 
 ### 核心概念
 
@@ -151,10 +151,11 @@ flowchart LR
     Client --> Builder["会话：查询下一基点并构建合并段"]
     Builder --> Repo["项目 git 仓库"]
     Repo --> Remote["GitHub 合并段分支"]
-    Actor --> GitHub["check request 与 target 更新"]
+    Actor --> GitHub["check request"]
+    Poller --> GitHub["target 推送（actor 之外）"]
 ```
 
-SQLite 是状态的唯一真相。轮询在 actor 之外访问 GitHub，按 required checks 与检查请求过滤 GitHub 的检查数据；actor 在写事务里重新检查合并段的状态，再写检查运行记录、状态与事件。事件提交后经 `train.event` 事件来源读取，由 speed mcp 的 `events/stream` 送到 MCP 客户端；HTTP `train.watch` watcher 把事件作为原始 SSE 帧送到非 MCP 客户端。订阅载荷按 16 KiB 裁剪，缺失或裁剪的事件由 `train.events` 按位置回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；提交的远端 head 读取与 git 线性校验在 target actor 之外执行，actor 接收提交、创建 check request，落地是对 target 的唯一写操作。
+SQLite 是状态的唯一真相。轮询在 actor 之外访问 GitHub，按 required checks 与检查请求过滤 GitHub 的检查数据；actor 在写事务里重新检查合并段的状态，再写检查运行记录、状态与事件。事件提交后经 `train.event` 事件来源读取，由 speed mcp 的 `events/stream` 送到 MCP 客户端；HTTP `train.watch` watcher 把事件作为原始 SSE 帧送到非 MCP 客户端。订阅载荷按 16 KiB 裁剪，缺失或裁剪的事件由 `train.events` 按位置回读补齐。HTTP operation 中读操作直接读 SQLite 快照与事件，写操作只向 actor 投递消息，不直接修改状态。会话查询下一基点后构建合并段并推送；提交的远端 head 读取与 git 线性校验在 target actor 之外执行，actor 接收提交、创建 check request。落地是对 target 的唯一写操作：tick 先在 actor 的事务里认领并写 `land` 意图，再在 actor 之外推送 target，最后在 actor 的事务里记录推送结果。
 
 ## 跨切面设计
 
@@ -172,7 +173,7 @@ SQLite 以 WAL 模式运行，多个 target actor 与项目级维护循环共同
 
 ### 并发模型
 
-每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询在 actor 之外访问 GitHub；actor 在事务里重新检查状态，再写记录、状态与事件。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史，项目级 run 跟踪循环在 actor 之外查询未结束的检查运行、补记结果并取消作废后出现的 run；三者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；提交的远端读取与 git 线性校验在 actor 之外执行，接收由 target actor 在一个写事务里判定并写入。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径。多项目由多进程隔离，进程之间没有共享的可变状态。
+每个 target 一个 actor，持有该 target 的邮箱，所有状态变更串行进入。检查启动的容量由项目级资源仲裁者统一放行，target actor 不各自按 GitHub 快照决定启动。轮询在 actor 之外访问 GitHub；actor 在事务里重新检查状态，再写记录、状态与事件。项目级资源仲裁者串行放行检查启动，项目级维护循环分批清理过期历史，项目级 run 跟踪循环在 actor 之外查询未结束的检查运行、补记结果并取消作废后出现的 run；三者与各 target actor 共同访问同一 SQLite。读 operation 直接读取数据库，不把读取投递给 target actor；`train.status`、`train.report` 与 `train.events` 使用只读事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁：`train.status` 在已登记且有效的 target 调用时不进入 actor，在一个只读事务里读取持久化行；`train.report` 在一个只读事务里读取报告所需记录；`train.events` 每页在只读事务里读取事件，并经 target actor 取得唤醒信号；`train.config` 读取配置与已登记 target。写 operation 才投递给 target actor，由 actor 串行执行；提交的远端读取与 git 线性校验在 actor 之外执行，接收由 target actor 在一个写事务里判定并写入。落地的认领与记录经 target actor 提交，`UpdateRef` 在 actor 之外执行，推送期间同一 target 的取消、暂停等操作不等待该网络请求。会话在 actor 之外构建合并段，使用自己的 worktree，不经过 actor 的写路径。多项目由多进程隔离，进程之间没有共享的可变状态。
 
 ### 失败与降级
 
@@ -184,7 +185,7 @@ GitHub 不可达或返回 5xx 时，当前 tick 不推进状态，按指数退�
 
 ### 性能与容量目标
 
-轮询间隔默认 20 秒，可配置；接收合并段后，有容量就立即启动检查，不等轮询，这次调度只使用已记录的 target 状态与容量快照，不执行 tick 的读步骤，外部改动、分支变化或断枝在 tick 观察到之前可能让合并段先启动一次检查，断枝打开后已在检查的普通合并段仍继续检查与落地；检查运行完成到状态推进的延迟不超过一个轮询间隔加一次 GitHub 请求的往返。事件提交后经 actor 唤醒通道唤醒订阅来源，由 speed mcp 的 `events/stream` 送到本进程的订阅者；来源不设缓冲，慢订阅者由 speed 在 30 秒写出超时后结束，订阅载荷按 16 KiB 裁剪；HTTP `train.watch` 的每个 watcher 缓冲 64 帧；`train.events` 长轮询的等待上限为 30 秒。一个项目一个进程，进程的内存与文件句柄随 target 数和未落地合并段数线性增长。同一 target 的接收与落地串行，不同 target 之间并行。
+轮询间隔默认 20 秒，可配置；接收合并段后，有容量就立即启动检查，不等轮询，这次调度只使用已记录的 target 状态与容量快照，不执行 tick 的读步骤，外部改动、分支变化或断枝在 tick 观察到之前可能让合并段先启动一次检查，断枝打开后已在检查的普通合并段仍继续检查与落地；检查运行完成到状态推进的延迟不超过一个轮询间隔加一次 GitHub 请求的往返。事件提交后经 actor 唤醒通道唤醒订阅来源，由 speed mcp 的 `events/stream` 送到本进程的订阅者；来源不设缓冲，慢订阅者由 speed 在 30 秒写出超时后结束，订阅载荷按 16 KiB 裁剪；HTTP `train.watch` 的每个 watcher 缓冲 64 帧；`train.events` 长轮询的等待上限为 30 秒。一个项目一个进程，进程的内存与文件句柄随 target 数和未落地合并段数线性增长。同一 target 的接收与落地记录经 actor 串行，网络推送可与接收并行，不同 target 之间并行。
 
 ### 安全边界
 

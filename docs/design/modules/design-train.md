@@ -244,7 +244,7 @@ operation 的 Go 声明是唯一来源。`internal/train/spec.go` 中每个 oper
 4. 幂等短路：同一 `target`、`branch` 与 `head` 的未落地合并段已存在时，若请求 `mode` 与该段 `kind` 一致，返回该段的 `segment_id`、原 `state`、`position`、`accepted_at`、`cursor` 与空 `voided_segments`，不再执行后面的校验，也不重复取消后续合并段；`mode` 与已有段 `kind` 不一致时返回 `conflict`，带 `branch_in_flight`。
 5. 同一 `branch`（不分 target）且 head 不同的未落地合并段存在时返回 `conflict`，应答带 `branch_in_flight`；调用方先用 `train.cancel` 取消旧合并段。
 6. 普通模式：`base` 等于下一基点，否则 `conflict`，带 `next_base` 与 `current_target_head`；target 处于断枝或暂停时返回 `invalid-state`；未落地合并段数达到 `train-capacity` 时返回 `conflict`，带 `capacity`。
-7. urgent 模式：`reason` 非空，否则 `invalid-request`；target 暂停时返回 `invalid-state`，断枝不阻止 urgent；`base` 是有效插入点，即 target head 或某个未落地合并段的 head，否则 `conflict`，应答带 `next_base` 与 `insert_points`；计算插入点之后将被作废的段集合后，若 `未落地段数 - 被作废段数 + 1 > train-capacity`，返回 `conflict`，带 `capacity`；插入点之后含有落地结果未定（存在 pending `land` 意图）的合并段时返回 `invalid-state`，应答带 `landing_segment_id`，提交没有接收。以该合并段的 head 为插入点不受影响。
+7. urgent 模式：`reason` 非空，否则 `invalid-request`；target 暂停时返回 `invalid-state`，断枝不阻止 urgent；`base` 是有效插入点，即 target head 或某个未落地合并段的 head，否则 `conflict`，应答带 `next_base` 与 `insert_points`；计算插入点之后将被作废的段集合后，若 `未落地段数 - 被作废段数 + 1 > train-capacity`，返回 `conflict`，带 `capacity`；插入点之后含有落地结果未定（存在 pending `land` 意图，推送正在进行或已经发出而结果未知）的合并段时返回 `invalid-state`，应答带 `landing_segment_id`，提交没有接收。以该合并段的 head 为插入点不受影响。
 8. `head` 是 `base` 的线性后代：`base` 可达 `head`，且 `base..head` 中没有 merge commit。不是线性后代返回 `conflict`，标题 `head is not a linear descendant of base`；含 merge commit 返回 `conflict`，标题 `history contains a merge commit`；urgent 模式在这两种 `conflict` 中附 `next_base` 与 `insert_points`。git 执行失败返回 502 `github-error`，标题 `linear validation failed`，`detail` 为 `could not validate linear history`，不带扩展字段，urgent 模式也不带；服务写一条 WARN，带 git 的错误文本，应答里不带。git 执行失败包括启动失败、fetch 失败、`merge-base` 退出码不是 0 或 1、`rev-list` 出错、fetch 成功后本地仍缺少 `base` 或 `head`、没有配置仓库路径。只有不是线性后代与含 merge commit 返回 409。
 
 提交从进入 `train.submit` 到应答的总时限为 60 秒，覆盖 target 登记、读取 GitHub、等待 fetch 锁、执行 git 与在 actor 队列里等待，使用真实时间。写事务还没有开始时，时限到期没有接收合并段：
@@ -392,7 +392,7 @@ Content-Type: application/json
 
 服务行为：
 
-1. 校验合并段存在且未落地。已落地或已作废返回 `invalid-state`，合并段不存在返回 `not-found`。该段的落地结果未定（第一个未落地段为 `passed` 且存在 pending `land` 意图）时返回 `invalid-state`，应答带 `landing_segment_id`，取消没有执行；取消它后面的合并段照常执行，下一基点回退到该段 head。
+1. 校验合并段存在且未落地。已落地或已作废返回 `invalid-state`，合并段不存在返回 `not-found`。该段的落地结果未定（第一个未落地段为 `passed` 且存在 pending `land` 意图，推送正在进行或已经发出而结果未知）时返回 `invalid-state`，应答带 `landing_segment_id`，取消没有执行；取消它后面的合并段照常执行，下一基点回退到该段 head。
 2. 经 `github.CancelRun` 停止该合并段与所有后续合并段的检查运行，经 `github.CloseCheckRequest` 关闭它们的 check request。
 3. 把这些合并段的 state 改为 `voided`，写入 `ended`，并为每一段追加 `segment_voided` 事件；取消目标所在的段 `reason=cancelled`，后续合并段 `reason=superseded`。请求里的 `reason` 写入 `segments.why`，`segment_voided` payload 的 `reason_detail` 取该文本。作废合并段时在同一个事务里把它的 pending `land` 意图记为 `failed`、`error_kind=segment-ended`。
 4. 下一基点回退到前一个未落地合并段的 head；前面没有未落地合并段时回退到 target head。
@@ -732,7 +732,7 @@ HTTP watch 的重连顺序：
 
 ### `train.pause`
 
-`POST /api/v1/trains/{target}/pause`，body 含 `reason` 与必填的 `requested_by`。停止接收任何新合并段（含 urgent）、启动新检查与落地已通过合并段；已在检查的合并段继续完成并记录结果，结果等待恢复后处理。首次暂停追加 `target_paused` 事件；target 已暂停时是幂等空操作，返回现有 `state`、`since` 与 `reason`，不追加事件。应答在存在落地结果未定的合并段时带可选字段 `landing_segment_id`，表示暂停之前发出的推送可能已经生效；每次调用都按当前状态重新计算，包括重复暂停，字段消失表示已有结果；该合并段可能在 `target_paused` 之后记为 `landed`。
+`POST /api/v1/trains/{target}/pause`，body 含 `reason` 与必填的 `requested_by`。停止接收任何新合并段（含 urgent）、启动新检查与落地已通过合并段；已在检查的合并段继续完成并记录结果，结果等待恢复后处理。首次暂停追加 `target_paused` 事件；target 已暂停时是幂等空操作，返回现有 `state`、`since` 与 `reason`，不追加事件。应答在存在落地结果未定的合并段（推送正在进行或已经发出而结果未知）时带可选字段 `landing_segment_id`，表示暂停之前发出的推送可能已经生效；每次调用都按当前状态重新计算，包括重复暂停，字段消失表示已有结果；该合并段可能在 `target_paused` 之后记为 `landed`。
 
 ```json
 { "state": "paused", "since": "2026-12-14T09:50:00Z", "reason": "GitHub incident" }
@@ -957,11 +957,15 @@ sequenceDiagram
         T->>A: 提交检查记录与状态
         A->>DB: 写事务重读后写检查运行记录与事件
     end
-    A->>GH: 前序落地后快进 target
-    A->>DB: segments(landed)，事件
+    T->>A: 认领落地，提交 land 意图与 unknown_at
+    A->>DB: 写事务写 actions（pending）
+    T->>GH: 在 actor 之外推送 target（30 秒时限）
+    GH-->>T: 推送结果
+    T->>A: 记录推送结果
+    A->>DB: 写事务更新 segments(landed) 与事件
 ```
 
-会话构建合并段与服务检查是两段独立的路径；会话经服务端的 `train.status` operation 读取 SQLite 快照，不经过 target actor。`train.submit` 的远端 head 读取、快照判定与 git 线性校验在 operation 中执行，接收任务交给 target actor 在一个写事务里重新判定并写入。服务在构建与检查阶段只读取合并段分支做校验，不修改它；合并段落地后删除分支。target 分支只在检查通过且前序合并段全部落地之后更新。tick 在 actor 之外查询 GitHub，写入经 actor 的事务提交；快进 target 仍由 actor 执行。
+会话构建合并段与服务检查是两段独立的路径；会话经服务端的 `train.status` operation 读取 SQLite 快照，不经过 target actor。`train.submit` 的远端 head 读取、快照判定与 git 线性校验在 operation 中执行，接收任务交给 target actor 在一个写事务里重新判定并写入。服务在构建与检查阶段只读取合并段分支做校验，不修改它；合并段落地后删除分支。target 分支只在检查通过且前序合并段全部落地之后更新。tick 在 actor 之外查询 GitHub 并执行落地推送，落地的认领与记录经 actor 的事务提交，落地状态由这些事务写入。
 
 ## 核心数据结构
 
@@ -1041,7 +1045,7 @@ tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 
 3. 对 `checking` 合并段按 required checks 身份查询 check request head 的 check-runs、commit statuses 与 workflow runs，只把 required check 及其所属 run、check-run 记录与 job 写入检查运行记录与 `check_runs` 表；`All=true` 时取全部检查。每个首次观察到的 required workflow run 或新 attempt 追加一条 `run_started` 事件。
 4. 判定检查运行。任一 required check 尚未完成时保持 `checking`；全部完成后，全部通过则 `passed`，任一失败则 `failed` 并写入失败证据，追加 `segment_failed` 事件。
 5. 处理失败动作：`failed` 合并段等待调用方选择 retry、accept 或 cancel；超过 `failure-timeout` 时按上文的作废清理作废该段与所有后续合并段，每段 `reason=timeout`，下一基点回退。
-6. 落地队首的 `passed` 合并段。target 暂停时不落地；确认所有 id 更小且未作废的合并段都已落地，且 target head 等于合并段 base 后，先写入或沿用 `land` 意图并写 `unknown_at`，再在推送时限内以 `force=false` 更新 ref。结果为未知时意图保持 pending，本轮不报错；确定失败时按“落地”一节的规则写入结果。成功后写 `landed`，清理资源，更新 `next_base` 与 `last_landed_head`；若 target 处于断枝，同时把 `fix_segment_id` 设为该合并段 id。
+6. 落地队首的 `passed` 合并段，分认领、推送、记录三步。target 暂停时不落地。认领是一次 actor 提交，重新检查落地条件并写入或沿用 `land` 意图与事务内的 `unknown_at`；推送在 actor 之外，在推送时限内以 `force=false` 更新 ref；记录是另一次 actor 提交，按“落地”一节的规则写入推送结果。认领与记录两次提交在 actor 里。结果为未知时意图保持 pending，本轮不报错。成功后写 `landed`，清理资源，更新 `next_base` 与 `last_landed_head`；若 target 处于断枝，同时把 `fix_segment_id` 设为该合并段 id。
 7. 检查 target head 自身的 completed checks。失败时直接进入断枝，写入 `targets.broken_at`、`broken_head` 与失败详情，清除 `fix_segment_id`，暂停接收，追加 `target_breakage_opened` 事件；只有 target head 已从 `broken_head` 前进（期间有一次合并段落地）且新 head 的 required checks 全部完成并通过时关闭断枝，`fixed_by` 取最近落地段 `fix_segment_id` 与该 target head，追加 `target_breakage_closed` 事件并清除 `broken_head` 与 `fix_segment_id`。
 8. 调度检查：把待启动的 `accepted` 合并段提交给资源仲裁者；target 暂停时全部等待，target 断枝时只有 `kind=urgent` 的合并段参与准入，普通合并段等待断枝恢复。仲裁者按项目级容量与预约放行，被放行的段启动检查并改为 `checking`，未被放行的段保持 `accepted` 并记录资源阻塞。接收合并段之后单独执行这一步；恢复 target、接受合并段和取消合并段之后不执行。单独执行时只使用已记录的 target 状态与容量快照，不执行第 1、2、7 步；外部改动、分支变化或断枝在 tick 观察到之前，合并段可能先启动一次检查；断枝打开后，已在检查的普通合并段仍继续检查与落地。
 9. 各步的写入分别在事务中提交，追加事件并刷新观测快照。
@@ -1140,16 +1144,28 @@ fits(segment) = 对每个需要的 pool，demand <= available
 
 ### 落地
 
-前置条件：合并段为 `passed`，所有 id 更小且未作废的合并段都已 `landed`，target head 等于合并段 base。落地推送与记录在同一个 actor 任务里执行：
+前置条件：合并段为 `passed`，所有 id 更小且未作废的合并段都已 `landed`，target head 等于合并段 base。落地分认领、推送、记录三步，全程持有该 target 的工作锁：
 
-1. 在推送之前写入或沿用 `actions` 意图，类型 `land`，目标 `sha=合并段 head`，并把 `result` 里的 `unknown_at` 写为本次尝试的开始时间，UTC，取注入的时钟。旧版本留下的意图没有 `unknown_at` 时用 `created` 代替。
-2. 在 30 秒推送时限内调用 `UpdateRef`：`PATCH /repos/{owner}/{repo}/git/refs/heads/{target}`，`sha` 为合并段 head，`force=false`。最后一次尝试结果未知时，`UpdateRef` 在剩余时间内读一次分支 head，等于推送的 `sha` 时返回成功。
-3. 推送结果按下表写入。只有 `*github.Error` 且 `MayHaveSucceeded` 为假才算确定失败；裸的上下文错误和其他错误都按未知处理。确定失败都以此前没有结果未知的尝试为前提；此前有结果未知的尝试时，把 `unknown_at` 恢复为上一次结果未知的尝试开始时间，意图保持 pending。冲突不阻止以后的落地：下一轮先核实 target head，已被推进的按外部改动处理，回到 `base` 的重新推送。
+1. 认领（claim）。一次 actor 提交。先取得 GitHub 客户端，客户端缺失时返回错误且不写意图。在同一个事务里重新检查全部条件：target 行存在、没有失效、没有暂停；第一个未落地段为 `passed`；target head 等于该段 `base`（`target_head` 为空时用 `last_landed_head`）；没有更早的未落地段阻塞；该段不在本轮看到分支已变的段集合中。`tickState` 的其他字段不作为判断依据。任一条件不满足时不写数据，返回无错误，落地阶段结束。条件满足时写入或沿用 pending 的 `land` 意图：没有 pending 意图时新写一个，`unknown_at` 取事务内的时间，`PrevUnknownAt` 为空；已有 pending 意图时沿用，`unknown_at` 改为事务内的时间，改之前的 `unknown_at` 作为 `PrevUnknownAt` 交给记录步骤，旧意图没有 `unknown_at` 时用 `created` 代替。`Base` 与 `Head` 取自事务里读到的合并段。一轮 tick 最多认领一次。
+2. 推送（push）。在 actor 之外，用 tick 的上下文派生 30 秒时限，调用一次 `UpdateRef`：`PATCH /repos/{owner}/{repo}/git/refs/heads/{target}`，`sha` 为合并段 head，`force=false`。时限从认领提交之后开始算。最后一次尝试结果未知时，`UpdateRef` 在剩余时间内读一次分支 head，等于推送的 `sha` 时返回成功。停机时服务上下文先取消，推送立即中断，得到裸的上下文错误，按结果未知处理。认领与推送之间不持有数据库连接、仲裁者的锁与 `scheduleMu`。
+3. 记录（record）。另一次 actor 提交，使用不可取消的上下文，停机或调用方离开时已经得到的结果也写入。除结果未知外，先在事务里重新读取意图与合并段；意图不是 pending，或合并段不是未结束的 `passed` 时，不写数据并返回错误。推送结果按下表写入；只有 `*github.Error` 且 `MayHaveSucceeded` 为假才算确定失败，裸的上下文错误和其他错误都按未知处理。确定失败都以此前没有结果未知的尝试为前提；此前有结果未知的尝试时，把 `unknown_at` 恢复为 `PrevUnknownAt`，意图保持 pending。冲突不阻止以后的落地：下一轮先核实 target head，已被推进的按外部改动处理，回到 `base` 的重新推送。记录的提交失败时返回错误，意图保持 pending，`unknown_at` 是本次认领的时间，下一轮 tick 按结果未定的落地核实。成功写入之后释放资源预约并唤醒动作执行器。
+
+   取消、暂停、取消后续段、恢复、重试、接受、普通提交与 urgent 提交和落地的先后关系：
+
+   | 操作提交的时刻 | 结果 |
+   |---|---|
+   | 认领之前 | 操作生效；认领发现条件不满足，不推送 |
+   | 认领之后、记录之前 | 取消该段，或用 urgent 提交作废该段，立即返回 409，带 `landing_segment_id`；暂停立即生效，应答带 `landing_segment_id`；取消后面的段、恢复、重试、接受与普通提交照常生效 |
+   | 记录之后 | 已落地则取消返回 `segment already landed`；推送确定失败则照常作废 |
+
+   外部推送与落地同时发生时，`force=false` 使 GitHub 拒绝非快进更新，服务不覆盖外部提交。
+
+   推送结果按下表写入：
 
    | 结果 | 写入 | tick 的返回 |
    |---|---|---|
    | 成功 | 在事务里把合并段改为 `landed`，写 `ended`，更新 `last_landed_head`；队列为空时 `next_base` 等于 `last_landed_head`，否则保持最后一个未作废合并段的 head；追加事件，关闭 check request、删除合并段分支，写 `actions` 结果 | 无错误 |
-   | 结果未知 | 意图保持 pending，写一条 WARN | 无错误 |
+   | 结果未知 | 不提交，意图保持 pending，写一条 WARN | 无错误 |
    | 冲突，读到的 head 既不是 base 也不是合并段 head | `failed`，`error_kind=conflict`，记录 `conflict_head` | 无错误 |
    | 冲突，读到的 head 等于 base 或没有读到 | `failed`，`error_kind=github-error` | 无错误，写 WARN |
    | 分支保护、凭据、不存在 | `failed`，`error_kind` 依次为 `branch-protected`、`auth-error`、`not-found`；此前有结果未知的尝试时意图保持 pending | 依次返回 `branch-protected`、`auth-error`、`not-found` 问题；此前有结果未知的尝试时无错误 |
@@ -1157,7 +1173,7 @@ fits(segment) = 对每个需要的 pool，demand <= available
    | 其他小于 500 的应答 | `failed`，`error_kind=github-error` | 无错误，写 WARN |
    | 没有发出 | `failed`，`error_kind=not-sent` | 无错误，写 WARN |
 
-4. 推送失败后不唤醒动作执行器，由下一个 tick 重试。落地结果未定时，取消和 urgent 提交都不得作废该合并段；tick 按“一个 tick”一节的规则核实 target head。target 分支不存在导致作废时，作废事务同时把该意图记为 `failed`、`error_kind=segment-ended`。
+推送失败后不唤醒动作执行器，由下一个 tick 重试。落地结果未定时，取消和 urgent 提交都不得作废该合并段；tick 按“一个 tick”一节的规则核实 target head。target 分支不存在导致作废时，作废事务同时把该意图记为 `failed`、`error_kind=segment-ended`。
 
 `land` 意图只由 tick 处理；动作执行器列出待办动作时不返回 `land`，启动时仍按全部 pending 动作执行一次 tick，未完成的落地由该 tick 核实。
 
@@ -1249,11 +1265,11 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 
 ## 并发与事务边界
 
-每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。actor 的任务包含数据库事务与内存操作，唯一的例外是落地推送：它暂时仍在 actor 任务里调用 `UpdateRef`。轮询在 actor 之外访问 GitHub，写入时在事务里重新检查所依赖的行，行已变化则放弃该项。每个 target 有一把工作锁，tick 与落地全程持有；提交、取消、暂停、恢复、重试、接受、动作执行器与 target 登记不拿这把锁，actor 的任务里也不取工作锁。调用方在消息排队时放弃请求，actor 撤回该消息，请求返回上下文错误，操作不执行，空出的邮箱位置立即可用；消息已开始执行时，请求等待操作结束并返回实际结果。`train.sync` 是例外：到期或断开时立即应答，正在等锁或登记的一轮不再执行，已经开始的 tick 继续执行并可能已经写入部分结果，调用方用 `train.status` 确认。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。`train.status`、`train.events` 与 `train.report` 使用只读 SQLite 事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。`train.status` 在已登记且有效的 target 调用时，在一个只读事务里读取 target 行、未落地合并段与运行期数据；`train.report` 在一个只读事务里读取 target 行与报告所需的合并段、运行、检查与事件记录；`train.events` 直接读 SQLite，每页在一个只读事务里读取游标边界与事件，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。`train.event` 订阅的 `Latest` 与 `Read` 各在一个只读 SQLite 事务里读取，不把读取投递给 actor，不获取写锁、不调用 GitHub、不写表；订阅经 `Open` 绑定 target actor，`Changed` 返回 actor 的广播唤醒通道，多个订阅共享该通道，不设逐订阅队列或 goroutine；事件提交后 actor 调用 `wakeEvents`，target 失效退场与 actor 停止也关闭唤醒信号；来源不加轮询定时器，speed 默认 30 秒心跳时读取一次。target 的登记、恢复与有效性校验在 actor 之外读取 GitHub，写入由 target actor 在一个事务里重新判定后提交。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段；提交的远端读取与线性校验在 actor 之外执行，接收时由 target actor 在一个写事务里重新判定并接收，下一基点的读取、比较与更新在同一个事务里完成。
+每个 target 一个 actor，actor 持有该 target 的邮箱与 watcher 集合，状态保存在 SQLite。actor 的任务包含数据库事务与内存操作。轮询在 actor 之外访问 GitHub，写入时在事务里重新检查所依赖的行，行已变化则放弃该项。落地分认领、推送、记录三步：认领与记录各是 actor 的一次提交，推送在 actor 之外调用 `UpdateRef`，两次提交之间不持有数据库连接、仲裁者的锁与 `scheduleMu`。每个 target 有一把工作锁，tick 与落地全程持有；提交、取消、暂停、恢复、重试、接受、动作执行器与 target 登记不拿这把锁，actor 的任务里也不取工作锁。调用方在消息排队时放弃请求，actor 撤回该消息，请求返回上下文错误，操作不执行，空出的邮箱位置立即可用；消息已开始执行时，请求等待操作结束并返回实际结果。`train.sync` 是例外：到期或断开时立即应答，正在等锁或登记的一轮不再执行，已经开始的 tick 继续执行并可能已经写入部分结果，调用方用 `train.status` 确认。读 operation 直接读取数据库，不把读取投递给 actor：`train.status`、`train.events`、`train.report` 与 `train.config` 读取持久化数据。`train.status`、`train.events` 与 `train.report` 使用只读 SQLite 事务，事务以 `BEGIN DEFERRED` 开启，不获取写锁，其他连接持有写锁时仍能返回。`train.status` 在已登记且有效的 target 调用时，在一个只读事务里读取 target 行、未落地合并段与运行期数据；`train.report` 在一个只读事务里读取 target 行与报告所需的合并段、运行、检查与事件记录；`train.events` 直接读 SQLite，每页在一个只读事务里读取游标边界与事件，并经 target actor 取得事件唤醒信号；`train.config` 读取配置与已登记 target。`train.event` 订阅的 `Latest` 与 `Read` 各在一个只读 SQLite 事务里读取，不把读取投递给 actor，不获取写锁、不调用 GitHub、不写表；订阅经 `Open` 绑定 target actor，`Changed` 返回 actor 的广播唤醒通道，多个订阅共享该通道，不设逐订阅队列或 goroutine；事件提交后 actor 调用 `wakeEvents`，target 失效退场与 actor 停止也关闭唤醒信号；来源不加轮询定时器，speed 默认 30 秒心跳时读取一次。target 的登记、恢复与有效性校验在 actor 之外读取 GitHub，写入由 target actor 在一个事务里重新判定后提交。资源仲裁者的容量数据与每个合并段的资源阻塞在事务结束后读取，`train.status` 不会在持有数据库连接时等待仲裁者的锁。会话在 actor 之外构建合并段；提交的远端读取与线性校验在 actor 之外执行，接收时由 target actor 在一个写事务里重新判定并接收，下一基点的读取、比较与更新在同一个事务里完成。
 
 同一个 `train.status` 应答的未落地合并段、`next_base`、`broken`、`paused` 与 `cursor` 来自同一事务快照，`next_base` 与列出的最后一个未落地合并段的 `head` 一致；队列为空时是 `last_landed_head`，通常等于 `target_head`。应答可能反映 tick 尚未全部提交时的状态，例如 `observed_at` 已更新时，某个合并段仍处于上一轮 tick 的状态，但单个应答内部一致。`train.submit`、`train.cancel`、`train.retry`、`train.accept`、`train.pause` 与 `train.resume` 都在事务提交后才返回，之后发起的 `train.status` 一定能看到结果。
 
-状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。pending 的 `land` 意图表示推送可能已经发出；它存在时该合并段视为落地结果未定，取消与 urgent 提交不把它作废；作废合并段时在同一个事务里结束它的 `land` 意图。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
+状态更新与事件追加在同一个 SQLite 事务里提交。外部动作在事务之外执行：先提交 `actions` 意图，再执行开 pull request、更新 ref 或清理，最后在另一个事务里写结果。这个顺序保证崩溃恢复能看到未完成的动作。pending 的 `land` 意图表示推送正在进行，或者已经发出而结果未知；它存在时该合并段视为落地结果未定，取消与 urgent 提交不把它作废；作废合并段时在同一个事务里结束它的 `land` 意图。合并段分支的创建与推送由会话完成，不在服务的动作清单里。
 
 服务对项目 git 只做读取、校验与 ref 更新，不改变工作树。会话构建合并段时使用自己的 worktree，路径带合并段标识，不会互相覆盖。不同 target 的 actor 并行，检查启动经项目级资源仲裁者串行准入，其他状态转换由各自 actor 串行处理；它们共享同一个 SQLite 连接池，写事务由 SQLite 串行化；读操作中 `train.status`、`train.report` 与 `train.events` 的只读事务不获取写锁。保留期清理由项目级维护循环在同一数据库上分批执行。run 跟踪循环在 actor 之外访问 GitHub，不取工作锁，写入经 actor 提交一次，在事务里重新检查它依赖的行；它的到期表只放在内存里。http listener 的 drain timeout 必须大于 `train.events` 的 30 秒长轮询上限与 speed 对 `train.event` 订阅的 5 秒排空时限，否则停机时会截断正在等待事件的请求。HTTP `train.watch` 的 watcher 集合挂在 target actor 上；`train.event` 订阅不新增配置项，共享 actor 唤醒通道。多个项目由多个进程隔离，进程之间不共享任何可变状态。
 
@@ -1263,6 +1279,6 @@ HTTP 绑定与 MCP 重放共享同一组 operation 声明，但错误来源不�
 |---|---|---|
 | 合并段队列与线性校验 | 已实现 | `internal/train/submit.go` `Submit`、`internal/train/store.go` `openSegments`、`internal/train/git.go` `validateLinear`、`internal/train/migrations.go` `migrationsResource` |
 | 检查集成与失败动作 | 已实现 | `internal/train/checks.go` `evaluateSegmentChecks`、`internal/train/evidence.go` `buildSegmentFailure`、`internal/train/failure_timeout.go` `stageFailureTimeout`、`internal/train/service_failure_actions.go` `Retry`、`internal/train/service_failure_actions.go` `Accept`、`internal/github/read_checks.go` `CheckRuns`、`internal/github/write_checks.go` `EnsureCheckRequest` |
-| 落地与断枝 | 已实现 | `internal/train/landing.go` `stageLanding`、`internal/train/landing.go` `completeLanding`、`internal/train/breakage.go` `stageBreakage`、`internal/train/breakage.go` `applyBreakageFailure`、`internal/train/breakage.go` `applyBreakagePassed` |
+| 落地与断枝 | 已实现 | `internal/train/landing.go` `stageLanding`、`internal/train/landing.go` `claimLanding`、`internal/train/landing.go` `recordLanding`、`internal/train/breakage.go` `stageBreakage`、`internal/train/breakage.go` `applyBreakageFailure`、`internal/train/breakage.go` `applyBreakagePassed` |
 | `train.event` 事件类型与来源 | 已实现 | `internal/train/mcp_event.go` `trainEventType`、`internal/train/mcp_event.go` `trainEventPayload`、`internal/train/mcp_event_source.go` `trainEventSource`、`internal/train/mcp_event_source.go` `trainEventStream`、`internal/train/module.go` `Module` |
 | HTTP `train.watch` 事件流 | 已实现 | `internal/train/watch.go` `newWatchHandler`、`internal/train/watch.go` `writeWatchStream`、`internal/train/actor.go` `subscribeWatch`、`internal/train/watch_test.go` `TestWatchSSEHeadersReadyAndBaseline` |

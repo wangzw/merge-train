@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -621,9 +621,60 @@ func TestPeriodicTickSkipsTargetWithRunningTick(t *testing.T) {
 	waitTickNowDone(t, tickDone)
 }
 
+type actorNetworkCollector struct {
+	mu         sync.Mutex
+	calls      map[string]int
+	violations []string
+}
+
+func newActorNetworkCollector() *actorNetworkCollector {
+	return &actorNetworkCollector{calls: make(map[string]int)}
+}
+
+func (c *actorNetworkCollector) add(method, violation string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.calls[method]++
+	if violation != "" {
+		c.violations = append(c.violations, violation)
+	}
+	c.mu.Unlock()
+}
+
+func (c *actorNetworkCollector) snapshot() (map[string]int, []string) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	calls := make(map[string]int, len(c.calls))
+	for name, count := range c.calls {
+		calls[name] = count
+	}
+	return calls, append([]string(nil), c.violations...)
+}
+
+func (c *actorNetworkCollector) requireAllMethods(t *testing.T) {
+	t.Helper()
+	calls, violations := c.snapshot()
+	for _, violation := range violations {
+		t.Errorf("GitHub call on actor goroutine: %s", violation)
+	}
+	clientType := reflect.TypeOf((*github.Client)(nil)).Elem()
+	for i := 0; i < clientType.NumMethod(); i++ {
+		name := clientType.Method(i).Name
+		if calls[name] == 0 {
+			t.Errorf("GitHub method %s was not called; calls = %v", name, calls)
+		}
+	}
+}
+
 type actorNetworkClient struct {
-	next github.Client
-	svc  *Service
+	next      github.Client
+	svc       *Service
+	collector *actorNetworkCollector
 
 	mu         sync.Mutex
 	calls      []string
@@ -636,12 +687,15 @@ func (c *actorNetworkClient) record(method string) {
 	c.mu.Lock()
 	c.calls = append(c.calls, method)
 	c.mu.Unlock()
+	violation := ""
 	goid := currentGoroutineID()
 	if target, ok := c.svc.actorGoroutines()[goid]; ok {
+		violation = method + " on actor " + target
 		c.mu.Lock()
-		c.violations = append(c.violations, method+" on actor "+target)
+		c.violations = append(c.violations, violation)
 		c.mu.Unlock()
 	}
+	c.collector.add(method, violation)
 }
 
 func (c *actorNetworkClient) snapshot() ([]string, []string) {
@@ -740,13 +794,19 @@ func (c *actorNetworkClient) CancelRun(ctx context.Context, runID int64) error {
 	return c.next.CancelRun(ctx, runID)
 }
 
-func installActorNetworkClient(env *landingTestEnv) *actorNetworkClient {
-	wrapper := &actorNetworkClient{next: env.gh, svc: env.svc}
+func installActorNetworkClient(env *landingTestEnv, collector *actorNetworkCollector) *actorNetworkClient {
+	wrapper := &actorNetworkClient{next: env.gh, svc: env.svc, collector: collector}
 	env.svc.githubClient = wrapper
 	return wrapper
 }
 
-func requireOnlyUpdateRefViolations(t *testing.T, wrapper *actorNetworkClient, requiredCalls ...string) {
+func installActorNetworkWrapper(svc *Service, next github.Client, collector *actorNetworkCollector) *actorNetworkClient {
+	wrapper := &actorNetworkClient{next: next, svc: svc, collector: collector}
+	svc.githubClient = wrapper
+	return wrapper
+}
+
+func requireNoActorNetworkViolations(t *testing.T, wrapper *actorNetworkClient, requiredCalls ...string) {
 	t.Helper()
 	calls, violations := wrapper.snapshot()
 	seen := make(map[string]bool, len(calls))
@@ -759,18 +819,61 @@ func requireOnlyUpdateRefViolations(t *testing.T, wrapper *actorNetworkClient, r
 		}
 	}
 	for _, violation := range violations {
-		if strings.HasPrefix(violation, "UpdateRef ") {
-			continue
-		}
 		t.Errorf("GitHub call on actor goroutine: %s", violation)
 	}
 }
 
-// TestTickGitHubCallsOffActorGoroutineExceptUpdateRef checks tick reads, failure logs, ancestry, breakage and landing keep GitHub calls off actor goroutines except the landing push.
-func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
+func newActorNetworkFullEnv(t *testing.T, configure func(*Config, *fakeGitHub), repoRoot string) *landingTestEnv {
+	t.Helper()
+	cfg := supportTestConfig()
+	baseGH := newFakeGitHub()
+	if configure != nil {
+		configure(&cfg, baseGH)
+	}
+	gh := &landingFakeGitHub{fakeGitHub: baseGH}
+	clk := newTestClock(supportTestTime)
+	if repoRoot == "" {
+		repoRoot = t.TempDir()
+	}
+	db := newWALStoreTestDB(t)
+	svc, err := New(Options{
+		Config:   cfg,
+		RepoRoot: repoRoot,
+		DB:       db,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Clock:    clk,
+		GitHub:   gh,
+	})
+	if err != nil {
+		t.Fatalf("creating full WAL test service: %v", err)
+	}
+	hook := &postCommitHooks{arb: svc.arb, act: svc.act}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancel()
+		_ = svc.Stop(ctx)
+	})
+	return &landingTestEnv{
+		svc:  svc,
+		db:   db,
+		st:   svc.store,
+		gh:   gh,
+		clk:  clk,
+		cfg:  cfg,
+		repo: svc.repoKey(),
+		now:  supportTestTime,
+		arb:  svc.arb,
+		act:  svc.act,
+		hook: hook,
+	}
+}
+
+// TestGitHubCallsOffActorGoroutine checks every GitHub client call stays off actor goroutines and that the wrapper covers the whole client interface.
+func TestGitHubCallsOffActorGoroutine(t *testing.T) {
+	collector := newActorNetworkCollector()
 	t.Run("check polling failure log and breakage", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
-		wrapper := installActorNetworkClient(env)
+		wrapper := installActorNetworkClient(env, collector)
 		env.svc.tickExtension = &pipelineDeps{
 			svc:            env.svc,
 			arb:            env.arb,
@@ -830,12 +933,12 @@ func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
 		if target := env.loadTarget(t, "main"); target.BrokenAt == nil {
 			t.Fatalf("target after failing head checks = %+v, want broken", target)
 		}
-		requireOnlyUpdateRefViolations(t, wrapper, "RequiredChecks", "CheckRuns", "CommitStatuses", "WorkflowRuns", "RunJobs", "JobLog")
+		requireNoActorNetworkViolations(t, wrapper, "RequiredChecks", "CheckRuns", "CommitStatuses", "WorkflowRuns", "RunJobs", "JobLog")
 	})
 
 	t.Run("ancestry", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
-		wrapper := installActorNetworkClient(env)
+		wrapper := installActorNetworkClient(env, collector)
 		env.gh.setBranch("main", "external-head")
 		env.gh.setCompareFn(func(base, head string) (github.CommitRelation, error) {
 			return github.CommitDiverged, nil
@@ -854,13 +957,12 @@ func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
 		if got := env.loadSegment(t, seg.ID); got.State != "voided" {
 			t.Fatalf("segment state = %q, want voided", got.State)
 		}
-		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "CompareCommits")
+		requireNoActorNetworkViolations(t, wrapper, "BranchHead", "CompareCommits")
 	})
 
 	t.Run("run follow-up", func(t *testing.T) {
 		env := newCheckLifecycleEnv(t, nil)
-		wrapper := &actorNetworkClient{next: env.gh, svc: env.svc}
-		env.svc.githubClient = wrapper
+		wrapper := installActorNetworkWrapper(env.svc, env.gh, collector)
 		env.seedTarget(nil)
 		seg := env.seedSegment("train/main/audit-followup", "head-audit-followup", "segment", "failed", nil, func(row *segmentRow) {
 			row.AcceptedAt = supportTestTime.Add(-20 * time.Minute)
@@ -911,7 +1013,7 @@ func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
 
 	t.Run("landing", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
-		wrapper := installActorNetworkClient(env)
+		wrapper := installActorNetworkClient(env, collector)
 		env.gh.setBranch("main", "base-land")
 		env.seedTarget(t, "main", "base-land", nil)
 		seg := env.seedSegment(t, "main", "train/main/audit-land", "base-land", "land-head", "passed", "segment", nil, env.now)
@@ -927,8 +1029,176 @@ func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
 		if len(attempts) != 1 || attempts[0].Branch != "main" || attempts[0].SHA != "land-head" {
 			t.Fatalf("UpdateRef attempts = %+v, want main->land-head", attempts)
 		}
-		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "UpdateRef")
+		requireNoActorNetworkViolations(t, wrapper, "BranchHead", "UpdateRef")
 		env.waitIdle(t)
-		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "UpdateRef")
+		requireNoActorNetworkViolations(t, wrapper, "BranchHead", "UpdateRef")
 	})
+
+	t.Run("submit", func(t *testing.T) {
+		fixture := newSubmitGitFixture(t)
+		branch := "train/main/audit-submit"
+		head := fixture.CommitBranch(fixture.base, branch, "submit")
+		project := fixture.CloneProject()
+		env := newActorNetworkFullEnv(t, func(_ *Config, gh *fakeGitHub) {
+			gh.setBranch("main", fixture.base)
+			gh.setBranch(branch, head)
+		}, project)
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", fixture.base, nil)
+		resp, err := env.svc.Submit(context.Background(), SubmitRequest{
+			Target: "main", Branch: branch, Head: head, Base: fixture.base,
+			Tag: "audit-submit", RequestedBy: "ops",
+		})
+		if err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if resp.SegmentID <= 0 || resp.State != "accepted" {
+			t.Errorf("Submit response = %+v, want accepted", resp)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "BranchHead")
+	})
+
+	t.Run("start check", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, nil, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
+		seg := env.seedSegment(t, "main", "train/main/audit-start", "base-0", "head-1", "checking", "segment", nil, env.now)
+		if _, err := env.svc.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
+			Kind: actionKindCreateCheckRequest, Target: "main", SegmentID: seg.ID,
+			Branch: seg.Branch, Base: seg.Base, Head: seg.Head,
+			Title: checkRequestTitle(seg), Body: checkRequestBody(seg),
+		}); err != nil {
+			t.Fatalf("enqueue create_check_request: %v", err)
+		}
+		if err := env.svc.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending start check: %v", err)
+		}
+		if calls := env.gh.ensureCheckRequestCalls(); calls == 0 {
+			t.Errorf("EnsureCheckRequest calls = %d, want at least 1", calls)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "EnsureCheckRequest")
+	})
+
+	t.Run("retry", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, nil, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-2" })
+		seg := env.seedSegment(t, "main", "train/main/audit-retry", "head-1", "head-2", "failed", "segment", nil, env.now)
+		run := runRow{
+			SegmentID: seg.ID, GitHubRunID: 601, RunAttempt: 1,
+			URL: "https://example.test/runs/601", Verdict: "failed", Conclusion: "failure",
+		}
+		supportInsertRun(t, env.db, env.st, &run)
+		runID := run.ID
+		if err := env.st.insertFailure(env.db, seg.ID, failureRow{
+			RunID: &runID, Source: "check_run", CheckName: "unit", AppID: 1,
+			Test: "TestAudit", Job: "unit", Conclusion: "failure",
+			LogURL: "https://example.test/jobs/601", Evidence: `{"check":"unit","source":"check_run"}`,
+		}, `[]`, 0); err != nil {
+			t.Fatalf("inserting failure: %v", err)
+		}
+		if _, err := env.svc.Retry(context.Background(), RetryRequest{ID: seg.ID, RequestedBy: "ops"}); err != nil {
+			t.Fatalf("Retry: %v", err)
+		}
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancelWait()
+		if err := env.svc.act.WaitIdle(waitCtx); err != nil {
+			t.Fatalf("waiting for retry action: %v", err)
+		}
+		if calls := env.gh.rerunCalls(); len(calls) == 0 || calls[0] != 601 {
+			t.Errorf("RerunFailedJobs calls = %v, want 601", calls)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "RerunFailedJobs")
+	})
+
+	t.Run("rerun reconciliation", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, nil, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
+		seg := env.seedSegment(t, "main", "train/main/audit-rerun-reconcile", "base-0", "head-1", "checking", "segment", nil, env.now)
+		env.gh.setWorkflowRuns(github.WorkflowRun{
+			ID: 701, Name: "ci", Event: "pull_request", Status: "in_progress",
+			HeadSHA: seg.Head, RunAttempt: 1, URL: "https://example.test/runs/701",
+		})
+		if _, err := env.svc.act.Enqueue(context.Background(), env.db, env.repo, actionIntent{
+			Kind: actionKindRerunFailedJobs, Target: "main", SegmentID: seg.ID,
+			RunID: 701, PreviousAttempt: 1,
+		}); err != nil {
+			t.Fatalf("enqueue rerun action: %v", err)
+		}
+		if err := env.svc.act.ReconcilePending(context.Background()); err != nil {
+			t.Fatalf("ReconcilePending rerun: %v", err)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "WorkflowRun", "RerunFailedJobs")
+	})
+
+	t.Run("cancel checking segment", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, nil, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
+		pr := 77
+		seg := env.seedSegment(t, "main", "train/main/audit-cancel", "base-0", "head-1", "checking", "segment", &pr, env.now)
+		run := runRow{
+			SegmentID: seg.ID, GitHubRunID: 801, RunAttempt: 1,
+			URL: "https://example.test/runs/801",
+		}
+		supportInsertRun(t, env.db, env.st, &run)
+		if _, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "stop", RequestedBy: "ops"}); err != nil {
+			t.Fatalf("Cancel: %v", err)
+		}
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancelWait()
+		if err := env.svc.act.WaitIdle(waitCtx); err != nil {
+			t.Fatalf("waiting for cancel actions: %v", err)
+		}
+		if calls := env.gh.cancelledRunCalls(); len(calls) == 0 || calls[0] != 801 {
+			t.Errorf("CancelRun calls = %v, want 801", calls)
+		}
+		if closed := env.gh.closedCheckRequests(); len(closed) == 0 || closed[0] != 77 {
+			t.Errorf("CloseCheckRequest calls = %v, want 77", closed)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "CloseCheckRequest", "CancelRun")
+	})
+
+	t.Run("landing cleanup", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, nil, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.gh.setBranch("main", "base-0")
+		env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
+		pr := 88
+		seg := env.seedSegment(t, "main", "train/main/audit-cleanup", "base-0", "head-1", "passed", "segment", &pr, env.now)
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow landing cleanup: %v", err)
+		}
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), testHangTimeout)
+		defer cancelWait()
+		if err := env.svc.act.WaitIdle(waitCtx); err != nil {
+			t.Fatalf("waiting for landing cleanup actions: %v", err)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "landed" {
+			t.Errorf("segment state = %q, want landed", got.State)
+		}
+		if closed := env.gh.closedCheckRequests(); len(closed) == 0 || closed[0] != 88 {
+			t.Errorf("CloseCheckRequest calls = %v, want 88", closed)
+		}
+		if deleted := env.gh.deletedBranchCalls(); len(deleted) == 0 || deleted[0] != seg.Branch {
+			t.Errorf("DeleteBranch calls = %v, want %s", deleted, seg.Branch)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "UpdateRef", "CloseCheckRequest", "DeleteBranch")
+	})
+
+	t.Run("capacity refresh", func(t *testing.T) {
+		env := newActorNetworkFullEnv(t, func(cfg *Config, _ *fakeGitHub) {
+			cfg.SelfHostedLabels = []string{"self-hosted"}
+		}, "")
+		wrapper := installActorNetworkClient(env, collector)
+		env.seedTarget(t, "main", "base-0", nil)
+		poller := newCapacityPoller(env.svc, env.svc.arb)
+		if err := poller.refreshOnce(context.Background()); err != nil {
+			t.Fatalf("capacity refresh: %v", err)
+		}
+		requireNoActorNetworkViolations(t, wrapper, "Runners", "InProgressJobs")
+	})
+
+	collector.requireAllMethods(t)
 }

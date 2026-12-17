@@ -129,6 +129,14 @@ systemd 托管的服务因配置错误退出后，不得被反复重启。
 - **状态**：已实现
 - **端到端测试**：`internal/testkit/suites/l2/given_up_actions_test.go` `TestAbandonedCancelStillVoidsSegmentWithoutCancellationLog`、`internal/train/given_up_actions_test.go` `TestActorAbandonedQueuedCancelDoesNotVoid`
 
+### REQ-operations-014
+
+GitHub 或 git 变慢时，取消、暂停、恢复、重试与接受必须及时生效。
+
+- **验收**：GitHub 请求延迟或配额用完期间，这些操作不等待 tick、提交与落地的网络操作；取消落地结果未知的合并段时，立即得到没有执行的答复。
+- **状态**：已实现
+- **端到端测试**：`internal/testkit/suites/l2/caller_actions_test.go` `TestCallerActionsWhileGitHubIsSlow`
+
 ## 数据需求
 
 项目数据包括合并段、检查结果、失败证据、事件、配置与运行日志。这些数据保存在项目目录内，不含 GitHub 凭据。临时 target 的记录在分支删除后保留，但不再参与调度。

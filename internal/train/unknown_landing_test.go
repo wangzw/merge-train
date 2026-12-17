@@ -401,6 +401,17 @@ func TestRecordPushResultDeterminateFailuresAndRetries(t *testing.T) {
 	})
 }
 
+func waitLandingWorkIdle(t *testing.T, actor *targetActor) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testHangTimeout)
+	defer cancel()
+	unlock, err := actor.lockWork(ctx)
+	if err != nil {
+		t.Fatalf("waiting for landing work lock: %v", err)
+	}
+	unlock()
+}
+
 func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 	t.Run("push timeout keeps intent pending", func(t *testing.T) {
 		env := newLandingTestEnv(t, nil)
@@ -460,9 +471,7 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("TickNow error = %v, want context.Canceled", err)
 		}
-		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
-			t.Fatalf("waiting for actor idle: %v", err)
-		}
+		waitLandingWorkIdle(t, actor)
 		callCtxMu.Lock()
 		gotCallCtxErr := callCtxErr
 		callCtxMu.Unlock()
@@ -501,9 +510,7 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("TickNow error = %v, want context.Canceled", err)
 		}
-		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
-			t.Fatalf("waiting for actor idle: %v", err)
-		}
+		waitLandingWorkIdle(t, actor)
 		callCtxMu.Lock()
 		gotCallCtxErr := callCtxErr
 		callCtxMu.Unlock()
@@ -547,9 +554,7 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("TickNow error = %v, want context.Canceled", err)
 		}
-		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
-			t.Fatalf("waiting for actor idle: %v", err)
-		}
+		waitLandingWorkIdle(t, actor)
 		callCtxMu.Lock()
 		gotCallCtxErr := callCtxErr
 		callCtxMu.Unlock()
@@ -596,9 +601,7 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("TickNow error = %v, want context.Canceled", err)
 		}
-		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
-			t.Fatalf("waiting for actor idle: %v", err)
-		}
+		waitLandingWorkIdle(t, actor)
 		callCtxMu.Lock()
 		gotCallCtxErr := callCtxErr
 		callCtxMu.Unlock()
@@ -1907,7 +1910,6 @@ func TestUnknownLandingCancelQueuedDuringPushReturns409(t *testing.T) {
 	env.gh.setBranch("main", "base-0")
 	env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
 	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-	actor := env.actor(t, "main")
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -1939,15 +1941,13 @@ func TestUnknownLandingCancelQueuedDuringPushReturns409(t *testing.T) {
 		resp, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "stop", RequestedBy: "tester"})
 		cancelDone <- cancelResult{resp: resp, err: err}
 	}()
-	waitForActorPending(t, actor, 2)
-	releasePush()
-
 	var result cancelResult
 	select {
 	case result = <-cancelDone:
 	case <-time.After(testHangTimeout):
-		t.Fatal("timed out waiting for queued Cancel")
+		t.Fatal("timed out waiting for Cancel")
 	}
+	releasePush()
 	requireLandingUnknownProblem(t, result.err, seg.ID)
 	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
 		t.Fatalf("segment after refused cancel = state %q ended %v, want passed", got.State, got.Ended)
@@ -1992,7 +1992,6 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 	env.gh.setBranch("main", "base-0")
 	env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
 	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-	actor := env.actor(t, "main")
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -2052,15 +2051,13 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 		resp, err := env.svc.Cancel(context.Background(), CancelRequest{ID: seg.ID, Reason: "stop", RequestedBy: "tester"})
 		cancelDone <- cancelResult{resp: resp, err: err}
 	}()
-	waitForActorPending(t, actor, 2)
-	releasePush()
-
 	var result cancelResult
 	select {
 	case result = <-cancelDone:
 	case <-time.After(testHangTimeout):
-		t.Fatal("timed out waiting for queued Cancel")
+		t.Fatal("timed out waiting for Cancel")
 	}
+	releasePush()
 	requireLandingUnknownProblem(t, result.err, seg.ID)
 	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
 		t.Fatalf("segment after refused cancel = state %q ended %v, want passed", got.State, got.Ended)
