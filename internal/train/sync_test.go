@@ -3,6 +3,7 @@ package train
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"testing"
@@ -214,6 +215,133 @@ func TestSyncTimeoutReturns504AndKeepsState(t *testing.T) {
 	}
 	if resp.Cursor != 0 || !resp.ObservedAt.Equal(env.now.Add(30*time.Second)) {
 		t.Errorf("Sync after timeout = %+v, want cursor 0 observed_at %v", resp, env.now.Add(30*time.Second))
+	}
+}
+
+// TestSyncResultWinsOverTimeout checks a ready successful result is returned even when the work timeout is also ready.
+func TestSyncResultWinsOverTimeout(t *testing.T) {
+	s := &Service{}
+	for i := 0; i < 64; i++ {
+		workCtx, cancel := context.WithCancelCause(context.Background())
+		cancel(errSyncTimeout)
+		done := make(chan syncWorkResult, 1)
+		want := SyncResponse{Cursor: int64(i + 1), ObservedAt: supportTestTime}
+		done <- syncWorkResult{response: want}
+		resp, err := s.awaitSyncResult(context.Background(), workCtx, done, cancel)
+		if err != nil {
+			t.Fatalf("awaitSyncResult() error = %v; want successful result", err)
+		}
+		if resp.Cursor != want.Cursor || !resp.ObservedAt.Equal(want.ObservedAt) {
+			t.Fatalf("awaitSyncResult() response = %+v; want %+v", resp, want)
+		}
+	}
+}
+
+// TestSyncTimeoutCauseWithRealError checks a definite result error is returned even after the work context timed out.
+func TestSyncTimeoutCauseWithRealError(t *testing.T) {
+	s := &Service{}
+	realErr := &problem.Error{Status: http.StatusBadGateway, Title: "Bad Gateway", Detail: "github failure"}
+	workCtx, cancel := context.WithCancelCause(context.Background())
+	cancel(errSyncTimeout)
+	done := make(chan syncWorkResult, 1)
+	done <- syncWorkResult{err: realErr}
+	_, err := s.awaitSyncResult(context.Background(), workCtx, done, cancel)
+	if err != realErr {
+		t.Fatalf("awaitSyncResult() error = %v; want real error %v", err, realErr)
+	}
+
+	t.Run("cause cancellation maps to timeout", func(t *testing.T) {
+		workCtx, cancel := context.WithCancelCause(context.Background())
+		cancel(errSyncTimeout)
+		_, err := s.finishSyncWork(workCtx, syncWorkResult{err: fmt.Errorf("tick waiting: %w", context.Canceled)})
+		if err == nil {
+			t.Fatal("finishSyncWork() error = nil; want timeout")
+		}
+		code, status, _ := problemCode(t, err)
+		if code != problem.ProblemTypePrefix+"timeout" || status != http.StatusGatewayTimeout {
+			t.Fatalf("finishSyncWork() problem = %s/%d; want timeout/504", code, status)
+		}
+	})
+
+	t.Run("deadline error maps to timeout", func(t *testing.T) {
+		_, err := s.finishSyncWork(context.Background(), syncWorkResult{err: errSyncDeadline})
+		if err == nil {
+			t.Fatal("finishSyncWork() error = nil; want timeout")
+		}
+		code, status, _ := problemCode(t, err)
+		if code != problem.ProblemTypePrefix+"timeout" || status != http.StatusGatewayTimeout {
+			t.Fatalf("finishSyncWork() problem = %s/%d; want timeout/504", code, status)
+		}
+	})
+}
+
+type syncDeadlineOrderClock struct {
+	mu    sync.Mutex
+	now   time.Time
+	calls []string
+}
+
+func (c *syncDeadlineOrderClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "now")
+	return c.now
+}
+
+func (c *syncDeadlineOrderClock) After(time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, "after")
+	return make(chan time.Time, 1)
+}
+
+func (c *syncDeadlineOrderClock) snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.calls...)
+}
+
+// TestSyncSamplesDeadlineBeforeTimer checks the deadline is computed before the timeout timer is created.
+func TestSyncSamplesDeadlineBeforeTimer(t *testing.T) {
+	env := newActorTestEnv(t, func(_ *Config, gh *fakeGitHub) {
+		gh.setBranch("main", "head-0")
+	})
+	env.defaultActor(t)
+	order := &syncDeadlineOrderClock{now: env.now}
+	env.svc.clock = order
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var (
+		enterOnce   sync.Once
+		releaseOnce sync.Once
+	)
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+	env.gh.setBranchHook(func(ctx context.Context, branch string) (string, error, bool) {
+		if branch != "main" {
+			return "", nil, false
+		}
+		enterOnce.Do(func() { close(entered) })
+		select {
+		case <-release:
+			return "head-0", nil, true
+		case <-ctx.Done():
+			return "", ctx.Err(), true
+		}
+	})
+	results := make(chan syncTestCallResult, 1)
+	go func() {
+		resp, err := env.svc.Sync(context.Background(), SyncRequest{Target: "main"})
+		results <- syncTestCallResult{resp: resp, err: err}
+	}()
+	syncTestWaitSignal(t, entered, "tick BranchHead")
+	calls := order.snapshot()
+	if len(calls) < 2 || calls[0] != "now" || calls[1] != "after" {
+		t.Fatalf("clock calls before tick read = %v; want deadline Now before timer After", calls)
+	}
+	unblock()
+	if result := syncTestWaitResult(t, results); result.err != nil {
+		t.Fatalf("Sync: %v", result.err)
 	}
 }
 

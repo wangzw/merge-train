@@ -2348,7 +2348,7 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 		row.NextBase = "head-1"
 	})
 	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
-	actor := env.actor(t, "main")
+	env.actor(t, "main")
 	actionID := landingEnqueueLandAction(t, env, seg)
 
 	var hookMu sync.Mutex
@@ -2392,7 +2392,14 @@ func TestLandHandlerSerializesWithTick(t *testing.T) {
 	go func() {
 		secondDone <- env.svc.TickNow(context.Background(), "main")
 	}()
-	waitForActorPending(t, actor, 2)
+	lock := env.svc.workLock("main")
+	deadline := time.Now().Add(testHangTimeout)
+	for lock.waiting() < 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("second tick did not wait for the target work lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	release()
 	for i, done := range []chan error{firstDone, secondDone} {
 		select {

@@ -788,7 +788,7 @@ func stageReconcileExpired(ctx context.Context, s *Service, arb *arbiter, target
 		if err != nil {
 			return false, newStoreProblem(s, "reconciling expired reservations", err)
 		}
-		return found && seg.Ended == nil && seg.State == "checking" && (seg.Target == "" || seg.Target == target), nil
+		return found && seg.Ended == nil && (seg.State == "checking" || seg.State == "accepted") && (seg.Target == "" || seg.Target == target), nil
 	})
 }
 
@@ -829,7 +829,7 @@ func stageSchedule(ctx context.Context, s *Service, arb *arbiter, act *actionExe
 	if err := stageReconcileExpired(ctx, s, arb, target); err != nil {
 		return err
 	}
-	admissions, err := s.collectScheduleAdmissions(ctx, arb, repo, now)
+	admissions, err := s.collectScheduleAdmissions(ctx, arb, repo, s.clockNow())
 	if err != nil {
 		return err
 	}
@@ -862,7 +862,6 @@ func (s *Service) collectScheduleAdmissions(ctx context.Context, arb *arbiter, r
 				continue
 			}
 			if row.Paused || (row.BrokenAt != nil && seg.Kind != "urgent") {
-				arb.Release(row.Target, int(seg.ID))
 				continue
 			}
 			arb.Submit(segmentCandidate{

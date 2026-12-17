@@ -87,13 +87,22 @@ type checkLifecycleEnv struct {
 
 func newCheckLifecycleEnv(t *testing.T, configure func(*Config, *checkLifecycleFakeGitHub)) *checkLifecycleEnv {
 	t.Helper()
+	return newCheckLifecycleEnvWithDB(t, configure, newStoreTestDB(t))
+}
+
+func newCheckLifecycleWALEnv(t *testing.T, configure func(*Config, *checkLifecycleFakeGitHub)) *checkLifecycleEnv {
+	t.Helper()
+	return newCheckLifecycleEnvWithDB(t, configure, newWALStoreTestDB(t))
+}
+
+func newCheckLifecycleEnvWithDB(t *testing.T, configure func(*Config, *checkLifecycleFakeGitHub), db *gorm.DB) *checkLifecycleEnv {
+	t.Helper()
 	cfg := supportTestConfig()
 	gh := newCheckLifecycleFakeGitHub()
 	if configure != nil {
 		configure(&cfg, gh)
 	}
 	clk := newTestClock(supportTestTime)
-	db := newStoreTestDB(t)
 	svc, err := New(Options{
 		Config:   cfg,
 		RepoRoot: t.TempDir(),
@@ -2447,18 +2456,6 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 	case <-ctxA.Done():
 		t.Fatal("timed out waiting for main tick to block")
 	}
-	env.actor.mu.Lock()
-	pendingBefore := env.actor.pending
-	env.actor.mu.Unlock()
-	if pendingBefore != 1 {
-		t.Fatalf("main actor pending = %d before second tick, want 1 running tick", pendingBefore)
-	}
-
-	ctxB, cancelB := context.WithTimeout(context.Background(), testHangTimeout)
-	defer cancelB()
-	resB := make(chan error, 1)
-	go func() { resB <- env.svc.TickNow(ctxB, targetB.Target) }()
-	waitForActorPending(t, env.actor, 2)
 
 	rowB, found, err := env.st.targetByKey(env.db, env.repo, targetB.Target)
 	if err != nil || !found {
@@ -2470,8 +2467,32 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 	if err := env.st.updateTarget(env.db, rowB); err != nil {
 		t.Fatalf("resuming second target: %v", err)
 	}
-	close(release)
 
+	ctxB, cancelB := context.WithTimeout(context.Background(), testHangTimeout)
+	defer cancelB()
+	resB := make(chan error, 1)
+	go func() { resB <- env.svc.TickNow(ctxB, targetB.Target) }()
+	var errB error
+	select {
+	case errB = <-resB:
+		if errB != nil {
+			t.Fatalf("second target tick: %v", errB)
+		}
+	case <-time.After(tickReadWait):
+		t.Fatal("second target tick did not finish while the first target's tick was blocked")
+	}
+	deadline := time.Now().Add(tickReadWait)
+	for env.segment(segA.ID).State != "checking" {
+		if time.Now().After(deadline) {
+			t.Fatalf("first target segment state = %q while its tick is blocked, want checking", env.segment(segA.ID).State)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if calls := env.gh.branchHeadCallCount(mainTarget.Target); calls != 1 {
+		t.Fatalf("main target BranchHead calls while blocked = %d, want 1", calls)
+	}
+
+	close(release)
 	waitResult := func(target string, ch <-chan error) error {
 		select {
 		case err := <-ch:
@@ -2481,8 +2502,7 @@ func TestCrossTargetDispatchConcurrentTicksDoNotDeadlock(t *testing.T) {
 		}
 	}
 	errA := waitResult(mainTarget.Target, resA)
-	errB := waitResult(targetB.Target, resB)
-	if errA != nil || errB != nil {
+	if errA != nil {
 		t.Fatalf("concurrent cross-target ticks failed: main=%v integ/b=%v", errA, errB)
 	}
 
@@ -2685,6 +2705,47 @@ func TestCheckScheduleReconcilesExpiredReservations(t *testing.T) {
 		}
 		if count := env.arbiterReservationCount(); count != 0 {
 			t.Fatalf("arbiter reservations after missing segment = %d; want 0", count)
+		}
+	})
+
+	t.Run("concurrent revert release is not rebuilt and next schedule re-admits", func(t *testing.T) {
+		env := setup(t)
+		seg := env.seedSegment("train/main/revert-release-race", "head-revert-release-race", "segment", "checking", nil, nil)
+		expireHosted(t, env, int(seg.ID))
+		candidates := env.arb.ExpiredCandidates("main")
+		if len(candidates) != 1 || candidates[0].SegmentID != int(seg.ID) {
+			t.Fatalf("ExpiredCandidates() = %+v; want segment %d", candidates, seg.ID)
+		}
+		if err := revertCheckStart(context.Background(), env.svc, env.arb, "main", seg.ID); err != nil {
+			t.Fatalf("revertCheckStart() error = %v", err)
+		}
+		if got := env.segment(seg.ID); got.State != "accepted" {
+			t.Fatalf("segment after revert = %q; want accepted", got.State)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after revert = %d; want 0", count)
+		}
+		reconcileAt := expiredAt.Add(time.Second)
+		env.now = reconcileAt
+		env.clk.Advance(reconcileAt.Sub(env.clk.Now()))
+		if err := env.arb.ReconcileExpired("main", candidates, env.svc.clockNow, func(segmentID int) (bool, error) {
+			row := env.segment(int64(segmentID))
+			return row.Ended == nil && (row.State == "checking" || row.State == "accepted"), nil
+		}); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		if count := env.arbiterReservationCount(); count != 0 {
+			t.Fatalf("arbiter reservations after released candidate reconcile = %d; want 0", count)
+		}
+		if err := env.schedule(); err != nil {
+			t.Fatalf("next stageSchedule() error = %v", err)
+		}
+		env.waitIdle()
+		if reservation, ok := arbiterTestReservation(env.arb, "main", int(seg.ID), arbiterHostedPool); !ok || reservation.Expired {
+			t.Fatalf("reservation after next schedule = %+v ok=%v; want pending unexpired", reservation, ok)
+		}
+		if got := env.segment(seg.ID); got.State != "checking" {
+			t.Fatalf("segment after next schedule = %q; want checking", got.State)
 		}
 	})
 }

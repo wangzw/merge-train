@@ -14,6 +14,18 @@ func newCancelableLock() *cancelableLock {
 	return &cancelableLock{token: make(chan struct{}, 1)}
 }
 
+func (l *cancelableLock) tryLock() (func(), bool) {
+	if l == nil {
+		return nil, false
+	}
+	select {
+	case l.token <- struct{}{}:
+		return func() { <-l.token }, true
+	default:
+		return nil, false
+	}
+}
+
 func (l *cancelableLock) lock(ctx context.Context) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()

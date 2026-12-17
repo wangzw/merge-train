@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -16,6 +17,136 @@ import (
 )
 
 const tickDurationMetricName = "merge_train_tick_duration_seconds"
+
+func (a *targetActor) runTick(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a == nil || a.s == nil {
+		return errActorStopped
+	}
+	done := a.s.trackRound()
+	unlock, err := a.lockWork(ctx)
+	if err != nil {
+		done()
+		return err
+	}
+	if serviceStoppingContext(ctx) {
+		unlock()
+		done()
+		return errServiceStopping
+	}
+	if err := ctx.Err(); err != nil {
+		unlock()
+		done()
+		return err
+	}
+	svcCtx := a.s.workContext()
+	if svcCtx.Err() != nil {
+		unlock()
+		done()
+		return errServiceStopping
+	}
+	if a.isStopping() {
+		unlock()
+		done()
+		return errActorStopped
+	}
+	if deadline, ok := tickDeadlineFromContext(ctx); ok && !a.s.clockNow().Before(deadline) {
+		unlock()
+		done()
+		return errSyncDeadline
+	}
+	tickDone := make(chan error, 1)
+	var (
+		mu            sync.Mutex
+		callerWaiting = true
+		tickFinished  bool
+		resultReady   bool
+		tickResult    error
+	)
+	go func() {
+		tickErr := a.tick(svcCtx)
+		if svcCtx.Err() != nil {
+			tickErr = errServiceStopping
+		}
+		mu.Lock()
+		tickFinished = true
+		tickResult = tickErr
+		mu.Unlock()
+		unlock()
+		done()
+		mu.Lock()
+		if callerWaiting {
+			callerWaiting = false
+			resultReady = true
+			tickDone <- tickErr
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+		if tickErr != nil && !errors.Is(tickErr, errServiceStopping) && a.s.logger != nil {
+			a.s.logger.Warn("train target tick failed", "target", a.target, "error", tickErr)
+		}
+	}()
+	select {
+	case err := <-tickDone:
+		return err
+	case <-ctx.Done():
+		mu.Lock()
+		if resultReady {
+			err := tickResult
+			mu.Unlock()
+			return err
+		}
+		if tickFinished {
+			mu.Unlock()
+			return <-tickDone
+		}
+		callerWaiting = false
+		mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (a *targetActor) tryTick(ctx context.Context) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a == nil || a.s == nil {
+		return false, errActorStopped
+	}
+	if a.s.isActorGoroutine(a.target, currentGoroutineID()) {
+		return false, errWorkLockOnActor
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	done := a.s.trackRound()
+	unlock, ok := a.s.workLock(a.target).tryLock()
+	if !ok {
+		done()
+		return false, nil
+	}
+	svcCtx := a.s.workContext()
+	if svcCtx.Err() != nil {
+		unlock()
+		done()
+		return false, nil
+	}
+	if a.isStopping() {
+		unlock()
+		done()
+		return false, nil
+	}
+	tickErr := a.tick(svcCtx)
+	if svcCtx.Err() != nil {
+		tickErr = errServiceStopping
+	}
+	unlock()
+	done()
+	return true, tickErr
+}
 
 func (a *targetActor) tick(ctx context.Context) error {
 	if ctx == nil {
@@ -45,7 +176,7 @@ func (a *targetActor) tick(ctx context.Context) error {
 	head, err := gh.BranchHead(ctx, a.target)
 	if err != nil {
 		if isGitHubNotFound(err) {
-			return a.tickTargetMissing(ctx, readAt)
+			return a.tickTargetMissing(ctx, newTargetSnapshot(row), readAt)
 		}
 		if isContextError(err) {
 			return err
@@ -219,16 +350,42 @@ func (a *targetActor) tickTargetInitialize(ctx context.Context, head string, now
 	return a.extendTick(ctx, now)
 }
 
-func (a *targetActor) tickTargetMissing(ctx context.Context, now time.Time) error {
+type targetSnapshot struct {
+	Updated        time.Time
+	TargetHead     string
+	NextBase       string
+	LastLandedHead string
+	HasBaseline    bool
+}
+
+func newTargetSnapshot(row targetRow) targetSnapshot {
+	return targetSnapshot{
+		Updated:        row.Updated,
+		TargetHead:     row.TargetHead,
+		NextBase:       row.NextBase,
+		LastLandedHead: row.LastLandedHead,
+		HasBaseline:    targetHasBaseline(row),
+	}
+}
+
+func (snap targetSnapshot) matches(row targetRow) bool {
+	return row.Updated.Equal(snap.Updated) &&
+		row.TargetHead == snap.TargetHead &&
+		row.NextBase == snap.NextBase &&
+		row.LastLandedHead == snap.LastLandedHead &&
+		targetHasBaseline(row) == snap.HasBaseline
+}
+
+func (a *targetActor) tickTargetMissing(ctx context.Context, snapshot targetSnapshot, now time.Time) error {
 	var outcome voidOutcome
 	var updatedTarget targetRow
 	applied := false
 	post := func(hookCtx context.Context, _ commitResult) error {
-		a.s.retireActor(a)
-		a.closeWatchersGraceful()
 		if !applied {
 			return nil
 		}
+		a.s.retireActor(a)
+		a.closeWatchersGraceful()
 		hookErr := a.s.runVoidHooks(hookCtx, a.target, outcome)
 		st := &tickState{Target: updatedTarget, Open: []segmentRow{}, At: now, ObservedAt: now}
 		if loaded, loadErr := a.committedTickState(now); loadErr != nil {
@@ -248,7 +405,7 @@ func (a *targetActor) tickTargetMissing(ctx context.Context, now time.Time) erro
 		if !found {
 			return newNotFoundProblem("target not found", "target is not registered")
 		}
-		if cur.InvalidAt != nil {
+		if cur.InvalidAt != nil || !snapshot.matches(cur) {
 			return nil
 		}
 		lastHead := cur.TargetHead

@@ -35,13 +35,23 @@ type failureActionsEnv struct {
 
 func newFailureActionsEnv(t *testing.T, configure func(*Config, *actionsFakeGitHub)) *failureActionsEnv {
 	t.Helper()
+	return newFailureActionsEnvWithDB(t, configure, newStoreTestDB(t))
+}
+
+func newFailureActionsWALEnv(t *testing.T, configure func(*Config, *actionsFakeGitHub)) *failureActionsEnv {
+	t.Helper()
+	return newFailureActionsEnvWithDB(t, configure, newWALStoreTestDB(t))
+}
+
+func newFailureActionsEnvWithDB(t *testing.T, configure func(*Config, *actionsFakeGitHub), db *gorm.DB) *failureActionsEnv {
+	t.Helper()
 	cfg := supportTestConfig()
 	gh := newActionsFakeGitHub()
 	if configure != nil {
 		configure(&cfg, gh)
 	}
 	clk := newTestClock(supportTestTime)
-	svc, db := newSupportTestService(t, cfg, gh, clk)
+	svc, db := newSupportTestServiceWithDB(t, cfg, gh, clk, db)
 	arb := newArbiter(cfg.SelfHostedLabels, cfg.MaxConcurrentJobs)
 	arb.UpdateSnapshot(capacitySnapshot{
 		SelfHosted:        map[string]runnerCapacity{},

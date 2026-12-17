@@ -16,6 +16,10 @@ const actorMailboxCapacity = 64
 
 var errActorStopped = errors.New("train: target actor is stopped")
 
+var errWorkLockOnActor = errors.New("train: work lock requested on the actor goroutine")
+
+var errServiceStopping = errors.New("train: service is stopping")
+
 var errActorMailboxFull = errors.New("train: target actor mailbox is full")
 
 var errTargetUnavailable = errors.New("train: target is not available")
@@ -551,6 +555,29 @@ func (a *targetActor) idleState() (bool, <-chan struct{}) {
 	defer a.mu.Unlock()
 	idle := a.pending == 0 && a.activeCommits == 0 && len(a.watchers) == 0
 	return idle, a.change
+}
+
+func (a *targetActor) lockWork(ctx context.Context) (func(), error) {
+	if a == nil || a.s == nil {
+		return nil, errActorStopped
+	}
+	if a.s.isActorGoroutine(a.target, currentGoroutineID()) {
+		return nil, errWorkLockOnActor
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return a.s.workLock(a.target).lock(ctx)
+}
+
+func (a *targetActor) tryLockWork() (func(), bool) {
+	if a == nil || a.s == nil {
+		return nil, false
+	}
+	if a.s.isActorGoroutine(a.target, currentGoroutineID()) {
+		return nil, false
+	}
+	return a.s.workLock(a.target).tryLock()
 }
 
 func (a *targetActor) beginStop() {

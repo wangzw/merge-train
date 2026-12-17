@@ -14,7 +14,7 @@ func newSyncTimeoutProblem() *problem.Error {
 		http.StatusGatewayTimeout,
 		errorCodeTimeout,
 		"timeout",
-		"the reconciliation tick did not finish within 30 seconds",
+		"the reconciliation tick did not finish within 30 seconds; a tick that has started continues in the background",
 		nil,
 		nil,
 	)

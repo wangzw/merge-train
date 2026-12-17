@@ -656,7 +656,6 @@ func TestGitHubFaultsTimeoutRetainsAndResumes(t *testing.T) {
 	})
 	h.GitHub().SetJobLog(inProgressJob, "    --- FAIL: TestWidget (0.00s)\n")
 
-	before := ghFaultSnapshot(t, h, segID)
 	checkRunsPath := "/repos/example/project/commits/" + head + "/check-runs"
 	isCheckRun := func(req testkit.Request) bool {
 		return req.Method == http.MethodGet && req.Path == checkRunsPath
@@ -705,61 +704,42 @@ func TestGitHubFaultsTimeoutRetainsAndResumes(t *testing.T) {
 		status := requests[beforeCheckRuns].Status
 		return status == http.StatusOK || status == http.StatusNotModified
 	})
-	ghFaultRequireSnapshot(t, h, segID, before, "after timed out segment check poll")
-	if got := ghFaultCountRequests(h.GitHub(), isCheckRun); got != beforeCheckRuns+1 {
-		t.Fatalf("check-runs requests during timeout = %d, want %d", got, beforeCheckRuns+1)
-	}
-
-	if err := svc.TickNow(ctx, "main"); err != nil {
-		t.Fatalf("recovery TickNow(main): %v", err)
-	}
-	h.WaitIdle()
 	testkit.RequireSegmentState(t, h, int(segID), "failed")
 	status := ghFaultStatus(t, ctx, svc)
 	segment := ghFaultOpenSegment(t, status, segID)
 	if segment.State != "failed" || segment.Failure == nil || len(segment.Failure.Checks) != 1 {
-		t.Fatalf("segment after timeout recovery = %+v, want failed with one failure check", segment)
+		t.Fatalf("segment after timed out tick completed = %+v, want failed with one failure check", segment)
 	}
 	check := segment.Failure.Checks[0]
 	if check.Check != "unit" || check.Source != "check_run" || check.Conclusion == nil || *check.Conclusion != "failure" {
-		t.Fatalf("failure check after timeout recovery = %+v, want unit check_run failure", check)
+		t.Fatalf("failure check after timed out tick completed = %+v, want unit check_run failure", check)
 	}
 	if check.Job == nil || *check.Job != "unit" {
-		t.Fatalf("failure job after timeout recovery = %v, want unit", check.Job)
+		t.Fatalf("failure job after timed out tick completed = %v, want unit", check.Job)
 	}
 	if len(check.Tests) != 1 || check.Tests[0] != "TestWidget" {
-		t.Fatalf("failure tests after timeout recovery = %+v, want [TestWidget]", check.Tests)
+		t.Fatalf("failure tests after timed out tick completed = %+v, want [TestWidget]", check.Tests)
 	}
 	if got := ghFaultTargetHead(t, h); got != base {
-		t.Fatalf("target head after timeout recovery = %q, want %q", got, base)
+		t.Fatalf("target head after timed out tick completed = %q, want %q", got, base)
 	}
 	events := ghFaultEvents(t, ctx, svc)
 	if got := ghFaultEventCount(events, "segment_failed"); got != 1 {
-		t.Fatalf("segment_failed events after timeout recovery = %d, want 1", got)
+		t.Fatalf("segment_failed events after timed out tick completed = %d, want 1", got)
 	}
 	if got := ghFaultRowCount(t, h, "runs"); got != 1 {
-		t.Fatalf("runs rows after timeout recovery = %d, want 1", got)
+		t.Fatalf("runs rows after timed out tick completed = %d, want 1", got)
 	}
 	if got := ghFaultRowCount(t, h, "check_runs"); got != 1 {
-		t.Fatalf("check_runs rows after timeout recovery = %d, want 1", got)
+		t.Fatalf("check_runs rows after timed out tick completed = %d, want 1", got)
 	}
 	checkRunsRequests := ghFaultRequests(h.GitHub(), isCheckRun)
-	if len(checkRunsRequests) != beforeCheckRuns+2 {
-		t.Fatalf("check-runs requests after recovery = %d, want %d", len(checkRunsRequests), beforeCheckRuns+2)
+	if len(checkRunsRequests) != beforeCheckRuns+1 {
+		t.Fatalf("check-runs requests after timed out tick completed = %d, want %d", len(checkRunsRequests), beforeCheckRuns+1)
 	}
 	lastStatus := checkRunsRequests[len(checkRunsRequests)-1].Status
 	if lastStatus != http.StatusOK && lastStatus != http.StatusNotModified {
-		t.Fatalf("recovered check-runs request status = %d, want 200 or 304", lastStatus)
-	}
-
-	afterRecovery := ghFaultSnapshot(t, h, segID)
-	if err := svc.TickNow(ctx, "main"); err != nil {
-		t.Fatalf("second post-recovery TickNow(main): %v", err)
-	}
-	h.WaitIdle()
-	ghFaultRequireSnapshot(t, h, segID, afterRecovery, "after recovery settled")
-	if got := ghFaultCountRequests(h.GitHub(), isCheckRun); got != beforeCheckRuns+2 {
-		t.Fatalf("check-runs requests after settled tick = %d, want %d", got, beforeCheckRuns+2)
+		t.Fatalf("timed-out check-runs request status = %d, want 200 or 304", lastStatus)
 	}
 }
 

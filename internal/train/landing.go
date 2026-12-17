@@ -46,7 +46,9 @@ func stageLandAndBreakage(ctx context.Context, s *Service, arb *arbiter, act *ac
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	landErr := stageLanding(ctx, s, arb, act, a, st)
+	landErr := a.run(ctx, func() error {
+		return stageLanding(ctx, s, arb, act, a, st)
+	})
 	if err := ctxErr(ctx); err != nil {
 		return joinStageErrors(landErr, err)
 	}

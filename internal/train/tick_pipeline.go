@@ -297,9 +297,7 @@ func (p *capacityPoller) handBackExpired(ctx context.Context, expired []segmentC
 			}
 			continue
 		}
-		if err := actor.run(ctx, func() error {
-			return actor.tick(ctx)
-		}); err != nil && ctx.Err() == nil {
+		if _, err := actor.tryTick(ctx); err != nil && ctx.Err() == nil && !errors.Is(err, errServiceStopping) {
 			p.logWarn("train expired segment reconcile failed", "target", target, "error", err)
 			if firstErr == nil {
 				firstErr = err

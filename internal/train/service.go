@@ -71,8 +71,15 @@ type Service struct {
 	retiring        map[*targetActor]struct{}
 	started         bool
 	stopping        bool
-	tickCancel      context.CancelFunc
+	workCtx         context.Context
+	workCancel      context.CancelFunc
 	tickDone        chan struct{}
+	rounds          int
+	roundChange     chan struct{}
+	syncWorks       int
+	syncWorkChange  chan struct{}
+	workMu          sync.Mutex
+	workLocks       map[string]*cancelableLock
 
 	pushTimeout     time.Duration
 	judgmentTimeout time.Duration
@@ -103,6 +110,7 @@ func New(opts Options) (*Service, error) {
 		logger = slog.Default()
 	}
 
+	workCtx, workCancel := context.WithCancel(context.Background())
 	svc := &Service{
 		cfg:             cfg,
 		repoRoot:        opts.RepoRoot,
@@ -112,6 +120,8 @@ func New(opts Options) (*Service, error) {
 		clock:           clk,
 		recorder:        recorder,
 		actors:          make(map[string]*targetActor),
+		workCtx:         workCtx,
+		workCancel:      workCancel,
 		pushTimeout:     defaultLandingPushTimeout,
 		judgmentTimeout: defaultLandingJudgmentTimeout,
 		landingWait:     defaultLandingUnknownWait,
@@ -264,6 +274,166 @@ func (s *Service) gitRepo() *gitRepo {
 		return newGitRepo(s.repoRoot)
 	}
 	return &gitRepo{root: s.repoRoot, fetchLock: s.fetchLock}
+}
+
+func (s *Service) workContext() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	s.mu.Lock()
+	ctx := s.workCtx
+	s.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func (s *Service) workLock(target string) *cancelableLock {
+	s.workMu.Lock()
+	defer s.workMu.Unlock()
+	if s.workLocks == nil {
+		s.workLocks = make(map[string]*cancelableLock)
+	}
+	lock := s.workLocks[target]
+	if lock == nil {
+		lock = newCancelableLock()
+		s.workLocks[target] = lock
+	}
+	return lock
+}
+
+func (s *Service) broadcastRoundChangeLocked() {
+	if s.roundChange == nil {
+		return
+	}
+	close(s.roundChange)
+	s.roundChange = make(chan struct{})
+}
+
+func (s *Service) trackRound() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.rounds++
+	s.activity.Add(1)
+	s.broadcastRoundChangeLocked()
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.rounds--
+			s.activity.Add(1)
+			s.broadcastRoundChangeLocked()
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Service) roundState() (int, <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.roundChange == nil {
+		s.roundChange = make(chan struct{})
+	}
+	return s.rounds, s.roundChange
+}
+
+func (s *Service) trackSyncWork() func() {
+	if s == nil {
+		return func() {}
+	}
+	s.mu.Lock()
+	s.syncWorks++
+	s.broadcastSyncWorkLocked()
+	s.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.syncWorks--
+			s.broadcastSyncWorkLocked()
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Service) broadcastSyncWorkLocked() {
+	if s.syncWorkChange == nil {
+		return
+	}
+	close(s.syncWorkChange)
+	s.syncWorkChange = make(chan struct{})
+}
+
+func (s *Service) waitSyncWork(ctx context.Context) error {
+	for {
+		s.mu.Lock()
+		if s.syncWorks == 0 {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.syncWorkChange == nil {
+			s.syncWorkChange = make(chan struct{})
+		}
+		ch := s.syncWorkChange
+		s.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *Service) isStopping() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+func (s *Service) isActorGoroutine(target string, goid uint64) bool {
+	if s == nil || goid == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.actors {
+		if a.target == target && a.goid == goid {
+			return true
+		}
+	}
+	for a := range s.retiring {
+		if a.target == target && a.goid == goid {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) actorGoroutines() map[uint64]string {
+	out := make(map[uint64]string)
+	if s == nil {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.actors {
+		if a.goid != 0 {
+			out[a.goid] = a.target
+		}
+	}
+	for a := range s.retiring {
+		if a.goid != 0 {
+			out[a.goid] = a.target
+		}
+	}
+	return out
 }
 
 func githubBackoffMax(pollInterval time.Duration) time.Duration {

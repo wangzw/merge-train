@@ -2659,7 +2659,7 @@
     },
     "/trains/{target}/sync": {
       "post": {
-        "description": "Triggers one complete target tick and waits for it for up to 30 seconds, reading GitHub checks and branch state and advancing local state and pending remote actions as the tick requires, then returns the latest cursor and observation time. When a passed segment has a pending landing intent whose result is unknown, the tick re-reads the target head and records the landing, ends the intent, or keeps waiting according to the target head. It writes no audit event and repeating it has no additional effect. Returns 400 invalid-request for a disallowed target, 404 not-found when the target does not exist, 409 branch-protected when landing is rejected by protection rules, 502 github-error or auth-error, 503 rate-limited, 500 for an unexpected internal error, and 504 timeout when the tick does not finish in 30 seconds.",
+        "description": "Triggers one complete target tick and waits for it for up to 30 seconds, reading GitHub checks and branch state and advancing local state and pending remote actions as the tick requires, then returns the latest cursor and observation time. When another tick is already running, Sync first waits for it to finish and then runs a complete round, counting both toward the 30 seconds. When a passed segment has a pending landing intent whose result is unknown, the tick re-reads the target head and records the landing, ends the intent, or keeps waiting according to the target head. It writes no audit event and repeating it has no additional effect. Returns 400 invalid-request for a disallowed target, 404 not-found when the target does not exist, 409 branch-protected when landing is rejected by protection rules, 502 github-error or auth-error, 503 rate-limited, 500 for an unexpected internal error, and 504 timeout when the tick does not finish in 30 seconds; 504 means no result was ready, a tick that has started keeps running in the background and may already have written partial results, and if the 30 seconds expire while waiting for the work lock no new round is run.",
         "operationId": "train.sync",
         "parameters": [
           {
@@ -2759,7 +2759,7 @@
                 }
               }
             },
-            "description": "The reconciliation tick did not finish within 30 seconds"
+            "description": "The reconciliation tick did not finish within 30 seconds; a tick that has started continues in the background"
           }
         },
         "security": [],

@@ -63,7 +63,11 @@ func (s *Service) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("train: listing targets: %w", err)
 	}
+	workCtx, workCancel := context.WithCancel(ctx)
 	s.mu.Lock()
+	oldCancel := s.workCancel
+	s.workCtx = workCtx
+	s.workCancel = workCancel
 	for _, row := range rows {
 		if row.Repo == repo && row.InvalidAt == nil {
 			s.ensureActorLocked(row.Target)
@@ -71,6 +75,9 @@ func (s *Service) Start(ctx context.Context) error {
 	}
 	exts := append([]backgroundService(nil), s.extensions...)
 	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 
 	startedExts := make([]backgroundService, 0, len(exts))
 	for _, ext := range exts {
@@ -78,6 +85,7 @@ func (s *Service) Start(ctx context.Context) error {
 			continue
 		}
 		if err := ext.Start(ctx); err != nil {
+			workCancel()
 			for i := len(startedExts) - 1; i >= 0; i-- {
 				_ = startedExts[i].Stop(ctx)
 			}
@@ -90,11 +98,9 @@ func (s *Service) Start(ctx context.Context) error {
 	startupTick := s.startupWorkPending()
 	s.bootstrapRuntime(ctx)
 
-	runCtx, cancel := context.WithCancel(ctx)
 	tickDone := make(chan struct{})
 	tickerReady := make(chan struct{})
 	s.mu.Lock()
-	s.tickCancel = cancel
 	s.tickDone = tickDone
 	s.startedExtensions = append([]backgroundService(nil), startedExts...)
 	s.extensionsStarted = len(startedExts) > 0
@@ -102,12 +108,12 @@ func (s *Service) Start(ctx context.Context) error {
 	s.mu.Unlock()
 
 	if startupTick {
-		s.periodicTick(ctx)
+		s.periodicTick(workCtx)
 	}
 
 	go func() {
 		defer close(tickDone)
-		s.tickerLoop(runCtx, tickerReady)
+		s.tickerLoop(workCtx, tickerReady)
 	}()
 	<-tickerReady
 	return nil
@@ -133,8 +139,8 @@ func (s *Service) startupWorkPending() bool {
 	return pendingActions > 0
 }
 
-// Stop cancels the ticker, stops background extensions in order, closes target
-// watchers and waiters, drains actor mailboxes and waits for actors to exit.
+// Stop cancels the service context, stops background extensions in order,
+// acquires every target work lock, drains target actors and releases the locks.
 func (s *Service) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -151,7 +157,7 @@ func (s *Service) Stop(ctx context.Context) error {
 		exts = append([]backgroundService(nil), s.startedExtensions...)
 	}
 	act := s.act
-	cancel := s.tickCancel
+	cancel := s.workCancel
 	tickDone := s.tickDone
 	s.mu.Unlock()
 
@@ -159,6 +165,10 @@ func (s *Service) Stop(ctx context.Context) error {
 	drained := true
 	if cancel != nil {
 		cancel()
+	}
+	if err := s.waitSyncWork(ctx); err != nil {
+		errs = append(errs, err)
+		drained = false
 	}
 	if tickDone != nil {
 		select {
@@ -198,9 +208,35 @@ func (s *Service) Stop(ctx context.Context) error {
 		}
 	}
 
+	entries := s.workLocksSnapshot()
+	held := make([]func(), 0, len(entries))
+	var lockErr error
+	for _, entry := range entries {
+		unlock, ok := entry.lock.tryLock()
+		if !ok {
+			var err error
+			unlock, err = entry.lock.lock(ctx)
+			if err != nil {
+				lockErr = err
+				break
+			}
+		}
+		held = append(held, unlock)
+	}
+	releaseHeld := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i]()
+		}
+	}
+
 	actors := s.trackedActorsSnapshot()
 	for _, a := range actors {
 		a.beginStop()
+	}
+	if lockErr != nil {
+		releaseHeld()
+		errs = append(errs, lockErr)
+		return errors.Join(errs...)
 	}
 	for _, a := range actors {
 		select {
@@ -218,6 +254,7 @@ func (s *Service) Stop(ctx context.Context) error {
 			break
 		}
 	}
+	releaseHeld()
 	if !drained {
 		return errors.Join(errs...)
 	}
@@ -228,7 +265,6 @@ func (s *Service) Stop(ctx context.Context) error {
 	s.started = false
 	s.startedExtensions = nil
 	s.extensionsStarted = false
-	s.tickCancel = nil
 	s.tickDone = nil
 	s.stopping = false
 	s.mu.Unlock()
@@ -256,7 +292,7 @@ func (s *Service) WaitIdle(ctx context.Context) error {
 		}
 		actors := s.trackedActorsSnapshot()
 		allIdle := true
-		chans := make([]<-chan struct{}, 0, len(actors))
+		chans := make([]<-chan struct{}, 0, len(actors)+1)
 		for _, a := range actors {
 			idle, ch := a.idleState()
 			if !idle {
@@ -264,6 +300,13 @@ func (s *Service) WaitIdle(ctx context.Context) error {
 				if ch != nil {
 					chans = append(chans, ch)
 				}
+			}
+		}
+		rounds, roundCh := s.roundState()
+		if rounds > 0 {
+			allIdle = false
+			if roundCh != nil {
+				chans = append(chans, roundCh)
 			}
 		}
 		if allIdle {
@@ -314,8 +357,10 @@ func waitAnyChan(ctx context.Context, chans []<-chan struct{}) error {
 	return nil
 }
 
-// TickNow runs one tick for an already registered target and waits for it to
-// finish.
+// TickNow runs one tick for an already registered target, waits for the
+// target's work lock when another tick holds it, and returns when the tick it
+// started finishes or ctx ends. Canceling ctx stops waiting for the lock but
+// does not interrupt a tick that already started.
 func (s *Service) TickNow(ctx context.Context, target string) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -343,9 +388,28 @@ func (s *Service) TickNow(ctx context.Context, target string) error {
 			return err
 		}
 	}
-	err := a.run(ctx, func() error {
-		return a.tick(ctx)
-	})
+	err := a.runTick(ctx)
+	if errors.Is(err, errActorStopped) {
+		if s.store == nil || s.db == nil {
+			return err
+		}
+		row, found, rowErr := s.store.targetByKey(s.db, s.repoKey(), target)
+		if rowErr != nil {
+			return rowErr
+		}
+		if !found {
+			return newNotFoundProblem("target not found", "target is not registered")
+		}
+		if row.InvalidAt != nil {
+			return nil
+		}
+		again, aerr := s.ensureActor(target)
+		if aerr != nil {
+			return aerr
+		}
+		a = again
+		err = a.runTick(ctx)
+	}
 	if err == nil && a.isStopping() {
 		select {
 		case <-a.done:
@@ -380,6 +444,9 @@ func (s *Service) tickerLoop(ctx context.Context, ready chan<- struct{}) {
 }
 
 func (s *Service) periodicTick(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return
 	}
@@ -387,10 +454,8 @@ func (s *Service) periodicTick(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		err := a.run(ctx, func() error {
-			return a.tick(ctx)
-		})
-		if err == nil || ctx.Err() != nil || errors.Is(err, errActorStopped) {
+		ran, err := a.tryTick(ctx)
+		if !ran || err == nil || ctx.Err() != nil || errors.Is(err, errServiceStopping) || errors.Is(err, errActorStopped) {
 			continue
 		}
 		if s.logger != nil {
@@ -442,6 +507,24 @@ func (s *Service) trackedActorsSnapshot() []*targetActor {
 		return actors[i].target < actors[j].target
 	})
 	return actors
+}
+
+type workLockEntry struct {
+	target string
+	lock   *cancelableLock
+}
+
+func (s *Service) workLocksSnapshot() []workLockEntry {
+	s.workMu.Lock()
+	entries := make([]workLockEntry, 0, len(s.workLocks))
+	for target, lock := range s.workLocks {
+		entries = append(entries, workLockEntry{target: target, lock: lock})
+	}
+	s.workMu.Unlock()
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].target < entries[j].target
+	})
+	return entries
 }
 
 func (s *Service) retireActor(a *targetActor) {
@@ -529,6 +612,36 @@ func targetHasBaseline(row targetRow) bool {
 	return row.TargetHead != "" || row.NextBase != "" || row.LastLandedHead != ""
 }
 
+func (s *Service) contextStopped(ctx context.Context) bool {
+	return serviceStoppingContext(ctx) || s.isStopping()
+}
+
+func (s *Service) actorForContextProblem(ctx context.Context, err error) *problem.Error {
+	if s.contextStopped(ctx) || syncAbandoned(ctx) {
+		return baseServerProblem()
+	}
+	if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+		return perr
+	}
+	if isContextError(err) {
+		return contextProblem(s, err)
+	}
+	return nil
+}
+
+func (s *Service) actorForGitHubProblem(ctx context.Context, err error) *problem.Error {
+	if s.contextStopped(ctx) || syncAbandoned(ctx) {
+		return baseServerProblem()
+	}
+	if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+		return perr
+	}
+	if isContextError(err) {
+		return githubContextProblem(s, err)
+	}
+	return nil
+}
+
 func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryMode) (*targetActor, *problem.Error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -553,11 +666,8 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 	if s.store == nil || s.db == nil {
 		return nil, newInternalProblem(s, errors.New("train: database is not configured"))
 	}
-	s.mu.Lock()
-	stopping := s.stopping
-	s.mu.Unlock()
-	if stopping {
-		return nil, newInternalProblem(s, errors.New("train: service is stopping"))
+	if s.contextStopped(ctx) {
+		return nil, baseServerProblem()
 	}
 
 	repo := s.repoKey()
@@ -571,6 +681,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		}
 		a, err := s.ensureActor(target)
 		if err != nil {
+			if s.contextStopped(ctx) || errors.Is(err, errActorStopped) {
+				return nil, baseServerProblem()
+			}
 			return nil, newInternalProblem(s, err)
 		}
 		return a, nil
@@ -578,6 +691,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 	if found && row.InvalidAt == nil && targetHasBaseline(row) {
 		a, err := s.ensureActor(target)
 		if err != nil {
+			if s.contextStopped(ctx) || errors.Is(err, errActorStopped) {
+				return nil, baseServerProblem()
+			}
 			return nil, newInternalProblem(s, err)
 		}
 		return a, nil
@@ -585,7 +701,7 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 
 	unlock, lockErr := s.lockTargetRegistration(ctx, target)
 	if lockErr != nil {
-		if perr := submitTimeLimitProblem(ctx, s, lockErr); perr != nil {
+		if perr := s.actorForContextProblem(ctx, lockErr); perr != nil {
 			return nil, perr
 		}
 		return nil, contextProblem(s, lockErr)
@@ -598,15 +714,15 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 	if found && row.InvalidAt == nil && targetHasBaseline(row) {
 		a, err := s.ensureActor(target)
 		if err != nil {
+			if s.contextStopped(ctx) || errors.Is(err, errActorStopped) {
+				return nil, baseServerProblem()
+			}
 			return nil, newInternalProblem(s, err)
 		}
 		return a, nil
 	}
-	s.mu.Lock()
-	stopping = s.stopping
-	s.mu.Unlock()
-	if stopping {
-		return nil, newInternalProblem(s, errors.New("train: service is stopping"))
+	if s.contextStopped(ctx) {
+		return nil, baseServerProblem()
 	}
 
 	reserved := false
@@ -635,16 +751,22 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 	now := s.clock.Now().UTC()
 	head, err := gh.BranchHead(ctx, target)
 	if err != nil {
-		if perr := submitTimeLimitProblem(ctx, s, err); perr != nil {
+		if perr := s.actorForGitHubProblem(ctx, err); perr != nil {
 			return nil, perr
 		}
 		if isGitHubNotFound(err) {
 			return s.registrationTargetMissing(ctx, target, found, row, now)
 		}
-		if isContextError(err) {
-			return nil, githubContextProblem(s, err)
-		}
 		return nil, problemFromGitHub(err, "target branch not found", "")
+	}
+	if s.contextStopped(ctx) {
+		return nil, baseServerProblem()
+	}
+	if err := ctx.Err(); err != nil {
+		if perr := s.actorForContextProblem(ctx, err); perr != nil {
+			return nil, perr
+		}
+		return nil, contextProblem(s, err)
 	}
 	if head == "" {
 		return nil, newProblemError(http.StatusBadGateway, errorCodeGitHubError, "GitHub request failed", "GitHub returned an empty branch head", nil, nil)
@@ -668,6 +790,9 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 			}
 			a, aerr := s.ensureActor(target)
 			if aerr != nil {
+				if s.contextStopped(ctx) || errors.Is(aerr, errActorStopped) {
+					return nil, baseServerProblem()
+				}
 				return nil, newInternalProblem(s, aerr)
 			}
 			return a, nil
@@ -694,15 +819,33 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		s.releaseTargetSlot(target)
 		reserved = false
 	}
+	if s.contextStopped(ctx) {
+		return nil, baseServerProblem()
+	}
+	if err := ctx.Err(); err != nil {
+		if perr := s.actorForContextProblem(ctx, err); perr != nil {
+			return nil, perr
+		}
+		return nil, contextProblem(s, err)
+	}
 
 	var a *targetActor
 	var runErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		a, err = s.ensureActor(target)
 		if err != nil {
+			if s.contextStopped(ctx) || errors.Is(err, errActorStopped) {
+				return nil, baseServerProblem()
+			}
 			return nil, newInternalProblem(s, err)
 		}
 		_, runErr = a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+			if s.contextStopped(ctx) {
+				return errServiceStopping
+			}
+			if err := ctxErr(ctx); err != nil {
+				return err
+			}
 			cur, ok, err := s.store.targetByKey(tx, repo, target)
 			if err != nil {
 				return err
@@ -725,7 +868,11 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		if runErr == nil {
 			current, ok := s.actorByTarget(target)
 			if a.isStopping() || !ok || current != a {
-				runErr = errActorStopped
+				if s.contextStopped(ctx) {
+					runErr = errServiceStopping
+				} else {
+					runErr = errActorStopped
+				}
 			}
 		}
 		if !errors.Is(runErr, errActorStopped) {
@@ -733,14 +880,17 @@ func (s *Service) actorFor(ctx context.Context, target string, mode targetEntryM
 		}
 	}
 	if runErr != nil {
+		if errors.Is(runErr, errServiceStopping) || s.contextStopped(ctx) {
+			return nil, baseServerProblem()
+		}
 		if errors.Is(runErr, errTargetUnavailable) {
 			return nil, newNotFoundProblem("target not found", "target is not registered")
 		}
-		if perr := submitTimeLimitProblem(ctx, s, runErr); perr != nil {
+		if perr := s.actorForContextProblem(ctx, runErr); perr != nil {
 			return nil, perr
 		}
-		if isContextError(runErr) {
-			return nil, contextProblem(s, runErr)
+		if errors.Is(runErr, errActorStopped) {
+			return nil, baseServerProblem()
 		}
 		return nil, newStoreProblem(s, "updating target baseline", runErr)
 	}
@@ -751,6 +901,9 @@ func (s *Service) registrationTargetMissing(ctx context.Context, target string, 
 	if !found {
 		return nil, newNotFoundProblem("target not found", "target branch does not exist")
 	}
+	if s.contextStopped(ctx) {
+		return nil, baseServerProblem()
+	}
 	if row.InvalidAt != nil {
 		if a, ok := s.actorByTarget(target); ok {
 			a.wakeEvents()
@@ -759,11 +912,20 @@ func (s *Service) registrationTargetMissing(ctx context.Context, target string, 
 	}
 	a, err := s.ensureActor(target)
 	if err != nil {
+		if s.contextStopped(ctx) || errors.Is(err, errActorStopped) {
+			return nil, baseServerProblem()
+		}
 		return nil, newInternalProblem(s, err)
 	}
 	repo := s.repoKey()
 	marked := false
 	_, runErr := a.commit(ctx, func(tx *gorm.DB, _ *eventBatch) error {
+		if s.contextStopped(ctx) {
+			return errServiceStopping
+		}
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
 		cur, ok, err := s.store.targetByKey(tx, repo, target)
 		if err != nil {
 			return err
@@ -784,14 +946,14 @@ func (s *Service) registrationTargetMissing(ctx context.Context, target string, 
 		return nil
 	})
 	if runErr != nil {
+		if errors.Is(runErr, errServiceStopping) || s.contextStopped(ctx) {
+			return nil, baseServerProblem()
+		}
 		if errors.Is(runErr, errTargetUnavailable) {
 			return nil, newNotFoundProblem("target not found", "target is not registered")
 		}
-		if perr := submitTimeLimitProblem(ctx, s, runErr); perr != nil {
+		if perr := s.actorForContextProblem(ctx, runErr); perr != nil {
 			return nil, perr
-		}
-		if isContextError(runErr) {
-			return nil, contextProblem(s, runErr)
 		}
 		return nil, newStoreProblem(s, "marking target invalid", runErr)
 	}

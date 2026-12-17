@@ -1768,11 +1768,16 @@ func TestTickHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T) {
 	env.gh.setBranch(seg.Branch, seg.Head)
 	env.gh.setBranch("main", "new-head")
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := context.Background()
+	env.svc.mu.Lock()
+	serviceCancel := env.svc.workCancel
+	env.svc.mu.Unlock()
+	if serviceCancel == nil {
+		t.Fatal("service work cancel is nil after Start")
+	}
 	var cancelOnce sync.Once
 	if err := env.db.Callback().Create().Before("gorm:create").Register("test:cancel_during_tick_commit", func(tx *gorm.DB) {
-		cancelOnce.Do(cancel)
+		cancelOnce.Do(serviceCancel)
 	}); err != nil {
 		t.Fatalf("registering cancel callback: %v", err)
 	}
@@ -1824,7 +1829,7 @@ func TestTickHooksRunWithInternalContextWhenCanceledDuringCommit(t *testing.T) {
 		case obs := <-observations:
 			got = append(got, obs)
 		case <-time.After(testHangTimeout):
-			cancel()
+			serviceCancel()
 			t.Fatalf("hooks did not run twice after canceled commit, got %d observations", len(got))
 		}
 	}

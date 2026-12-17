@@ -435,7 +435,8 @@ func (a *arbiter) restoreReservationLocked(target string, segmentID int, kind st
 
 // ReconcileExpired atomically revalidates expired reservations for target. Active
 // segments refresh their pending window at persistence time, while inactive segments
-// release their reservation; missing reservations are rebuilt only when capacity fits.
+// release their reservation. A reservation released after the candidates were
+// captured is left absent and is not rebuilt, so the segment can be admitted again.
 func (a *arbiter) ReconcileExpired(target string, candidates []segmentCandidate, now func() time.Time, active func(segmentID int) (bool, error)) error {
 	if a == nil || target == "" || len(candidates) == 0 || active == nil {
 		return nil
@@ -456,13 +457,17 @@ func (a *arbiter) ReconcileExpired(target string, candidates []segmentCandidate,
 		candidate segmentCandidate
 		active    bool
 	}
-	decisions := make([]decision, len(ordered))
-	for i, candidate := range ordered {
+	decisions := make([]decision, 0, len(ordered))
+	for _, candidate := range ordered {
+		key := arbiterSegmentKey{Target: candidate.Target, SegmentID: candidate.SegmentID}
+		if !a.hasReservationsLocked(key) {
+			continue
+		}
 		isActive, err := active(candidate.SegmentID)
 		if err != nil {
 			return err
 		}
-		decisions[i] = decision{candidate: candidate, active: isActive}
+		decisions = append(decisions, decision{candidate: candidate, active: isActive})
 	}
 	for _, item := range decisions {
 		if !item.active {
@@ -487,24 +492,16 @@ func (a *arbiter) restoreExpiredLocked(candidate segmentCandidate, now func() ti
 			reservation.CreatedAt = now().UTC()
 		}
 	}
-	if found {
-		if _, ok := a.segments[key]; !ok {
-			a.segments[key] = arbiterSegmentMeta{
-				Kind:       candidate.Kind,
-				AcceptedAt: candidate.AcceptedAt,
-				Pools:      clonePoolsPreserveNil(candidate.Pools),
-			}
+	if !found {
+		return
+	}
+	if _, ok := a.segments[key]; !ok {
+		a.segments[key] = arbiterSegmentMeta{
+			Kind:       candidate.Kind,
+			AcceptedAt: candidate.AcceptedAt,
+			Pools:      clonePoolsPreserveNil(candidate.Pools),
 		}
-		return
 	}
-	pools := a.resolvePoolsLocked(candidate)
-	if a.poolsConflictLocked(pools) {
-		return
-	}
-	if ok, _ := a.fitsLocked(pools); !ok {
-		return
-	}
-	a.restoreReservationLocked(candidate.Target, candidate.SegmentID, candidate.Kind, candidate.AcceptedAt, pools, now())
 }
 
 // ExpiredCandidates returns the target's reservations awaiting reconciliation, in deterministic order.

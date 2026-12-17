@@ -723,7 +723,7 @@ func TestArbiterExpiredReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("restore recreates missing pending reservation from production-shaped candidate", func(t *testing.T) {
+	t.Run("released production-shaped candidate is not rebuilt and re-admits with history", func(t *testing.T) {
 		max := arbiterTestPtr(4)
 		a := newArbiter([]string{"linux", "gpu"}, max)
 		a.UpdateSnapshot(arbiterTestSnapshot(map[string]runnerCapacity{
@@ -757,19 +757,25 @@ func TestArbiterExpiredReconciliation(t *testing.T) {
 		if err := a.ReconcileExpired("main", expired, fixedClock(reconcileAt), alwaysActive); err != nil {
 			t.Fatalf("ReconcileExpired() error = %v", err)
 		}
+		if count := l0ReservationCount(a); count != 0 {
+			t.Fatalf("reservation count after released candidate reconcile = %d; want 0", count)
+		}
+		view := a.ResourceView()
+		arbiterTestRequireResource(t, view[arbiterHostedPool], ResourceSnapshot{Pending: 0, Available: arbiterTestPtr(4), MaxConcurrentJobs: arbiterTestPtr(4), InProgress: arbiterTestPtr(0)})
+		arbiterTestRequireResource(t, view["linux"], ResourceSnapshot{Online: 3, Busy: 0, Pending: 0, Available: arbiterTestPtr(3)})
+		arbiterTestRequireResource(t, view["gpu"], ResourceSnapshot{Online: 2, Busy: 0, Pending: 0, Available: arbiterTestPtr(2)})
+
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now.Add(time.Second)})
+		results = a.Admit(reconcileAt)
+		if len(results) != 1 || !results[0].Granted || !reflect.DeepEqual(results[0].Pools, wantPools) {
+			t.Fatalf("Admit() after released candidate reconcile = %+v; want granted pools %v", results, wantPools)
+		}
 		for pool, demand := range wantPools {
 			reservation, ok := arbiterTestReservation(a, "main", 1, pool)
 			if !ok || reservation.State != arbiterPendingState || reservation.Expired || reservation.Demand != demand || !reservation.CreatedAt.Equal(reconcileAt) {
-				t.Fatalf("recreated reservation %s = %+v ok=%v; want pending unexpired demand %d refreshed at %v", pool, reservation, ok, demand, reconcileAt)
+				t.Fatalf("re-admitted reservation %s = %+v ok=%v; want pending unexpired demand %d created at %v", pool, reservation, ok, demand, reconcileAt)
 			}
 		}
-		if candidates := a.ExpiredCandidates("main"); len(candidates) != 0 {
-			t.Fatalf("ExpiredCandidates() after rebuild = %+v; want none", candidates)
-		}
-		view := a.ResourceView()
-		arbiterTestRequireResource(t, view[arbiterHostedPool], ResourceSnapshot{Pending: 2, Available: arbiterTestPtr(2), MaxConcurrentJobs: arbiterTestPtr(4), InProgress: arbiterTestPtr(0)})
-		arbiterTestRequireResource(t, view["linux"], ResourceSnapshot{Online: 3, Busy: 0, Pending: 1, Available: arbiterTestPtr(2)})
-		arbiterTestRequireResource(t, view["gpu"], ResourceSnapshot{Online: 2, Busy: 0, Pending: 1, Available: arbiterTestPtr(1)})
 		a.Release("main", 1)
 		if count := l0ReservationCount(a); count != 0 {
 			t.Fatalf("reservation count after release = %d; want 0", count)
@@ -826,6 +832,39 @@ func TestArbiterExpiredReconciliation(t *testing.T) {
 		hosted := a.ResourceView()[arbiterHostedPool]
 		if hosted.Pending != 0 || hosted.Available == nil || *hosted.Available != 1 {
 			t.Fatalf("hosted view after inactive reconcile = %+v; want pending=0 available=1", hosted)
+		}
+	})
+
+	t.Run("released candidate is not rebuilt and can be re-admitted", func(t *testing.T) {
+		a := newArbiter(nil, arbiterTestPtr(1))
+		a.UpdateSnapshot(arbiterTestSnapshot(nil, 0, arbiterTestPtr(1)))
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now, Pools: map[string]int{arbiterHostedPool: 1}})
+		if results := a.Admit(now); len(results) != 1 || !results[0].Granted {
+			t.Fatalf("Admit() = %+v; want granted", results)
+		}
+		if expired := a.ExpirePending(expiredAt, pollInterval); len(expired) != 1 {
+			t.Fatalf("ExpirePending() = %+v; want one candidate", expired)
+		}
+		candidates := a.ExpiredCandidates("main")
+		if len(candidates) != 1 || candidates[0].SegmentID != 1 {
+			t.Fatalf("ExpiredCandidates() = %+v; want segment 1", candidates)
+		}
+		a.Release("main", 1)
+		reconcileAt := expiredAt.Add(time.Second)
+		if err := a.ReconcileExpired("main", candidates, fixedClock(reconcileAt), alwaysActive); err != nil {
+			t.Fatalf("ReconcileExpired() error = %v", err)
+		}
+		if count := l0ReservationCount(a); count != 0 {
+			t.Fatalf("reservation count after released candidate reconcile = %d; want 0", count)
+		}
+		a.Submit(segmentCandidate{Target: "main", SegmentID: 1, Kind: "segment", AcceptedAt: now.Add(time.Second), Pools: map[string]int{arbiterHostedPool: 1}})
+		results := a.Admit(reconcileAt)
+		if len(results) != 1 || !results[0].Granted || results[0].SegmentID != 1 {
+			t.Fatalf("Admit() after released candidate reconcile = %+v; want granted for segment 1", results)
+		}
+		reservation, ok := arbiterTestReservation(a, "main", 1, arbiterHostedPool)
+		if !ok || reservation.State != arbiterPendingState || reservation.Expired {
+			t.Fatalf("admitted reservation after reconcile = %+v ok=%v; want pending unexpired", reservation, ok)
 		}
 	})
 

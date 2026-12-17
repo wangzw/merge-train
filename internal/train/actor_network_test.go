@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,10 +19,7 @@ import (
 	"github.com/wangzw/merge-train/internal/problem"
 )
 
-const (
-	testHangTimeout = 2 * time.Minute
-	tickReadWait    = 2 * time.Second
-)
+const tickReadWait = 2 * time.Second
 
 func newActorNetworkWALService(t *testing.T, cfg Config, gh github.Client, clk *testClock, repoRoot string) (*Service, *gorm.DB) {
 	t.Helper()
@@ -553,6 +551,9 @@ func TestSyncTimeoutsDoNotInterruptTickLanding(t *testing.T) {
 	secondResult := syncTestWaitResult(t, second)
 	requireTickReadSyncTimeout(t, secondResult.err, "second Sync")
 	waitTickReadActorIdle(t, env, "main")
+	if calls := env.gh.branchHeadCallCount(branch); calls != 1 {
+		t.Errorf("branch %s read %d times while the tick waited, want 1 tick read", branch, calls)
+	}
 
 	release()
 	idleCtx, cancelIdle := context.WithTimeout(context.Background(), testHangTimeout)
@@ -563,8 +564,8 @@ func TestSyncTimeoutsDoNotInterruptTickLanding(t *testing.T) {
 	if got := tickReadLoadSegment(t, env, seg.ID); got.State != "landed" {
 		t.Errorf("segment state after tick completed = %q, want landed", got.State)
 	}
-	if calls := env.gh.branchHeadCallCount(branch); calls != 1 {
-		t.Errorf("branch %s read %d times, want 1", branch, calls)
+	if calls := env.gh.branchHeadCallCount(branch); calls != 2 {
+		t.Errorf("branch %s read %d times after landing, want tick read plus delete_branch head check", branch, calls)
 	}
 }
 
@@ -618,4 +619,259 @@ func TestPeriodicTickSkipsTargetWithRunningTick(t *testing.T) {
 	}
 	release()
 	waitTickNowDone(t, tickDone)
+}
+
+type actorNetworkClient struct {
+	next github.Client
+	svc  *Service
+
+	mu         sync.Mutex
+	calls      []string
+	violations []string
+}
+
+var _ github.Client = (*actorNetworkClient)(nil)
+
+func (c *actorNetworkClient) record(method string) {
+	c.mu.Lock()
+	c.calls = append(c.calls, method)
+	c.mu.Unlock()
+	goid := currentGoroutineID()
+	if target, ok := c.svc.actorGoroutines()[goid]; ok {
+		c.mu.Lock()
+		c.violations = append(c.violations, method+" on actor "+target)
+		c.mu.Unlock()
+	}
+}
+
+func (c *actorNetworkClient) snapshot() ([]string, []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.calls...), append([]string(nil), c.violations...)
+}
+
+func (c *actorNetworkClient) BranchHead(ctx context.Context, branch string) (string, error) {
+	c.record("BranchHead")
+	return c.next.BranchHead(ctx, branch)
+}
+
+func (c *actorNetworkClient) CheckRuns(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error) {
+	c.record("CheckRuns")
+	return c.next.CheckRuns(ctx, sha, filter)
+}
+
+func (c *actorNetworkClient) CommitStatuses(ctx context.Context, sha string, contexts []string) ([]github.CommitStatus, error) {
+	c.record("CommitStatuses")
+	return c.next.CommitStatuses(ctx, sha, contexts)
+}
+
+func (c *actorNetworkClient) WorkflowRuns(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error) {
+	c.record("WorkflowRuns")
+	return c.next.WorkflowRuns(ctx, sha, filter)
+}
+
+func (c *actorNetworkClient) WorkflowRun(ctx context.Context, runID int64) (github.WorkflowRun, error) {
+	c.record("WorkflowRun")
+	return c.next.WorkflowRun(ctx, runID)
+}
+
+func (c *actorNetworkClient) RunJobs(ctx context.Context, runID int64) ([]github.Job, error) {
+	c.record("RunJobs")
+	return c.next.RunJobs(ctx, runID)
+}
+
+func (c *actorNetworkClient) InProgressJobs(ctx context.Context) (int, error) {
+	c.record("InProgressJobs")
+	return c.next.InProgressJobs(ctx)
+}
+
+func (c *actorNetworkClient) JobLog(ctx context.Context, jobID int64, maxBytes int64) (string, error) {
+	c.record("JobLog")
+	return c.next.JobLog(ctx, jobID, maxBytes)
+}
+
+func (c *actorNetworkClient) RequiredChecks(ctx context.Context, branch string) (github.RequiredChecks, error) {
+	c.record("RequiredChecks")
+	return c.next.RequiredChecks(ctx, branch)
+}
+
+func (c *actorNetworkClient) Runners(ctx context.Context, labels []string) (github.RunnerStatus, error) {
+	c.record("Runners")
+	return c.next.Runners(ctx, labels)
+}
+
+func (c *actorNetworkClient) EnsureCheckRequest(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error) {
+	c.record("EnsureCheckRequest")
+	return c.next.EnsureCheckRequest(ctx, req)
+}
+
+func (c *actorNetworkClient) CloseCheckRequest(ctx context.Context, number int) error {
+	c.record("CloseCheckRequest")
+	return c.next.CloseCheckRequest(ctx, number)
+}
+
+func (c *actorNetworkClient) DeleteBranch(ctx context.Context, branch string) error {
+	c.record("DeleteBranch")
+	return c.next.DeleteBranch(ctx, branch)
+}
+
+func (c *actorNetworkClient) CompareCommits(ctx context.Context, base, head string) (github.CommitRelation, error) {
+	c.record("CompareCommits")
+	return c.next.CompareCommits(ctx, base, head)
+}
+
+func (c *actorNetworkClient) UpdateRef(ctx context.Context, branch, sha string) error {
+	c.record("UpdateRef")
+	return c.next.UpdateRef(ctx, branch, sha)
+}
+
+func (c *actorNetworkClient) RerunFailedJobs(ctx context.Context, runID int64) (github.Rerun, error) {
+	c.record("RerunFailedJobs")
+	return c.next.RerunFailedJobs(ctx, runID)
+}
+
+func (c *actorNetworkClient) CancelRun(ctx context.Context, runID int64) error {
+	c.record("CancelRun")
+	return c.next.CancelRun(ctx, runID)
+}
+
+func installActorNetworkClient(env *landingTestEnv) *actorNetworkClient {
+	wrapper := &actorNetworkClient{next: env.gh, svc: env.svc}
+	env.svc.githubClient = wrapper
+	return wrapper
+}
+
+func requireOnlyUpdateRefViolations(t *testing.T, wrapper *actorNetworkClient, requiredCalls ...string) {
+	t.Helper()
+	calls, violations := wrapper.snapshot()
+	seen := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		seen[call] = true
+	}
+	for _, want := range requiredCalls {
+		if !seen[want] {
+			t.Errorf("GitHub method %s was not called; calls = %v", want, calls)
+		}
+	}
+	for _, violation := range violations {
+		if strings.HasPrefix(violation, "UpdateRef ") {
+			continue
+		}
+		t.Errorf("GitHub call on actor goroutine: %s", violation)
+	}
+}
+
+// TestTickGitHubCallsOffActorGoroutineExceptUpdateRef checks tick reads, failure logs, ancestry, breakage and landing keep GitHub calls off actor goroutines except the landing push.
+func TestTickGitHubCallsOffActorGoroutineExceptUpdateRef(t *testing.T) {
+	t.Run("check polling failure log and breakage", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		wrapper := installActorNetworkClient(env)
+		env.svc.tickExtension = &pipelineDeps{
+			svc:            env.svc,
+			arb:            env.arb,
+			act:            env.act,
+			repoRoot:       env.svc.repoRoot,
+			failureTimeout: env.svc.cfg.FailureTimeout,
+		}
+		env.gh.setBranch("main", "target-head")
+		env.seedTarget(t, "main", "target-head", nil)
+		env.gh.setRequiredChecks("main", github.RequiredChecks{
+			Checks:  []github.RequiredCheck{{Context: "ci", AppID: 9}, {Context: "legacy-status", AppID: 0}},
+			Sources: []string{"branch_protection"},
+		})
+		pr := 107
+		seg := env.seedSegment(t, "main", "train/main/audit-fail", "base-audit", "seg-audit", "checking", "segment", &pr, env.now)
+		env.gh.setBranch(seg.Branch, seg.Head)
+		started := env.now.Add(-2 * time.Minute)
+		ended := env.now.Add(-time.Minute)
+		env.gh.setCommitStatuses("target-head", github.CommitStatus{
+			Context: "legacy-status", State: "success", CreatedAt: env.now.Add(-3 * time.Minute),
+		})
+		env.gh.setCommitStatuses(seg.Head, github.CommitStatus{
+			Context: "legacy-status", State: "success", CreatedAt: env.now.Add(-3 * time.Minute),
+		})
+		env.gh.setCheckRuns("target-head", github.CheckRun{
+			ID: 11, Name: "ci", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 77, HeadSHA: "target-head", StartedAt: started, CompletedAt: ended,
+			DetailsURL: "https://example.test/checks/11",
+		})
+		env.gh.setCheckRuns(seg.Head, github.CheckRun{
+			ID: 21, Name: "ci", AppID: 9, Status: "completed", Conclusion: "failure",
+			CheckSuiteID: 88, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+			DetailsURL: "https://example.test/checks/21",
+		})
+		env.gh.setWorkflowRuns(
+			github.WorkflowRun{
+				ID: 900, Name: "ci", Event: "push", Status: "completed", Conclusion: "failure",
+				HeadSHA: "target-head", CheckSuiteID: 77, URL: "https://example.test/runs/900",
+			},
+			github.WorkflowRun{
+				ID: 901, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure",
+				HeadSHA: seg.Head, CheckSuiteID: 88, RunAttempt: 1, URL: "https://example.test/runs/901",
+				PullRequests: []int{pr},
+			},
+		)
+		env.gh.setJobs(900, github.Job{ID: 77, RunID: 900, Name: "ci", Status: "completed", Conclusion: "failure", URL: "https://example.test/jobs/77", Labels: []string{"ubuntu-latest"}})
+		env.gh.setJobs(901, github.Job{ID: 88, RunID: 901, Name: "ci", Status: "completed", Conclusion: "failure", URL: "https://example.test/jobs/88", Labels: []string{"ubuntu-latest"}})
+		env.gh.setJobLog(77, "--- FAIL: TestTarget\n")
+		env.gh.setJobLog(88, "--- FAIL: TestSegment\n")
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "failed" {
+			t.Fatalf("segment state = %q, want failed", got.State)
+		}
+		if target := env.loadTarget(t, "main"); target.BrokenAt == nil {
+			t.Fatalf("target after failing head checks = %+v, want broken", target)
+		}
+		requireOnlyUpdateRefViolations(t, wrapper, "RequiredChecks", "CheckRuns", "CommitStatuses", "WorkflowRuns", "RunJobs", "JobLog")
+	})
+
+	t.Run("ancestry", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		wrapper := installActorNetworkClient(env)
+		env.gh.setBranch("main", "external-head")
+		env.gh.setCompareFn(func(base, head string) (github.CommitRelation, error) {
+			return github.CommitDiverged, nil
+		})
+		env.seedTarget(t, "main", "external-head", func(row *targetRow) {
+			row.LastLandedHead = "base-0"
+			row.NextBase = "seg-head"
+		})
+		seg := env.seedSegment(t, "main", "train/main/audit-anc", "base-0", "seg-head", "passed", "segment", nil, env.now)
+		env.gh.setBranch(seg.Branch, seg.Head)
+		landingEnqueueLandAction(t, env, seg)
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "voided" {
+			t.Fatalf("segment state = %q, want voided", got.State)
+		}
+		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "CompareCommits")
+	})
+
+	t.Run("landing", func(t *testing.T) {
+		env := newLandingTestEnv(t, nil)
+		wrapper := installActorNetworkClient(env)
+		env.gh.setBranch("main", "base-land")
+		env.seedTarget(t, "main", "base-land", nil)
+		seg := env.seedSegment(t, "main", "train/main/audit-land", "base-land", "land-head", "passed", "segment", nil, env.now)
+		env.gh.setBranch(seg.Branch, seg.Head)
+
+		if err := env.svc.TickNow(context.Background(), "main"); err != nil {
+			t.Fatalf("TickNow: %v", err)
+		}
+		if got := env.loadSegment(t, seg.ID); got.State != "landed" {
+			t.Fatalf("segment state = %q, want landed", got.State)
+		}
+		attempts := env.gh.updateRefAttempts()
+		if len(attempts) != 1 || attempts[0].Branch != "main" || attempts[0].SHA != "land-head" {
+			t.Fatalf("UpdateRef attempts = %+v, want main->land-head", attempts)
+		}
+		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "UpdateRef")
+		env.waitIdle(t)
+		requireOnlyUpdateRefViolations(t, wrapper, "BranchHead", "UpdateRef")
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -444,8 +445,14 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		actor := env.actor(t, "main")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		var callCtxMu sync.Mutex
+		var callCtxErr error
 		env.gh.setUpdateRefFn(func(callCtx context.Context, branch, sha string) error {
 			cancel()
+			callCtxMu.Lock()
+			callCtxErr = callCtx.Err()
+			callCtxMu.Unlock()
+			env.svc.workCancel()
 			time.Sleep(50 * time.Millisecond)
 			return &github.Error{Kind: github.Auth, Status: 403, Message: "Forbidden"}
 		})
@@ -455,6 +462,12 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		}
 		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
 			t.Fatalf("waiting for actor idle: %v", err)
+		}
+		callCtxMu.Lock()
+		gotCallCtxErr := callCtxErr
+		callCtxMu.Unlock()
+		if gotCallCtxErr != nil {
+			t.Errorf("UpdateRef context error after caller cancel = %v, want nil", gotCallCtxErr)
 		}
 		lands := landActions(t, env)
 		if len(lands) != 1 || lands[0].Status != string(actionFailed) {
@@ -473,8 +486,14 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		actor := env.actor(t, "main")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		var callCtxMu sync.Mutex
+		var callCtxErr error
 		env.gh.setUpdateRefFn(func(callCtx context.Context, branch, sha string) error {
 			cancel()
+			callCtxMu.Lock()
+			callCtxErr = callCtx.Err()
+			callCtxMu.Unlock()
+			env.svc.workCancel()
 			time.Sleep(50 * time.Millisecond)
 			return nil
 		})
@@ -484,6 +503,12 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		}
 		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
 			t.Fatalf("waiting for actor idle: %v", err)
+		}
+		callCtxMu.Lock()
+		gotCallCtxErr := callCtxErr
+		callCtxMu.Unlock()
+		if gotCallCtxErr != nil {
+			t.Errorf("UpdateRef context error after caller cancel = %v, want nil", gotCallCtxErr)
 		}
 		if got := env.loadSegment(t, seg.ID); got.State != "landed" || got.Ended == nil {
 			t.Errorf("segment after canceled success = state %q ended %v, want landed", got.State, got.Ended)
@@ -507,8 +532,14 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		actor := env.actor(t, "main")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		var callCtxMu sync.Mutex
+		var callCtxErr error
 		env.gh.setUpdateRefFn(func(callCtx context.Context, branch, sha string) error {
 			cancel()
+			callCtxMu.Lock()
+			callCtxErr = callCtx.Err()
+			callCtxMu.Unlock()
+			env.svc.workCancel()
 			time.Sleep(50 * time.Millisecond)
 			return context.Canceled
 		})
@@ -518,6 +549,12 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		}
 		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
 			t.Fatalf("waiting for actor idle: %v", err)
+		}
+		callCtxMu.Lock()
+		gotCallCtxErr := callCtxErr
+		callCtxMu.Unlock()
+		if gotCallCtxErr != nil {
+			t.Errorf("UpdateRef context error after caller cancel = %v, want nil", gotCallCtxErr)
 		}
 		pending := pendingLandActions(t, env)
 		if len(pending) != 1 {
@@ -544,8 +581,14 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		actor := env.actor(t, "main")
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		var callCtxMu sync.Mutex
+		var callCtxErr error
 		env.gh.setUpdateRefFn(func(callCtx context.Context, branch, sha string) error {
 			cancel()
+			callCtxMu.Lock()
+			callCtxErr = callCtx.Err()
+			callCtxMu.Unlock()
+			env.svc.workCancel()
 			time.Sleep(50 * time.Millisecond)
 			return &github.Error{Kind: github.Auth, Status: 403, Message: "Forbidden"}
 		})
@@ -555,6 +598,12 @@ func TestRecordPushResultTimeoutAndCanceledContextWriteResult(t *testing.T) {
 		}
 		if err := actor.run(context.Background(), func() error { return nil }); err != nil {
 			t.Fatalf("waiting for actor idle: %v", err)
+		}
+		callCtxMu.Lock()
+		gotCallCtxErr := callCtxErr
+		callCtxMu.Unlock()
+		if gotCallCtxErr != nil {
+			t.Errorf("UpdateRef context error after caller cancel = %v, want nil", gotCallCtxErr)
 		}
 		row := env.loadActionRow(t, intentID)
 		if row.Status != string(actionPending) {
@@ -1951,7 +2000,12 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 	var releaseOnce sync.Once
 	releasePush := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releasePush()
+	var callCtxMu sync.Mutex
+	var pushCtx context.Context
 	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		callCtxMu.Lock()
+		pushCtx = ctx
+		callCtxMu.Unlock()
 		env.gh.setBranch("main", seg.Head)
 		enterOnce.Do(func() { close(entered) })
 		<-release
@@ -1978,6 +2032,15 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for Sync to return after caller disconnect")
+	}
+	callCtxMu.Lock()
+	gotPushCtx := pushCtx
+	callCtxMu.Unlock()
+	if gotPushCtx == nil {
+		t.Fatal("UpdateRef was not started")
+	}
+	if err := gotPushCtx.Err(); err != nil {
+		t.Errorf("UpdateRef context error after caller disconnect = %v, want nil", err)
 	}
 
 	type cancelResult struct {
@@ -2023,6 +2086,92 @@ func TestUnknownLandingSyncDisconnectThenCancelReturns409(t *testing.T) {
 	}
 	if lands := landActions(t, env); len(lands) != 1 || lands[0].Status != string(actionDone) {
 		t.Errorf("land actions = %+v, want one done", lands)
+	}
+}
+
+// TestUnknownLandingSyncServiceCancelDuringPush checks canceling the service context cancels the landing push context, leaves the unknown landing intent pending, and makes Sync return 500 with one service-stop INFO log.
+func TestUnknownLandingSyncServiceCancelDuringPush(t *testing.T) {
+	env := newLandingTestEnv(t, nil)
+	capture := &captureLogHandler{}
+	env.svc.logger = slog.New(capture)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", func(row *targetRow) { row.NextBase = "head-1" })
+	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	releasePush := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releasePush()
+	var callCtxMu sync.Mutex
+	var pushCtx context.Context
+	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		callCtxMu.Lock()
+		pushCtx = ctx
+		callCtxMu.Unlock()
+		enterOnce.Do(func() { close(entered) })
+		select {
+		case <-ctx.Done():
+			return &github.Error{Kind: github.GitHub, Status: 502, Message: "bad gateway", MayHaveSucceeded: true}
+		case <-release:
+			return &github.Error{Kind: github.GitHub, Status: 502, Message: "bad gateway", MayHaveSucceeded: true}
+		}
+	})
+
+	syncDone := make(chan error, 1)
+	go func() {
+		_, err := env.svc.Sync(context.Background(), SyncRequest{Target: "main"})
+		syncDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(testHangTimeout):
+		t.Fatal("timed out waiting for UpdateRef to start")
+	}
+	env.svc.workCancel()
+	callCtxMu.Lock()
+	gotPushCtx := pushCtx
+	callCtxMu.Unlock()
+	if gotPushCtx == nil {
+		t.Fatal("UpdateRef was not started")
+	}
+	select {
+	case <-gotPushCtx.Done():
+	case <-time.After(testHangTimeout):
+		t.Fatal("UpdateRef context was not canceled by service context cancel")
+	}
+	select {
+	case err := <-syncDone:
+		if err == nil {
+			t.Fatal("Sync error = nil, want service stop 500")
+		}
+		if _, status, _ := problemCode(t, err); status != http.StatusInternalServerError {
+			t.Errorf("Sync status = %d, want 500", status)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Sync to return after service context cancel")
+	}
+	releasePush()
+	env.waitIdle(t)
+	records := waitForLogRecords(t, capture, "train sync interrupted by service stop", 1)
+	if len(records) != 1 || records[0].level != slog.LevelInfo {
+		t.Fatalf("service stop log records = %+v, want one INFO", records)
+	}
+	for _, rec := range capture.snapshot() {
+		if rec.level == slog.LevelError {
+			t.Errorf("unexpected ERROR log after service context cancel: %+v", rec)
+		}
+	}
+	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
+		t.Errorf("segment after service context cancel = state %q ended %v, want passed", got.State, got.Ended)
+	}
+	pending := pendingLandActions(t, env)
+	if len(pending) != 1 {
+		t.Fatalf("land actions after service context cancel = %+v, want one pending", landActions(t, env))
+	}
+	if res := landingActionResult(t, pending[0]); res.UnknownAt == nil {
+		t.Errorf("pending result = %+v, want unknown_at", res)
 	}
 }
 
