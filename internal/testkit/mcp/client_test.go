@@ -122,7 +122,6 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 			"type": "object",
 			"properties": map[string]any{
 				"protocol_version": map[string]any{"type": "string"},
-				"progress_token":   map[string]any{},
 				"meta":             map[string]any{"type": "object"},
 				"arguments":        map[string]any{},
 			},
@@ -134,7 +133,6 @@ func (f *fixtureMCPServer) addTools(server *mcpsdk.Server) {
 		}
 		payload := map[string]any{
 			"protocol_version": req.ProtocolVersion(),
-			"progress_token":   req.Params.GetProgressToken(),
 			"meta":             req.Params.GetMeta(),
 			"arguments":        arguments,
 		}
@@ -305,15 +303,14 @@ func TestCallDecodesContentAndStructured(t *testing.T) {
 	}
 }
 
-// TestCallRawMapsProgressTokenAndMeta checks that call options become params._meta.
-func TestCallRawMapsProgressTokenAndMeta(t *testing.T) {
+// TestCallRawMapsMeta checks that call options become params._meta.
+func TestCallRawMapsMeta(t *testing.T) {
 	fixture := newFixtureMCPServer(t)
 	ctx := fixtureContext(t)
 	session := fixtureConnect(t, fixture, mcp.ConnectOptions{})
 
 	options := mcp.CallOptions{
-		ProgressToken: "token-7",
-		Meta:          map[string]any{"io.example/custom": "yes"},
+		Meta: map[string]any{"io.example/custom": "yes", "trace": "abc"},
 	}
 	result, err := session.CallRaw(ctx, "inspect", map[string]any{"answer": 42}, options)
 	if err != nil {
@@ -322,34 +319,22 @@ func TestCallRawMapsProgressTokenAndMeta(t *testing.T) {
 	if result.IsError {
 		t.Fatalf("CallRaw result is an error: %v", result.Content)
 	}
-	if result.Structured["progress_token"] != "token-7" {
-		t.Errorf("server saw progress token %v, want token-7", result.Structured["progress_token"])
-	}
 	meta, ok := result.Structured["meta"].(map[string]any)
 	if !ok {
 		t.Fatalf("server meta = %v, want an object", result.Structured["meta"])
 	}
-	if meta["progressToken"] != "token-7" {
-		t.Errorf("server meta progressToken = %v, want token-7", meta["progressToken"])
+	for key, want := range map[string]any{"io.example/custom": "yes", "trace": "abc"} {
+		if got := meta[key]; got != want {
+			t.Errorf("server meta %q = %v, want %v", key, got, want)
+		}
 	}
-	if meta["io.example/custom"] != "yes" {
-		t.Errorf("server meta custom entry = %v, want yes", meta["io.example/custom"])
+	wantMeta := map[string]any{"io.example/custom": "yes", "trace": "abc"}
+	wantArguments := map[string]any{"answer": float64(42)}
+	if !reflect.DeepEqual(result.Structured["arguments"], wantArguments) {
+		t.Errorf("server arguments = %v, want %v", result.Structured["arguments"], wantArguments)
 	}
-	if _, present := options.Meta["progressToken"]; present {
-		t.Error("CallRaw mutated the caller's Meta map")
-	}
-	if options.Meta["io.example/custom"] != "yes" || len(options.Meta) != 1 {
+	if !reflect.DeepEqual(options.Meta, wantMeta) {
 		t.Errorf("CallRaw mutated the caller's Meta map: %v", options.Meta)
-	}
-
-	fromMeta, err := session.CallRaw(ctx, "inspect", nil, mcp.CallOptions{
-		Meta: map[string]any{"progressToken": "meta-token"},
-	})
-	if err != nil {
-		t.Fatalf("CallRaw with meta token: %v", err)
-	}
-	if fromMeta.Structured["progress_token"] != "meta-token" {
-		t.Errorf("server saw progress token %v, want meta-token", fromMeta.Structured["progress_token"])
 	}
 }
 

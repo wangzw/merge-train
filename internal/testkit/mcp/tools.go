@@ -10,8 +10,6 @@ import (
 
 // CallOptions carries metadata for a tool call.
 type CallOptions struct {
-	// ProgressToken is placed in params._meta as progressToken when non-nil.
-	ProgressToken any
 	// Meta holds additional params._meta entries copied onto the request.
 	Meta map[string]any
 }
@@ -85,15 +83,12 @@ func (s *Session) ListTools(ctx context.Context) ([]Tool, error) {
 }
 
 func callMeta(opts CallOptions) mcpsdk.Meta {
-	if len(opts.Meta) == 0 && opts.ProgressToken == nil {
+	if len(opts.Meta) == 0 {
 		return nil
 	}
-	meta := make(mcpsdk.Meta, len(opts.Meta)+1)
+	meta := make(mcpsdk.Meta, len(opts.Meta))
 	for key, value := range opts.Meta {
 		meta[key] = value
-	}
-	if opts.ProgressToken != nil {
-		meta["progressToken"] = opts.ProgressToken
 	}
 	return meta
 }

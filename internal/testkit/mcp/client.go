@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -46,11 +47,21 @@ type ConnectOptions struct {
 	ProtocolVersion string
 }
 
-// Session is one connected MCP session. Call and ListTools may be used
-// concurrently; Close ends the session.
+// Session is one connected MCP session. Call, ListTools, ListEvents and
+// OpenEvents may be used concurrently; Close closes event streams and ends the
+// session.
 type Session struct {
-	sdk  *mcpsdk.ClientSession
-	http *http.Client
+	sdk      *mcpsdk.ClientSession
+	endpoint string
+	http     *http.Client
+
+	mu        sync.Mutex
+	streams   map[*EventStream]struct{}
+	nextEvent uint64
+	closed    bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Connect opens a session to the endpoint. The context bounds the handshake.
@@ -73,17 +84,44 @@ func (c *Client) Connect(ctx context.Context, opts ConnectOptions) (*Session, er
 	if err != nil {
 		return nil, err
 	}
-	return &Session{sdk: sdkSession, http: c.httpClient}, nil
+	return &Session{
+		sdk:      sdkSession,
+		endpoint: c.endpoint,
+		http:     c.httpClient,
+		streams:  make(map[*EventStream]struct{}),
+	}, nil
 }
 
-// Close closes the session and idle connections. It is idempotent.
+// Close closes all event streams, then the session and idle connections. It
+// is idempotent.
 func (s *Session) Close() error {
-	if s == nil || s.sdk == nil {
+	if s == nil {
 		return nil
 	}
-	err := s.sdk.Close()
+	s.closeOnce.Do(func() {
+		s.closeErr = s.close()
+	})
+	return s.closeErr
+}
+
+func (s *Session) close() error {
+	s.mu.Lock()
+	s.closed = true
+	streams := make([]*EventStream, 0, len(s.streams))
+	for stream := range s.streams {
+		streams = append(streams, stream)
+	}
+	s.mu.Unlock()
+
+	var errs []error
+	for _, stream := range streams {
+		errs = append(errs, stream.Close())
+	}
+	if s.sdk != nil {
+		errs = append(errs, s.sdk.Close())
+	}
 	if s.http != nil {
 		s.http.CloseIdleConnections()
 	}
-	return err
+	return errors.Join(errs...)
 }
