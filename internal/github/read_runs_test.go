@@ -563,6 +563,204 @@ func TestWorkflowRun(t *testing.T) {
 	})
 }
 
+// TestWorkflowRunAttempt checks attempt path construction, field mapping, not-found mapping, conditional cache reuse and discovery budget behavior.
+func TestWorkflowRunAttempt(t *testing.T) {
+	t.Run("maps fields path and discovery budget", func(t *testing.T) {
+		const runBody = `{
+			"id": 4242,
+			"name": "Build and test",
+			"event": "pull_request",
+			"status": "completed",
+			"conclusion": "failure",
+			"head_sha": "abc123def",
+			"head_branch": "feature/attempt",
+			"check_suite_id": 777,
+			"run_attempt": 2,
+			"run_started_at": "2024-03-04T05:06:07Z",
+			"updated_at": "2024-03-04T05:20:00Z",
+			"html_url": "https://github.example/owner/repo/actions/runs/4242"
+		}`
+		var (
+			mu   sync.Mutex
+			seen []pipeTestSeen
+		)
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			capture := pipeTestCapture(r)
+			mu.Lock()
+			seen = append(seen, capture)
+			mu.Unlock()
+			pipeTestWriteJSON(w, http.StatusOK, runBody)
+		}, func(cfg *Config) {
+			cfg.Budget = Budget{perTick: 1, limit: 5000, reserve: 500}
+		})
+		for i := 0; i < 2; i++ {
+			got, err := h.view.WorkflowRunAttempt(context.Background(), 4242, 2)
+			if err != nil {
+				t.Fatalf("WorkflowRunAttempt() error = %v, want nil", err)
+			}
+			if got.ID != 4242 || got.Name != "Build and test" || got.Event != "pull_request" ||
+				got.Status != "completed" || got.Conclusion != "failure" ||
+				got.HeadSHA != "abc123def" || got.HeadBranch != "feature/attempt" ||
+				got.CheckSuiteID != 777 || got.RunAttempt != 2 {
+				t.Fatalf("WorkflowRunAttempt() = %+v, want decoded attempt fields", got)
+			}
+			wantStarted := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+			wantUpdated := time.Date(2024, 3, 4, 5, 20, 0, 0, time.UTC)
+			if !got.StartedAt.Equal(wantStarted) || !got.UpdatedAt.Equal(wantUpdated) {
+				t.Fatalf("times = %v/%v, want %v/%v", got.StartedAt, got.UpdatedAt, wantStarted, wantUpdated)
+			}
+			if got.URL != "https://github.example/owner/repo/actions/runs/4242" {
+				t.Fatalf("URL = %q, want run HTML URL", got.URL)
+			}
+		}
+		if used := h.view.tick.count(); used != 0 {
+			t.Fatalf("tick count after discovery = %d, want 0", used)
+		}
+		mu.Lock()
+		captured := append([]pipeTestSeen(nil), seen...)
+		mu.Unlock()
+		if len(captured) != 2 {
+			t.Fatalf("requests = %d, want 2", len(captured))
+		}
+		for i, req := range captured {
+			if req.method != http.MethodGet || req.path != "/repos/owner/repo/actions/runs/4242/attempts/2" {
+				t.Fatalf("request %d = %s %s, want GET /repos/owner/repo/actions/runs/4242/attempts/2", i, req.method, req.path)
+			}
+		}
+	})
+
+	t.Run("404 is not-found", func(t *testing.T) {
+		var requests atomic.Int32
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+		}, nil)
+		got, err := h.view.WorkflowRunAttempt(context.Background(), 999, 1)
+		classified := readRunsTestRequireErrorKind(t, err, NotFound)
+		if classified.Status != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", classified.Status)
+		}
+		if got.ID != 0 || got.HeadBranch != "" {
+			t.Fatalf("run = %+v, want zero value", got)
+		}
+		if requests.Load() != 1 {
+			t.Fatalf("requests = %d, want 1", requests.Load())
+		}
+	})
+
+	t.Run("304 reuses cached attempt", func(t *testing.T) {
+		const (
+			body = `{"id":7,"head_sha":"sha-run","head_branch":"feature/cache","run_attempt":2}`
+			etag = `"run-attempt-7-2-v1"`
+		)
+		var (
+			mu           sync.Mutex
+			conditionals []string
+			signals      []int
+		)
+		h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+			cond := r.Header.Get("If-None-Match")
+			mu.Lock()
+			conditionals = append(conditionals, cond)
+			if cond == etag {
+				signals = append(signals, http.StatusNotModified)
+				mu.Unlock()
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			signals = append(signals, http.StatusOK)
+			mu.Unlock()
+			w.Header().Set("ETag", etag)
+			pipeTestWriteJSON(w, http.StatusOK, body)
+		}, nil)
+		first, err := h.view.WorkflowRunAttempt(context.Background(), 7, 2)
+		if err != nil {
+			t.Fatalf("first WorkflowRunAttempt() error = %v, want nil", err)
+		}
+		second, err := h.view.WorkflowRunAttempt(context.Background(), 7, 2)
+		if err != nil {
+			t.Fatalf("second WorkflowRunAttempt() error = %v, want nil", err)
+		}
+		for _, got := range []WorkflowRun{first, second} {
+			if got.ID != 7 || got.HeadSHA != "sha-run" || got.HeadBranch != "feature/cache" || got.RunAttempt != 2 {
+				t.Fatalf("attempt = %+v, want id 7 head sha-run branch feature/cache attempt 2", got)
+			}
+		}
+		mu.Lock()
+		gotConditionals := append([]string(nil), conditionals...)
+		gotSignals := append([]int(nil), signals...)
+		mu.Unlock()
+		if !reflect.DeepEqual(gotConditionals, []string{"", etag}) {
+			t.Fatalf("If-None-Match = %v, want [\"\" %q]", gotConditionals, etag)
+		}
+		if !reflect.DeepEqual(gotSignals, []int{http.StatusOK, http.StatusNotModified}) {
+			t.Fatalf("statuses = %v, want [200 304]", gotSignals)
+		}
+	})
+}
+
+// TestWorkflowRunHeadBranch checks head_branch decoding is present, null and missing across run list, single run and attempt reads.
+func TestWorkflowRunHeadBranch(t *testing.T) {
+	h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/owner/repo/actions/runs":
+			pipeTestWriteJSON(w, http.StatusOK, `{"workflow_runs":[
+				{"id":1,"head_sha":"sha-h","head_branch":"feature/one"},
+				{"id":2,"head_sha":"sha-h","head_branch":null},
+				{"id":3,"head_sha":"sha-h"}
+			]}`)
+		case "/repos/owner/repo/actions/runs/1":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":1,"head_branch":"feature/one"}`)
+		case "/repos/owner/repo/actions/runs/2":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":2,"head_branch":null}`)
+		case "/repos/owner/repo/actions/runs/3":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":3}`)
+		case "/repos/owner/repo/actions/runs/1/attempts/2":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":1,"run_attempt":2,"head_branch":"feature/one"}`)
+		case "/repos/owner/repo/actions/runs/2/attempts/1":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":2,"run_attempt":1,"head_branch":null}`)
+		case "/repos/owner/repo/actions/runs/3/attempts/1":
+			pipeTestWriteJSON(w, http.StatusOK, `{"id":3,"run_attempt":1}`)
+		default:
+			pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+		}
+	}, nil)
+	ctx := context.Background()
+	runs, err := h.view.WorkflowRuns(ctx, "sha-h", RunFilter{})
+	if err != nil {
+		t.Fatalf("WorkflowRuns() error = %v", err)
+	}
+	if len(runs) != 3 || runs[0].HeadBranch != "feature/one" || runs[1].HeadBranch != "" || runs[2].HeadBranch != "" {
+		t.Fatalf("WorkflowRuns() branches = %+v, want feature/one, empty, empty", runs)
+	}
+	for _, tc := range []struct {
+		id      int64
+		attempt int
+		want    string
+	}{
+		{1, 0, "feature/one"},
+		{2, 0, ""},
+		{3, 0, ""},
+		{1, 2, "feature/one"},
+		{2, 1, ""},
+		{3, 1, ""},
+	} {
+		var got WorkflowRun
+		if tc.attempt == 0 {
+			got, err = h.view.WorkflowRun(ctx, tc.id)
+		} else {
+			got, err = h.view.WorkflowRunAttempt(ctx, tc.id, tc.attempt)
+		}
+		if err != nil {
+			t.Fatalf("read run %d attempt %d: %v", tc.id, tc.attempt, err)
+		}
+		if got.HeadBranch != tc.want {
+			t.Fatalf("run %d attempt %d HeadBranch = %q, want %q", tc.id, tc.attempt, got.HeadBranch, tc.want)
+		}
+	}
+}
+
 // TestRunJobs checks job pagination, step and label mapping, cache reuse, and errors.
 func TestRunJobs(t *testing.T) {
 	t.Run("maps jobs steps labels and concatenates pages", func(t *testing.T) {

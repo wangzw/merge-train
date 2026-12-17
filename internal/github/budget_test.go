@@ -399,6 +399,12 @@ func TestPublicMethodReserveBoundaries(t *testing.T) {
 		}() {
 			t.Fatalf("Runners at reserve error = %v, want rate-limited", err)
 		}
+		if _, err := h.view.WorkflowRunAttempt(context.Background(), 4242, 1); func() bool {
+			kind, ok := KindOf(err)
+			return !ok || kind != RateLimited
+		}() {
+			t.Fatalf("WorkflowRunAttempt at reserve error = %v, want rate-limited", err)
+		}
 		mu.Lock()
 		count := len(requests)
 		mu.Unlock()

@@ -22,7 +22,7 @@ func purposeForMethod(method string) requestPurpose {
 		return emergency
 	case "EnsureCheckRequest", "RerunFailedJobs":
 		return write
-	case "Runners", "InProgressJobs":
+	case "Runners", "InProgressJobs", "WorkflowRunAttempt":
 		return discovery
 	case "BranchHead", "JobLog", "CheckRuns", "CommitStatuses", "WorkflowRuns",
 		"WorkflowRun", "RunJobs", "RequiredChecks", "CompareCommits":

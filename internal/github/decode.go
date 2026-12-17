@@ -186,6 +186,7 @@ type rawWorkflowRun struct {
 	Status       string          `json:"status"`
 	Conclusion   string          `json:"conclusion"`
 	HeadSHA      string          `json:"head_sha"`
+	HeadBranch   string          `json:"head_branch"`
 	CheckSuiteID int64           `json:"check_suite_id"`
 	RunAttempt   int             `json:"run_attempt"`
 	RunStartedAt githubTimestamp `json:"run_started_at"`
@@ -204,6 +205,7 @@ func (r rawWorkflowRun) workflowRun() WorkflowRun {
 		Status:       r.Status,
 		Conclusion:   r.Conclusion,
 		HeadSHA:      r.HeadSHA,
+		HeadBranch:   r.HeadBranch,
 		CheckSuiteID: r.CheckSuiteID,
 		RunAttempt:   r.RunAttempt,
 		StartedAt:    r.RunStartedAt.Time,

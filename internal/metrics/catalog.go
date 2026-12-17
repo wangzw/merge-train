@@ -54,7 +54,7 @@ func buildCatalog() []metricDef {
 		"observe.report", "observe.metrics",
 	}
 	githubMethods := []string{
-		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun",
+		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun", "WorkflowRunAttempt",
 		"RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners",
 		"CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef",
 		"RerunFailedJobs", "CancelRun",

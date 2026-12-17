@@ -26,6 +26,7 @@ type actionsFakeGitHub struct {
 	cancelFn      func(ctx context.Context, runID int64) error
 	rerunFn       func(ctx context.Context, runID int64) (github.Rerun, error)
 	workflowRunFn func(ctx context.Context, runID int64) (github.WorkflowRun, error)
+	attemptFn     func(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error)
 }
 
 var _ github.Client = (*actionsFakeGitHub)(nil)
@@ -98,6 +99,16 @@ func (f *actionsFakeGitHub) WorkflowRun(ctx context.Context, runID int64) (githu
 		return fn(ctx, runID)
 	}
 	return f.fakeGitHub.WorkflowRun(ctx, runID)
+}
+
+func (f *actionsFakeGitHub) WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error) {
+	f.mu.Lock()
+	fn := f.attemptFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, runID, attempt)
+	}
+	return f.fakeGitHub.WorkflowRunAttempt(ctx, runID, attempt)
 }
 
 func (f *actionsFakeGitHub) setRunAttempt(runID int64, attempt int) {

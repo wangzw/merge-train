@@ -18,6 +18,8 @@ type Client interface {
 	WorkflowRuns(ctx context.Context, sha string, filter RunFilter) ([]WorkflowRun, error)
 	// WorkflowRun returns the workflow run with the given ID.
 	WorkflowRun(ctx context.Context, runID int64) (WorkflowRun, error)
+	// WorkflowRunAttempt returns the given attempt of the workflow run with the given ID.
+	WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (WorkflowRun, error)
 	// RunJobs returns every job of the workflow run with the given ID.
 	RunJobs(ctx context.Context, runID int64) ([]Job, error)
 	// InProgressJobs returns the number of hosted jobs that are queued or in progress.
@@ -140,6 +142,8 @@ type WorkflowRun struct {
 	Conclusion string
 	// HeadSHA is the commit the run ran on.
 	HeadSHA string
+	// HeadBranch is the branch that triggered the run; empty when GitHub did not provide it.
+	HeadBranch string
 	// CheckSuiteID is the check suite associated with the run.
 	CheckSuiteID int64
 	// RunAttempt is the run attempt number.

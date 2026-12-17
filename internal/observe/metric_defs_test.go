@@ -62,7 +62,7 @@ func catalogTestExpectedDefinitions() []catalogTestWant {
 	}
 	eventsWaitOperations := []string{"train.events", "observe.changes"}
 	methods := []string{
-		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun",
+		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun", "WorkflowRunAttempt",
 		"RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners",
 		"CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef",
 		"RerunFailedJobs", "CancelRun",

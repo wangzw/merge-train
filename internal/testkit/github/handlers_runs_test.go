@@ -1,6 +1,7 @@
 package github
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,6 +27,7 @@ type runsTestWorkflowRun struct {
 	Status       string                   `json:"status"`
 	Conclusion   *string                  `json:"conclusion"`
 	HeadSHA      string                   `json:"head_sha"`
+	HeadBranch   *string                  `json:"head_branch"`
 	CheckSuiteID int64                    `json:"check_suite_id"`
 	RunAttempt   int                      `json:"run_attempt"`
 	RunStartedAt *string                  `json:"run_started_at"`
@@ -515,6 +517,144 @@ func TestSingleWorkflowRunRead404AndConditional(t *testing.T) {
 		if errBody["message"] == "" {
 			t.Fatalf("GET %s 404 body = %q, want message", missing, body)
 		}
+	}
+}
+
+// TestWorkflowRunAttemptEndpointRerunHistoryAndHeadBranch checks attempt routing, rerun snapshots, missing attempts, conditionals and head_branch serialization.
+func TestWorkflowRunAttemptEndpointRerunHistoryAndHeadBranch(t *testing.T) {
+	start := time.Date(2026, 7, 8, 9, 10, 11, 0, time.UTC)
+	clk := clock.NewClock(start)
+	f := newCoreTestFake(t, func(cfg *Config) { cfg.Clock = clk })
+	f.SetWorkflowRuns(
+		WorkflowRun{
+			ID: 7001, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure",
+			HeadSHA: "head-a", HeadBranch: "train/main/seg-1", CheckSuiteID: 701, RunAttempt: 1,
+			StartedAt: start.Add(-10 * time.Minute), UpdatedAt: start.Add(-2 * time.Minute),
+			URL: "https://example.test/runs/7001", PullRequests: []int{12},
+		},
+		WorkflowRun{
+			ID: 7002, Name: "ci", Event: "push", Status: "completed", Conclusion: "success",
+			HeadSHA: "head-b", CheckSuiteID: 702, RunAttempt: 1,
+			StartedAt: start, UpdatedAt: start,
+		},
+	)
+
+	attempt1Path := "/repos/acme/project/actions/runs/7001/attempts/1"
+	resp, body := coreDoRequest(t, f, http.MethodGet, attempt1Path, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("attempt 1 read status = %d, body=%q", resp.StatusCode, body)
+	}
+	var attempt1 runsTestWorkflowRun
+	coreDecodeBody(t, body, &attempt1)
+	if attempt1.ID != 7001 || attempt1.RunAttempt != 1 || attempt1.Status != "completed" || attempt1.Conclusion == nil || *attempt1.Conclusion != "failure" {
+		t.Fatalf("attempt 1 = %+v", attempt1)
+	}
+	if attempt1.UpdatedAt == nil || *attempt1.UpdatedAt != formatTimestamp(start.Add(-2*time.Minute)) {
+		t.Fatalf("attempt 1 updated_at = %v, want %s", attempt1.UpdatedAt, formatTimestamp(start.Add(-2*time.Minute)))
+	}
+	if attempt1.HeadBranch == nil || *attempt1.HeadBranch != "train/main/seg-1" {
+		t.Fatalf("attempt 1 head_branch = %v, want train/main/seg-1", attempt1.HeadBranch)
+	}
+	etag := resp.Header.Get("ETag")
+	if !runsTestStrongETag.MatchString(etag) {
+		t.Fatalf("attempt ETag = %q", etag)
+	}
+	notModified, body304 := coreDoRequest(t, f, http.MethodGet, attempt1Path, nil, http.Header{"If-None-Match": []string{etag}})
+	if notModified.StatusCode != http.StatusNotModified || len(body304) != 0 || notModified.Header.Get("ETag") != etag {
+		t.Fatalf("conditional attempt status=%d ETag=%q body=%q", notModified.StatusCode, notModified.Header.Get("ETag"), body304)
+	}
+
+	t1 := start.Add(10 * time.Minute)
+	clk.Advance(10 * time.Minute)
+	resp, body = coreDoRequest(t, f, http.MethodPost, "/repos/acme/project/actions/runs/7001/rerun-failed-jobs", nil, nil)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("rerun status = %d, body=%q", resp.StatusCode, body)
+	}
+
+	resp, body = coreDoRequest(t, f, http.MethodGet, attempt1Path, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("attempt 1 after rerun status = %d, body=%q", resp.StatusCode, body)
+	}
+	var saved runsTestWorkflowRun
+	coreDecodeBody(t, body, &saved)
+	if saved.RunAttempt != 1 || saved.Status != "completed" || saved.Conclusion == nil || *saved.Conclusion != "failure" {
+		t.Fatalf("saved attempt 1 = %+v", saved)
+	}
+	if saved.UpdatedAt == nil || *saved.UpdatedAt != formatTimestamp(start.Add(-2*time.Minute)) {
+		t.Fatalf("saved attempt 1 updated_at = %v, want its own end time", saved.UpdatedAt)
+	}
+
+	attempt2Path := "/repos/acme/project/actions/runs/7001/attempts/2"
+	resp, body = coreDoRequest(t, f, http.MethodGet, attempt2Path, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("attempt 2 read status = %d, body=%q", resp.StatusCode, body)
+	}
+	var attempt2 runsTestWorkflowRun
+	coreDecodeBody(t, body, &attempt2)
+	if attempt2.RunAttempt != 2 || attempt2.Status != "queued" || attempt2.Conclusion != nil {
+		t.Fatalf("attempt 2 = %+v, want queued without conclusion", attempt2)
+	}
+	if attempt2.RunStartedAt == nil || *attempt2.RunStartedAt != formatTimestamp(t1) {
+		t.Fatalf("attempt 2 started_at = %v, want %s", attempt2.RunStartedAt, formatTimestamp(t1))
+	}
+
+	f.SetWorkflowRuns(
+		WorkflowRun{
+			ID: 7001, Name: "ci", Event: "pull_request", Status: "in_progress",
+			HeadSHA: "head-a", HeadBranch: "train/main/seg-1", CheckSuiteID: 701, RunAttempt: 2,
+			StartedAt: t1, UpdatedAt: t1, URL: "https://example.test/runs/7001", PullRequests: []int{12},
+		},
+		WorkflowRun{
+			ID: 7002, Name: "ci", Event: "push", Status: "completed", Conclusion: "success",
+			HeadSHA: "head-b", CheckSuiteID: 702, RunAttempt: 1,
+			StartedAt: start, UpdatedAt: start,
+		},
+	)
+	resp, body = coreDoRequest(t, f, http.MethodGet, attempt2Path, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("attempt 2 in-progress read status = %d, body=%q", resp.StatusCode, body)
+	}
+	coreDecodeBody(t, body, &attempt2)
+	if attempt2.RunAttempt != 2 || attempt2.Status != "in_progress" || attempt2.Conclusion != nil {
+		t.Fatalf("attempt 2 in progress = %+v", attempt2)
+	}
+	resp, body = coreDoRequest(t, f, http.MethodGet, attempt1Path, nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("saved attempt 1 after update status = %d, body=%q", resp.StatusCode, body)
+	}
+	coreDecodeBody(t, body, &saved)
+	if saved.RunAttempt != 1 || saved.Conclusion == nil || *saved.Conclusion != "failure" || saved.UpdatedAt == nil || *saved.UpdatedAt != formatTimestamp(start.Add(-2*time.Minute)) {
+		t.Fatalf("saved attempt 1 after update = %+v", saved)
+	}
+
+	for _, missing := range []string{
+		"/repos/acme/project/actions/runs/7001/attempts/0",
+		"/repos/acme/project/actions/runs/7001/attempts/3",
+		"/repos/acme/project/actions/runs/9999/attempts/1",
+		"/repos/acme/project/actions/runs/7001/attempts/bad",
+		"/repos/acme/project/actions/runs/bad/attempts/1",
+	} {
+		resp, body := coreDoRequest(t, f, http.MethodGet, missing, nil, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want 404, body=%q", missing, resp.StatusCode, body)
+		}
+	}
+
+	resp, body = coreDoRequest(t, f, http.MethodGet, "/repos/acme/project/actions/runs/7002/attempts/1", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("null head_branch read status = %d, body=%q", resp.StatusCode, body)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("decoding attempt body: %v", err)
+	}
+	if value, ok := raw["head_branch"]; !ok || string(value) != "null" {
+		t.Fatalf("head_branch = %q present=%v, want null", value, ok)
+	}
+	var nullRun runsTestWorkflowRun
+	coreDecodeBody(t, body, &nullRun)
+	if nullRun.HeadBranch != nil {
+		t.Fatalf("head_branch = %v, want nil", nullRun.HeadBranch)
 	}
 }
 

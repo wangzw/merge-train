@@ -584,6 +584,17 @@ func (f *fakeGitHub) WorkflowRun(ctx context.Context, runID int64) (github.Workf
 	return github.WorkflowRun{}, &github.Error{Kind: github.NotFound, Status: 404, Message: fmt.Sprintf("run %d not found", runID)}
 }
 
+func (f *fakeGitHub) WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, run := range f.runs {
+		if run.ID == runID && run.RunAttempt == attempt {
+			return run, nil
+		}
+	}
+	return github.WorkflowRun{}, &github.Error{Kind: github.NotFound, Status: 404, Message: fmt.Sprintf("run %d attempt %d not found", runID, attempt)}
+}
+
 func (f *fakeGitHub) RunJobs(ctx context.Context, runID int64) ([]github.Job, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

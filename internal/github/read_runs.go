@@ -49,6 +49,17 @@ func (v *clientView) WorkflowRun(ctx context.Context, runID int64) (WorkflowRun,
 	return decodeWorkflowRun(body)
 }
 
+// WorkflowRunAttempt returns the given attempt of the workflow run with the given ID.
+func (v *clientView) WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (WorkflowRun, error) {
+	path := v.readRunsRepoPath("/actions/runs/" + strconv.FormatInt(runID, 10) +
+		"/attempts/" + strconv.Itoa(attempt))
+	var body json.RawMessage
+	if err := v.getJSON(ctx, "WorkflowRunAttempt", path, nil, true, &body); err != nil {
+		return WorkflowRun{}, err
+	}
+	return decodeWorkflowRun(body)
+}
+
 // RunJobs returns every job of the workflow run with the given ID.
 func (v *clientView) RunJobs(ctx context.Context, runID int64) ([]Job, error) {
 	path := v.readRunsRepoPath("/actions/runs/" + strconv.FormatInt(runID, 10) + "/jobs")

@@ -9,6 +9,7 @@ import (
 func init() {
 	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/runs", true, listWorkflowRunsHandler)
 	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/runs/{run_id}", false, getWorkflowRunHandler)
+	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}", false, getWorkflowRunAttemptHandler)
 	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/runs/{run_id}/jobs", true, listJobsHandler)
 	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs", false, jobLogsHandler)
 	registerRoute(http.MethodGet, "/repos/{owner}/{repo}/actions/jobs/{job_id}/logs/content", false, jobLogContentHandler)
@@ -27,6 +28,7 @@ type onlineWorkflowRun struct {
 	Status       string                 `json:"status"`
 	Conclusion   *string                `json:"conclusion"`
 	HeadSHA      string                 `json:"head_sha"`
+	HeadBranch   *string                `json:"head_branch"`
 	CheckSuiteID int64                  `json:"check_suite_id"`
 	RunAttempt   int                    `json:"run_attempt"`
 	RunStartedAt *string                `json:"run_started_at"`
@@ -82,6 +84,7 @@ func toOnlineWorkflowRun(run WorkflowRun) onlineWorkflowRun {
 		Status:       run.Status,
 		Conclusion:   optionalString(run.Conclusion),
 		HeadSHA:      run.HeadSHA,
+		HeadBranch:   optionalString(run.HeadBranch),
 		CheckSuiteID: run.CheckSuiteID,
 		RunAttempt:   run.RunAttempt,
 		RunStartedAt: optionalTimestamp(run.StartedAt),
@@ -136,6 +139,22 @@ func getWorkflowRunHandler(f *FakeGitHub, req *routeRequest) routeResponse {
 		return errorResponse(http.StatusNotFound, "Not Found")
 	}
 	run, found := f.store.runByID(runID)
+	if !found {
+		return errorResponse(http.StatusNotFound, "Not Found")
+	}
+	return jsonResponse(http.StatusOK, toOnlineWorkflowRun(run))
+}
+
+func getWorkflowRunAttemptHandler(f *FakeGitHub, req *routeRequest) routeResponse {
+	runID, ok := parsePathID(req.Params["run_id"])
+	if !ok {
+		return errorResponse(http.StatusNotFound, "Not Found")
+	}
+	attempt, err := strconv.Atoi(req.Params["attempt_number"])
+	if err != nil {
+		return errorResponse(http.StatusNotFound, "Not Found")
+	}
+	run, found := f.store.runAttemptByID(runID, attempt)
 	if !found {
 		return errorResponse(http.StatusNotFound, "Not Found")
 	}

@@ -35,7 +35,7 @@ var (
 	l3rpCheckSuites     = map[string]int64{"alpha": 101, "beta": 102, "zeta": 101}
 	l3rpCheckIDOffsets  = map[string]int64{"alpha": 1, "beta": 21, "zeta": 2}
 	l3rpFailureActions  = []string{"retry", "accept", "cancel", "timeout", "superseded", "urgent_insert", "target_changed", "branch_changed", "target_missing"}
-	l3rpGitHubMethods   = []string{"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun", "RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners", "CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef", "RerunFailedJobs", "CancelRun"}
+	l3rpGitHubMethods   = []string{"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun", "WorkflowRunAttempt", "RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners", "CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef", "RerunFailedJobs", "CancelRun"}
 	l3rpProcessHists    = []string{"merge_train_operation_duration_seconds", "merge_train_events_wait_seconds", "merge_train_github_request_duration_seconds", "merge_train_tick_duration_seconds"}
 	l3rpLongBounds      = []float64{5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200}
 	l3rpShortBounds     = []float64{1, 5, 15, 30, 60, 120, 300, 600, 1800}

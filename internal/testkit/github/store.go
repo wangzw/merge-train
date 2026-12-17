@@ -28,6 +28,7 @@ type store struct {
 	checks           map[string][]CheckRun
 	statuses         map[string][]Status
 	runs             []WorkflowRun
+	runAttempts      map[int64]map[int]WorkflowRun
 	jobs             map[int64][]Job
 	jobLogs          map[int64]string
 	inProgressJobs   int
@@ -44,6 +45,7 @@ func newStore() *store {
 		pushRestrictions: make(map[string]string),
 		checks:           make(map[string][]CheckRun),
 		statuses:         make(map[string][]Status),
+		runAttempts:      make(map[int64]map[int]WorkflowRun),
 		jobs:             make(map[int64][]Job),
 		jobLogs:          make(map[int64]string),
 		nextPullNumber:   1,
@@ -333,6 +335,31 @@ func (s *store) runnersSnapshot() []Runner {
 	return out
 }
 
+func (s *store) runAttemptByID(runID int64, attempt int) (WorkflowRun, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := -1
+	for i := range s.runs {
+		if s.runs[i].ID == runID {
+			index = i
+			break
+		}
+	}
+	if index >= 0 {
+		if attempt == s.runs[index].RunAttempt {
+			return cloneWorkflowRun(s.runs[index]), true
+		}
+		if saved, ok := s.runAttempts[runID][attempt]; ok {
+			return cloneWorkflowRun(saved), true
+		}
+		return WorkflowRun{}, false
+	}
+	if run, _, ok := s.syntheticStateLocked(); ok && run.ID == runID && run.RunAttempt == attempt {
+		return run, true
+	}
+	return WorkflowRun{}, false
+}
+
 func (s *store) runByID(runID int64) (WorkflowRun, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -426,6 +453,13 @@ func (s *store) rerunFailedJobs(runID int64, now time.Time) (WorkflowRun, bool) 
 	if index < 0 {
 		return WorkflowRun{}, false
 	}
+	if s.runAttempts == nil {
+		s.runAttempts = make(map[int64]map[int]WorkflowRun)
+	}
+	if s.runAttempts[runID] == nil {
+		s.runAttempts[runID] = make(map[int]WorkflowRun)
+	}
+	s.runAttempts[runID][s.runs[index].RunAttempt] = cloneWorkflowRun(s.runs[index])
 	s.runs[index].RunAttempt++
 	s.runs[index].Status = "queued"
 	s.runs[index].Conclusion = ""

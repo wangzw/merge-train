@@ -86,7 +86,7 @@ func metricEventsWaitOperationValues() []string {
 
 func metricGitHubMethodValues() []string {
 	return []string{
-		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun",
+		"BranchHead", "CheckRuns", "CommitStatuses", "WorkflowRuns", "WorkflowRun", "WorkflowRunAttempt",
 		"RunJobs", "InProgressJobs", "JobLog", "RequiredChecks", "Runners",
 		"CompareCommits", "EnsureCheckRequest", "CloseCheckRequest", "DeleteBranch", "UpdateRef",
 		"RerunFailedJobs", "CancelRun",

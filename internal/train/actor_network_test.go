@@ -675,6 +675,11 @@ func (c *actorNetworkClient) WorkflowRun(ctx context.Context, runID int64) (gith
 	return c.next.WorkflowRun(ctx, runID)
 }
 
+func (c *actorNetworkClient) WorkflowRunAttempt(ctx context.Context, runID int64, attempt int) (github.WorkflowRun, error) {
+	c.record("WorkflowRunAttempt")
+	return c.next.WorkflowRunAttempt(ctx, runID, attempt)
+}
+
 func (c *actorNetworkClient) RunJobs(ctx context.Context, runID int64) ([]github.Job, error) {
 	c.record("RunJobs")
 	return c.next.RunJobs(ctx, runID)

@@ -110,6 +110,8 @@ type WorkflowRun struct {
 	Conclusion string `json:"conclusion"`
 	// HeadSHA is the commit the run ran on.
 	HeadSHA string `json:"head_sha"`
+	// HeadBranch is the branch that triggered the run; empty is serialized as null.
+	HeadBranch string `json:"head_branch"`
 	// CheckSuiteID is the associated check suite identifier.
 	CheckSuiteID int64 `json:"check_suite_id"`
 	// RunAttempt is the attempt number.
