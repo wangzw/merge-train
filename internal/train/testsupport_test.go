@@ -18,6 +18,7 @@ import (
 
 	"github.com/wangzw/merge-train/internal/clock"
 	"github.com/wangzw/merge-train/internal/github"
+	testkitrepo "github.com/wangzw/merge-train/internal/testkit/repo"
 )
 
 const supportTestTimeText = "2026-12-14T09:00:00Z"
@@ -706,6 +707,7 @@ func newTestGitRepo(t *testing.T) *testGitRepo {
 	dir := t.TempDir()
 	repo := &testGitRepo{t: t, dir: dir}
 	repo.MustRun("init", "-b", "main")
+	testkitrepo.DisableAutoMaintenance(t, "git", dir, repo.gitEnv())
 	return repo
 }
 
@@ -713,10 +715,8 @@ func (r *testGitRepo) Dir() string {
 	return r.dir
 }
 
-func (r *testGitRepo) gitCommand(args ...string) (string, error) {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = r.dir
-	cmd.Env = append(os.Environ(),
+func (r *testGitRepo) gitEnv() []string {
+	return append(os.Environ(),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
@@ -727,6 +727,12 @@ func (r *testGitRepo) gitCommand(args ...string) (string, error) {
 		"GIT_AUTHOR_DATE="+supportTestTimeText,
 		"GIT_COMMITTER_DATE="+supportTestTimeText,
 	)
+}
+
+func (r *testGitRepo) gitCommand(args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = r.dir
+	cmd.Env = r.gitEnv()
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }

@@ -8,22 +8,32 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	testkitrepo "github.com/wangzw/merge-train/internal/testkit/repo"
 )
 
-func projectTestGit(t *testing.T, dir string, args ...string) {
+func projectTestGitEnv(t *testing.T, dir string, args ...string) []string {
 	t.Helper()
+	env := hostTestIsolatedEnv(t, nil)
 	commandArgs := append([]string{"-C", dir}, args...)
 	cmd := exec.Command("git", commandArgs...)
-	cmd.Env = hostTestIsolatedEnv(t, nil)
+	cmd.Env = env
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, output)
 	}
+	return env
+}
+
+func projectTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	projectTestGitEnv(t, dir, args...)
 }
 
 func projectTestRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	projectTestGit(t, root, "init", "-q")
+	env := projectTestGitEnv(t, root, "init", "-q")
+	testkitrepo.DisableAutoMaintenance(t, "git", root, env)
 	return root
 }
 
@@ -51,7 +61,8 @@ func TestProjectGitHelperIsolatesEnvironment(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
-	projectTestGit(t, root, "init", "-q")
+	env := projectTestGitEnv(t, root, "init", "-q")
+	testkitrepo.DisableAutoMaintenance(t, "git", root, env)
 	if info, err := os.Stat(filepath.Join(root, ".git")); err != nil || !info.IsDir() {
 		t.Fatalf(".git = (%v, %v), want directory", info, err)
 	}
@@ -96,7 +107,8 @@ func TestProjectResolveRootReturnsWorktreeTopFromSubdirectory(t *testing.T) {
 func TestProjectResolveRootRejectsNonWorktree(t *testing.T) {
 	plain := t.TempDir()
 	bare := t.TempDir()
-	projectTestGit(t, bare, "init", "--bare", "-q")
+	env := projectTestGitEnv(t, bare, "init", "--bare", "-q")
+	testkitrepo.DisableAutoMaintenance(t, "git", bare, env)
 	cases := []struct {
 		name    string
 		project string

@@ -170,10 +170,30 @@ func NewRepo(t *testing.T, opts ...RepoOption) *Repo {
 		t.Fatalf("repo: create sandbox directories: %v", err)
 	}
 	r.mustGit(root, "init", "--bare", "--object-format=sha1", r.remoteDir)
+	DisableAutoMaintenance(t, r.gitPath, r.remoteDir, r.env)
 	r.mustGit(r.remoteDir, "symbolic-ref", "HEAD", "refs/heads/"+o.defaultBranch)
 	r.mustGit(r.remoteDir, "config", "receive.denyDeleteCurrent", "ignore")
 	r.mustGit(root, "clone", "--quiet", r.remoteDir, r.projectDir)
+	DisableAutoMaintenance(t, r.gitPath, r.projectDir, r.env)
 	return r
+}
+
+// DisableAutoMaintenance writes repository-local settings that prevent git commands from starting automatic maintenance or auto-gc after they return.
+// It fails t when git config fails.
+func DisableAutoMaintenance(t *testing.T, gitPath, dir string, env []string) {
+	t.Helper()
+	settings := [][2]string{
+		{"maintenance.auto", "false"},
+		{"gc.auto", "0"},
+		{"gc.autoDetach", "false"},
+	}
+	for _, setting := range settings {
+		cmd := exec.Command(gitPath, "-C", dir, "config", setting[0], setting[1])
+		cmd.Env = env
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("repo: disable auto maintenance %s in %s: %v\n%s", setting[0], dir, err, output)
+		}
+	}
 }
 
 func isolatedGitEnv(homeDir, globalConfig string) []string {
@@ -293,6 +313,7 @@ func (r *Repo) Worktree(name string) *Worktree {
 		r.t.Fatalf("repo: create sessions parent for %q: %v", name, err)
 	}
 	r.mustGit(r.root, "clone", "--quiet", r.remoteDir, dir)
+	DisableAutoMaintenance(r.t, r.gitPath, dir, r.env)
 	return &Worktree{repo: r, dir: dir}
 }
 

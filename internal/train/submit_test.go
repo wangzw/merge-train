@@ -20,6 +20,7 @@ import (
 
 	"github.com/wangzw/merge-train/internal/github"
 	"github.com/wangzw/merge-train/internal/problem"
+	testkitrepo "github.com/wangzw/merge-train/internal/testkit/repo"
 )
 
 const submitTestGitTimeText = "2026-12-14T09:00:00Z"
@@ -216,11 +217,8 @@ type submitGitFixture struct {
 	project string
 }
 
-func submitRunGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+func submitGitEnv() []string {
+	return append(os.Environ(),
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
@@ -231,6 +229,13 @@ func submitRunGit(t *testing.T, dir string, args ...string) string {
 		"GIT_AUTHOR_DATE="+submitTestGitTimeText,
 		"GIT_COMMITTER_DATE="+submitTestGitTimeText,
 	)
+}
+
+func submitRunGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = submitGitEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %s: %v: %s", strings.Join(args, " "), err, out)
@@ -243,6 +248,7 @@ func newSubmitGitFixture(t *testing.T) *submitGitFixture {
 	bareParent := t.TempDir()
 	remoteDir := filepath.Join(bareParent, "remote.git")
 	submitRunGit(t, bareParent, "init", "--bare", remoteDir)
+	testkitrepo.DisableAutoMaintenance(t, "git", remoteDir, submitGitEnv())
 	source := newTestGitRepo(t)
 	source.MustRun("remote", "add", "origin", remoteDir)
 	base := source.Commit("initial", map[string]string{"README.md": "base\n"})
@@ -258,6 +264,7 @@ func (f *submitGitFixture) CloneProject() string {
 	parent := f.t.TempDir()
 	projectDir := filepath.Join(parent, "project")
 	submitRunGit(f.t, parent, "clone", "-q", f.remote, projectDir)
+	testkitrepo.DisableAutoMaintenance(f.t, "git", projectDir, submitGitEnv())
 	f.project = projectDir
 	return projectDir
 }

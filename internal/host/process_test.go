@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	testkitrepo "github.com/wangzw/merge-train/internal/testkit/repo"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -206,11 +207,13 @@ func processTestBuildBinary(t *testing.T) string {
 func processTestGitProject(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
+	env := hostTestIsolatedEnv(t, nil)
 	command := exec.Command("git", "init", "-q", root)
-	command.Env = hostTestIsolatedEnv(t, nil)
+	command.Env = env
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("initializing git project: %v\n%s", err, output)
 	}
+	testkitrepo.DisableAutoMaintenance(t, "git", root, env)
 	return root
 }
 

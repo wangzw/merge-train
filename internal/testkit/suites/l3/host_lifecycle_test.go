@@ -33,6 +33,7 @@ import (
 
 	"github.com/wangzw/merge-train/internal/testkit"
 	"github.com/wangzw/merge-train/internal/testkit/portalloc"
+	testkitrepo "github.com/wangzw/merge-train/internal/testkit/repo"
 	"github.com/wangzw/merge-train/internal/version"
 )
 
@@ -174,11 +175,13 @@ func (e *hostLifecycleEnv) initProject(name string) string {
 	}
 	command := exec.Command("git", "init", "-q")
 	command.Dir = resolved
-	command.Env = e.env()
+	env := e.env()
+	command.Env = env
 	output, err := command.CombinedOutput()
 	if err != nil {
 		e.t.Fatalf("initializing git project in %s: %v\n%s", resolved, err, output)
 	}
+	testkitrepo.DisableAutoMaintenance(e.t, "git", resolved, env)
 	return resolved
 }
 

@@ -110,6 +110,35 @@ func TestRepoLayoutAndCleanup(t *testing.T) {
 	}
 }
 
+// TestNewRepoDisablesAutoMaintenance checks fixture repositories turn off git maintenance and auto-gc that could write after commands return.
+func TestNewRepoDisablesAutoMaintenance(t *testing.T) {
+	probe := newGitProbe(t)
+	r := repo.NewRepo(t)
+	worktree := r.Worktree("session-a")
+	settings := []struct {
+		key   string
+		value string
+	}{
+		{"maintenance.auto", "false"},
+		{"gc.auto", "0"},
+		{"gc.autoDetach", "false"},
+	}
+	for _, target := range []struct {
+		name string
+		dir  string
+	}{
+		{"remote", r.RemoteURL()},
+		{"project", r.ProjectDir()},
+		{"worktree", worktree.Path()},
+	} {
+		for _, setting := range settings {
+			if got := probe.must(target.dir, "config", "--get", setting.key); got != setting.value {
+				t.Errorf("%s %s = %q, want %q", target.name, setting.key, got, setting.value)
+			}
+		}
+	}
+}
+
 // TestRepoDeterministicCommitGraph checks fixed metadata, identical SHAs across repos, linear history and merge parents.
 func TestRepoDeterministicCommitGraph(t *testing.T) {
 	probe := newGitProbe(t)
