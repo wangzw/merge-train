@@ -117,7 +117,7 @@ func expectedCatalog() []wantMetric {
 			labelKeys: []string{"method", "outcome"},
 			enums: map[string][]string{
 				"method":  methods,
-				"outcome": {"ok", "error"},
+				"outcome": {"ok", "error", "not_declared"},
 			},
 			anyValueKeys: nil,
 			bounds:       []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20},

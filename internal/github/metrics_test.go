@@ -327,6 +327,66 @@ func TestMetricsRequiredChecksNotDeclared(t *testing.T) {
 	})
 }
 
+// TestMetricsRequiredChecksNotDeclaredRealRecorder checks the catalog-backed
+// recorder keeps RequiredChecks not_declared fallback samples.
+func TestMetricsRequiredChecksNotDeclaredRealRecorder(t *testing.T) {
+	const (
+		protectionPath = "/repos/owner/repo/branches/main/protection"
+		rulesetPath    = "/repos/owner/repo/rules/branches/main"
+	)
+	clock := newPipeTestClock()
+	after := newPipeTestAfter(clock)
+	rec, reader := metrics.NewWithMeterProvider(nil)
+	h := newPipeTestHarness(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case protectionPath:
+			clock.Advance(100 * time.Millisecond)
+			pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Branch not protected"}`)
+		case rulesetPath:
+			clock.Advance(50 * time.Millisecond)
+			pipeTestWriteJSON(w, http.StatusOK, `{"rules":[{"type":"creation","parameters":{}}]}`)
+		default:
+			pipeTestWriteJSON(w, http.StatusNotFound, `{"message":"Not Found"}`)
+		}
+	}, func(cfg *Config) {
+		cfg.Now = clock.Now
+		cfg.After = after.After
+		cfg.Recorder = rec
+	})
+	got, err := h.view.RequiredChecks(context.Background(), "main")
+	if err != nil {
+		t.Fatalf("RequiredChecks() error = %v, want nil", err)
+	}
+	if !got.All || len(got.Checks) != 0 {
+		t.Fatalf("RequiredChecks() = %#v, want All=true with no checks", got)
+	}
+	histograms := reader.Histograms()
+	var foundNotDeclared, foundOK bool
+	for _, hist := range histograms {
+		if hist.Name != githubRequestDurationMetric {
+			continue
+		}
+		if hist.Labels["method"] != "RequiredChecks" {
+			continue
+		}
+		switch hist.Labels["outcome"] {
+		case "not_declared":
+			foundNotDeclared = true
+			if hist.Count != 1 {
+				t.Fatalf("not_declared count = %d, want 1", hist.Count)
+			}
+		case "ok":
+			foundOK = true
+		}
+	}
+	if !foundNotDeclared {
+		t.Fatalf("histograms = %+v, want RequiredChecks outcome=not_declared count=1", histograms)
+	}
+	if !foundOK {
+		t.Fatalf("histograms = %+v, want RequiredChecks outcome=ok", histograms)
+	}
+}
+
 // TestMetricsRetriesPagesAndWrite checks every retry, page, and write request is
 // recorded with the public method name and its own duration.
 func TestMetricsRetriesPagesAndWrite(t *testing.T) {

@@ -122,7 +122,7 @@ func buildCatalog() []metricDef {
 			name: "merge_train_github_request_duration_seconds",
 			labels: []labelDef{
 				enumLabel("method", githubMethods...),
-				enumLabel("outcome", "ok", "error"),
+				enumLabel("outcome", "ok", "error", "not_declared"),
 			},
 			bounds: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 20},
 		},

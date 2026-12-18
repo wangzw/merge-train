@@ -978,7 +978,7 @@ func l3rpAssertPrometheus(t *testing.T, samples []l3rpPromSample, report l3rpRep
 		if method == "" || !methods[method] {
 			t.Fatalf("github metric sample has invalid method label: %v", sample.Labels)
 		}
-		if outcome != "ok" && outcome != "error" {
+		if outcome != "ok" && outcome != "error" && outcome != "not_declared" {
 			t.Fatalf("github metric sample has invalid outcome label: %v", sample.Labels)
 		}
 	}

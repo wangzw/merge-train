@@ -364,7 +364,7 @@ func allMetricDefinitions() []metricDefinition {
 			Unit:       "s",
 			Help:       "Duration in seconds of GitHub REST requests by method and outcome.",
 			Labels:     []string{"method", "outcome"},
-			EnumValues: metricEnumAppend(metricGitHubMethodValues(), metricEnum("ok", "error")),
+			EnumValues: metricEnumAppend(metricGitHubMethodValues(), metricEnum("ok", "error", "not_declared")),
 			Bounds:     metricGitHubRequestBounds(),
 		},
 		{

@@ -194,7 +194,7 @@ func catalogTestExpectedDefinitions() []catalogTestWant {
 		{
 			name: "merge_train_github_request_duration_seconds", typ: "histogram", unit: "s",
 			help:   "Duration in seconds of GitHub REST requests by method and outcome.",
-			labels: []string{"method", "outcome"}, enums: catalogTestJoin(methods, []string{"ok", "error"}), bounds: githubBounds,
+			labels: []string{"method", "outcome"}, enums: catalogTestJoin(methods, []string{"ok", "error", "not_declared"}), bounds: githubBounds,
 		},
 		{
 			name: "merge_train_tick_duration_seconds", typ: "histogram", unit: "s",
