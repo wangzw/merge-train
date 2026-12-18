@@ -2,6 +2,7 @@ package train
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/wangzw/merge-train/internal/github"
@@ -234,7 +235,31 @@ func evaluateAllChecks(ctx context.Context, gh github.Client, rawCheckRuns []git
 		Statuses:  selectedStatuses,
 	}
 	evaluateOutcomes(&ev, outcomes, observations, target)
+	appendPendingWorkflowRuns(&ev, observations)
 	return ev, nil
+}
+
+func appendPendingWorkflowRuns(ev *checkEvaluation, observations []runObservation) {
+	seen := make(map[int64]bool, len(observations))
+	for _, observation := range observations {
+		run := observation.Run
+		if seen[run.ID] {
+			continue
+		}
+		seen[run.ID] = true
+		if run.Status == "completed" {
+			continue
+		}
+		name := run.Name
+		if name == "" {
+			name = fmt.Sprintf("workflow run %d", run.ID)
+		}
+		ev.PendingNames = append(ev.PendingNames, name)
+	}
+	if len(ev.PendingNames) > 0 {
+		ev.PendingCount = len(ev.PendingNames)
+		ev.State = checkStateChecking
+	}
 }
 
 func evaluateOutcomes(ev *checkEvaluation, outcomes []checkOutcome, observations []runObservation, target bool) {

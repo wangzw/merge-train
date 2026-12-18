@@ -1073,9 +1073,11 @@ tick 取得 target 的工作锁后按固定顺序执行，每次写入是 actor 
 
 包含 required check 的 workflow run 才是该合并段的检查运行。检查请求上无关 workflow 产生的 check-run、commit status、run 与 job 不参与判定，不写入检查运行记录，不进入失败证据，服务也不重跑或取消它们。失败证据只取 required check 对应的失败检查与 job；同一个 run 内的其他 job 不写入证据。
 
-target head 的检查采用相同的身份规则与过滤。声明了 required checks 时按身份判定，不因触发事件排除；检查运行的 job 与失败证据只映射到 `push` 事件触发的 run。没有保护规则（`All=true`）时，只保留由 `push` 事件 run 的 check suite 关联的 check-run，加上该 commit 上的全部 commit status；`schedule`、`workflow_dispatch`、`release` 等其他事件的 run 及其 check-run 不参与断枝判定。项目在 target 上运行的其他 push workflow 仍在这份全量集合中；项目要排除它们，需要在分支保护或 ruleset 声明 required checks。非 Actions app 的 check-run 没有 workflow run，在 `All=true` 时不归入 push 触发集合；声明为 required check 时按身份参与判定。pending 或 in_progress 不改变断枝状态，只有 completed 失败才开断枝。
+`All=true` 时，判定还要求关联的 workflow run 全部 `completed`。任一关联 workflow run 的 `status` 不是 `completed`（如 `queued`、`in_progress`、`waiting`）时保持 `checking`，即使已出现的 check-run 与 commit status 全部成功；未完成的 workflow run 计入待完成检查数与待完成名称，名称取 workflow run 名，为空时取 `workflow run <id>`，同一 workflow run 只计一次。关联 workflow run 全部 `completed` 后按全部 check-run 与 commit status 判定，全部成功为 `passed`，任一失败为 `failed`；workflow run 的 `conclusion` 不参与判定，check-run 的结论按原有规则处理。声明了 required checks 时只看必需的检查，必需检查全部完成并成功即 `passed`，不等待同一 workflow run 中的其他作业。这条规则处理 GitHub 按作业依赖延迟创建 check-run 的情况：先完成的作业已产生成功 check-run，依赖它的作业的 check-run 稍后才会出现，期间只有关联 workflow run 的未完成状态表明检查尚未齐全。
 
-全部 required check 完成后才判定：全部通过时合并段 `passed`，任一失败进入 `failed`，仍有未完成时保持 `checking`（REQ-checking-003）。超时由项目 workflow 的 `timeout-minutes` 决定，GitHub 返回 `timed_out`，服务按失败处理。
+target head 的检查采用相同的身份规则与过滤。声明了 required checks 时按身份判定，不因触发事件排除；检查运行的 job 与失败证据只映射到 `push` 事件触发的 run。没有保护规则（`All=true`）时，只保留由 `push` 事件 run 的 check suite 关联的 check-run，加上该 commit 上的全部 commit status；`schedule`、`workflow_dispatch`、`release` 等其他事件的 run 及其 check-run 不参与断枝判定。项目在 target 上运行的其他 push workflow 仍在这份全量集合中；项目要排除它们，需要在分支保护或 ruleset 声明 required checks。非 Actions app 的 check-run 没有 workflow run，在 `All=true` 时不归入 push 触发集合；声明为 required check 时按身份参与判定。pending 或 in_progress 不改变断枝状态，只有 completed 失败才开断枝。`All=true` 时关联的 push workflow run 未完成时判定保持 `checking`，不开也不关断枝，全部 `completed` 后再按全部检查判定；声明了 required checks 时只看必需的检查，不等待同一 workflow run 中的其他作业。target head 同样按这条规则处理 GitHub 按作业依赖延迟创建 check-run 的情况。
+
+全部 required check 完成，且 `All=true` 时关联 workflow run 也全部 `completed` 后，才判定：全部通过时合并段 `passed`，任一失败进入 `failed`，仍有未完成时保持 `checking`（REQ-checking-003）。超时由项目 workflow 的 `timeout-minutes` 决定，GitHub 返回 `timed_out`，服务按失败处理。
 
 ### 判定之后的检查运行
 

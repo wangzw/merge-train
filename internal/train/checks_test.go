@@ -499,8 +499,8 @@ func TestEvaluateSegmentChecks(t *testing.T) {
 				{Context: "deploy", State: "success", CreatedAt: t0},
 			},
 			workflowRuns: []github.WorkflowRun{
-				{ID: 100, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{7}, URL: "https://example.test/runs/100"},
-				{ID: 101, Event: "pull_request", CheckSuiteID: 11, PullRequests: []int{7}, URL: "https://example.test/runs/101"},
+				{ID: 100, Event: "pull_request", Status: "completed", CheckSuiteID: 10, PullRequests: []int{7}, URL: "https://example.test/runs/100"},
+				{ID: 101, Event: "pull_request", Status: "completed", CheckSuiteID: 11, PullRequests: []int{7}, URL: "https://example.test/runs/101"},
 			},
 			pr:              7,
 			wantState:       checkStatePassed,
@@ -528,8 +528,8 @@ func TestEvaluateSegmentChecks(t *testing.T) {
 				{Context: "lint", State: "success", CreatedAt: t1},
 			},
 			workflowRuns: []github.WorkflowRun{
-				{ID: 300, Event: "pull_request", CheckSuiteID: 31, PullRequests: []int{7}},
-				{ID: 301, Event: "pull_request", CheckSuiteID: 32, PullRequests: []int{7}},
+				{ID: 300, Event: "pull_request", Status: "completed", CheckSuiteID: 31, PullRequests: []int{7}},
+				{ID: 301, Event: "pull_request", Status: "completed", CheckSuiteID: 32, PullRequests: []int{7}},
 			},
 			pr:              7,
 			wantState:       checkStatePassed,
@@ -685,7 +685,7 @@ func TestEvaluateSegmentChecks(t *testing.T) {
 				{Context: "docs", State: "success", CreatedAt: t0},
 			},
 			workflowRuns: []github.WorkflowRun{
-				{ID: 1000, Event: "pull_request", CheckSuiteID: 100, PullRequests: []int{7}},
+				{ID: 1000, Event: "pull_request", Status: "completed", CheckSuiteID: 100, PullRequests: []int{7}},
 			},
 			pr:              7,
 			wantState:       checkStateChecking,
@@ -758,10 +758,10 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 				{Context: "deploy", State: "success", CreatedAt: t0},
 			},
 			workflowRunsData: []github.WorkflowRun{
-				{ID: 100, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{42}},
-				{ID: 101, Event: "pull_request", CheckSuiteID: 11, PullRequests: []int{42}},
-				{ID: 102, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{99}},
-				{ID: 103, Event: "pull_request", CheckSuiteID: 12, PullRequests: []int{42}},
+				{ID: 100, Event: "pull_request", Status: "completed", CheckSuiteID: 10, PullRequests: []int{42}},
+				{ID: 101, Event: "pull_request", Status: "completed", CheckSuiteID: 11, PullRequests: []int{42}},
+				{ID: 102, Event: "pull_request", Status: "completed", CheckSuiteID: 10, PullRequests: []int{99}},
+				{ID: 103, Event: "pull_request", Status: "completed", CheckSuiteID: 12, PullRequests: []int{42}},
 			},
 		}
 		if _, err := evaluateSegmentChecks(context.Background(), stub, github.RequiredChecks{All: true}, "sha-head", 42); err != nil {
@@ -1185,8 +1185,8 @@ func TestEvaluateTargetChecks(t *testing.T) {
 				{Context: "deploy", State: "success", CreatedAt: t0},
 			},
 			workflowRuns: []github.WorkflowRun{
-				{ID: 400, Event: "push", CheckSuiteID: 40, URL: "https://example.test/runs/400"},
-				{ID: 401, Event: "schedule", CheckSuiteID: 41, URL: "https://example.test/runs/401"},
+				{ID: 400, Event: "push", Status: "completed", CheckSuiteID: 40, URL: "https://example.test/runs/400"},
+				{ID: 401, Event: "schedule", Status: "completed", CheckSuiteID: 41, URL: "https://example.test/runs/401"},
 			},
 			jobs: map[int64][]github.Job{
 				400: {{ID: 4001, Name: "unit", URL: "https://example.test/jobs/4001"}},
@@ -1204,7 +1204,7 @@ func TestEvaluateTargetChecks(t *testing.T) {
 				checkTestRun(51, "unit", 1, 50, "completed", "failure", t0),
 			},
 			workflowRuns: []github.WorkflowRun{
-				{ID: 500, Event: "push", CheckSuiteID: 50, URL: "https://example.test/runs/500"},
+				{ID: 500, Event: "push", Status: "completed", CheckSuiteID: 50, URL: "https://example.test/runs/500"},
 			},
 			jobs: map[int64][]github.Job{
 				500: {{ID: 5001, Name: "unit", URL: "https://example.test/jobs/5001"}},
@@ -1400,9 +1400,9 @@ func TestEvaluateTargetChecksQueries(t *testing.T) {
 				{Context: "deploy", State: "success", CreatedAt: t0},
 			},
 			workflowRunsData: []github.WorkflowRun{
-				{ID: 300, Event: "push", CheckSuiteID: 10},
-				{ID: 301, Event: "schedule", CheckSuiteID: 20},
-				{ID: 302, Event: "pull_request", CheckSuiteID: 10},
+				{ID: 300, Event: "push", Status: "completed", CheckSuiteID: 10},
+				{ID: 301, Event: "schedule", Status: "completed", CheckSuiteID: 20},
+				{ID: 302, Event: "pull_request", Status: "completed", CheckSuiteID: 10},
 			},
 		}
 		if _, err := evaluateTargetChecks(context.Background(), stub, github.RequiredChecks{All: true}, "target-sha"); err != nil {
@@ -1537,6 +1537,194 @@ func TestEvaluateTargetChecksErrors(t *testing.T) {
 			if got := checkStubKinds(tc.stub.calls()); !slices.Equal(got, tc.wantKinds) {
 				t.Fatalf("call kinds = %v, want %v", got, tc.wantKinds)
 			}
+		})
+	}
+}
+
+// TestAllChecksWaitForIncompleteWorkflowRuns checks that All=true stays checking while any associated workflow run is unfinished, while declared checks ignore unrelated workflow jobs.
+func TestAllChecksWaitForIncompleteWorkflowRuns(t *testing.T) {
+	t0 := checkTestAt(0)
+
+	cases := []struct {
+		name            string
+		target          bool
+		required        github.RequiredChecks
+		checkRuns       []github.CheckRun
+		workflowRuns    []github.WorkflowRun
+		pr              int
+		wantState       string
+		wantPending     []string
+		wantCheckRunIDs []int64
+		wantRunIDs      []int64
+	}{
+		{
+			name:     "segment all true in_progress workflow run stays checking",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(11, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 100, Name: "ci", Event: "pull_request", Status: "in_progress", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStateChecking,
+			wantPending:     []string{"ci"},
+			wantCheckRunIDs: []int64{11},
+			wantRunIDs:      []int64{100},
+		},
+		{
+			name:     "segment all true queued workflow run stays checking",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(12, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 101, Name: "ci", Event: "pull_request", Status: "queued", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStateChecking,
+			wantPending:     []string{"ci"},
+			wantCheckRunIDs: []int64{12},
+			wantRunIDs:      []int64{101},
+		},
+		{
+			name:     "segment all true completed workflow run passes",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(13, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 102, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{13},
+			wantRunIDs:      []int64{102},
+		},
+		{
+			name:     "segment all true completed workflow run conclusion does not override check-run success",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(14, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 103, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{14},
+			wantRunIDs:      []int64{103},
+		},
+		{
+			name:     "segment all true waits for every workflow run",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(15, "unit", 1, 10, "completed", "success", t0),
+				checkTestRun(16, "lint", 1, 11, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 104, Name: "build", Event: "pull_request", Status: "completed", Conclusion: "success", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 105, Name: "e2e", Event: "pull_request", Status: "in_progress", CheckSuiteID: 11, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStateChecking,
+			wantPending:     []string{"e2e"},
+			wantCheckRunIDs: []int64{15, 16},
+			wantRunIDs:      []int64{104, 105},
+		},
+		{
+			name:     "segment all true empty workflow run name uses id fallback",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(17, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 106, Event: "pull_request", Status: "in_progress", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStateChecking,
+			wantPending:     []string{"workflow run 106"},
+			wantCheckRunIDs: []int64{17},
+			wantRunIDs:      []int64{106},
+		},
+		{
+			name:     "segment all true counts unfinished workflow run once",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(18, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 107, Name: "ci", Event: "pull_request", Status: "in_progress", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 107, Name: "ci", Event: "pull_request", Status: "in_progress", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStateChecking,
+			wantPending:     []string{"ci"},
+			wantCheckRunIDs: []int64{18},
+			wantRunIDs:      []int64{107},
+		},
+		{
+			name:     "declared checks ignore unfinished workflow run",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(19, "unit", 7, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 108, Name: "ci", Event: "pull_request", Status: "in_progress", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			pr:              7,
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{19},
+			wantRunIDs:      []int64{108},
+		},
+		{
+			name:     "target all true in_progress workflow run stays checking",
+			target:   true,
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(21, "unit", 1, 20, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 200, Name: "ci", Event: "push", Status: "in_progress", CheckSuiteID: 20},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"ci"},
+			wantCheckRunIDs: []int64{21},
+			wantRunIDs:      []int64{200},
+		},
+		{
+			name:     "target all true completed workflow run passes",
+			target:   true,
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(22, "unit", 1, 20, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 201, Name: "ci", Event: "push", Status: "completed", Conclusion: "success", CheckSuiteID: 20},
+			},
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{22},
+			wantRunIDs:      []int64{201},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &checkStubGitHub{
+				checkRunsData:    tc.checkRuns,
+				workflowRunsData: tc.workflowRuns,
+			}
+			var ev checkEvaluation
+			var err error
+			if tc.target {
+				ev, err = evaluateTargetChecks(context.Background(), stub, tc.required, "head-sha")
+			} else {
+				ev, err = evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", tc.pr)
+			}
+			if err != nil {
+				t.Fatalf("evaluation error = %v", err)
+			}
+			checkTestAssertEvaluation(t, ev, tc.wantState, tc.wantPending, nil, tc.wantCheckRunIDs, nil, tc.wantRunIDs)
 		})
 	}
 }
