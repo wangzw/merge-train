@@ -2,9 +2,11 @@ package train
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/metrics"
+	"github.com/wangzw/merge-train/internal/problem"
 )
 
 type eventsTestEnv struct {
@@ -98,6 +101,41 @@ func eventsIDs(events []Event) []int64 {
 		ids[i] = event.ID
 	}
 	return ids
+}
+
+func newEventsCaptureTestEnv(t *testing.T, configure func(*Config, *fakeGitHub)) (*eventsTestEnv, *captureLogHandler) {
+	t.Helper()
+	env := newEventsTestEnv(t, configure)
+	capture := &captureLogHandler{}
+	env.svc.logger = slog.New(capture)
+	env.db.Config.Logger = &trainEventStatementLogger{handler: capture}
+	return env, capture
+}
+
+type eventsWaitDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	err  error
+}
+
+func newEventsWaitDeadlineContext(parent context.Context) *eventsWaitDeadlineContext {
+	return &eventsWaitDeadlineContext{Context: parent, done: make(chan struct{})}
+}
+
+func (c *eventsWaitDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *eventsWaitDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return c.err
+	default:
+		return nil
+	}
+}
+
+func (c *eventsWaitDeadlineContext) expire(err error) {
+	c.err = err
+	close(c.done)
 }
 
 // TestEventsEmptyPageAndOmittedSince checks that an empty page keeps the requested cursor and omitted since starts at the latest cursor.
@@ -779,9 +817,29 @@ func TestEventsWaitNoLostWakeupOrdering(t *testing.T) {
 	}
 }
 
-// TestEventsWaitContextCancel checks that canceling the context ends a long-poll wait.
+func requireEventsServerProblem(t *testing.T, err error) {
+	t.Helper()
+	var perr *problem.Error
+	if !errors.As(err, &perr) || perr == nil {
+		t.Fatalf("Events error = %v (%T), want *problem.Error", err, err)
+	}
+	if perr.Status != 500 || perr.Title != "Internal Server Error" || perr.Detail != "internal server error" {
+		t.Fatalf("Events problem = %+v, want status 500 internal server error", *perr)
+	}
+}
+
+func requireEventsNoErrorOrStatementFailedLogs(t *testing.T, capture *captureLogHandler) {
+	t.Helper()
+	for _, record := range capture.snapshot() {
+		if record.level >= slog.LevelError || record.msg == "statement failed" {
+			t.Errorf("unexpected error log record: %+v", record)
+		}
+	}
+}
+
+// TestEventsWaitContextCancel checks that canceling the context during a long-poll wait returns the unified problem and logs at INFO.
 func TestEventsWaitContextCancel(t *testing.T) {
-	env := newEventsTestEnv(t, nil)
+	env, capture := newEventsCaptureTestEnv(t, nil)
 	meter := metrics.NewWaitMeter()
 	base := metrics.WithWaitMeter(context.Background(), meter)
 	ctx, cancel := context.WithCancel(base)
@@ -796,12 +854,65 @@ func TestEventsWaitContextCancel(t *testing.T) {
 	env.clk.Advance(2 * time.Second)
 	cancel()
 	result := waitEventsResult(t, ch)
-	if !errors.Is(result.err, context.Canceled) {
-		t.Fatalf("Events error = %v, want context.Canceled", result.err)
-	}
+	requireEventsServerProblem(t, result.err)
+	requireReadOnlyContextLog(t, capture, slog.LevelInfo, "train request canceled by caller", "context canceled")
+	requireEventsNoErrorOrStatementFailedLogs(t, capture)
 	if meter.Total() != 2*time.Second {
 		t.Errorf("meter total = %v, want 2s", meter.Total())
 	}
+}
+
+// TestEventsWaitDeadlineExceeded checks that a context deadline during a long-poll wait keeps the context-ended ERROR mapping.
+func TestEventsWaitDeadlineExceeded(t *testing.T) {
+	env, capture := newEventsCaptureTestEnv(t, nil)
+	meter := metrics.NewWaitMeter()
+	base := metrics.WithWaitMeter(context.Background(), meter)
+	ctx := newEventsWaitDeadlineContext(base)
+	ch := make(chan eventsResult, 1)
+	go func() {
+		resp, err := env.svc.Events(ctx, EventsRequest{Target: "main", Wait: "30"})
+		ch <- eventsResult{resp: resp, err: err}
+	}()
+
+	env.clk.waitForAfter(t)
+	env.clk.Advance(2 * time.Second)
+	ctx.expire(context.DeadlineExceeded)
+	result := waitEventsResult(t, ch)
+	requireEventsServerProblem(t, result.err)
+	requireReadOnlyContextLog(t, capture, slog.LevelError, "train request context ended", "deadline exceeded")
+	if meter.Total() != 2*time.Second {
+		t.Errorf("meter total = %v, want 2s", meter.Total())
+	}
+}
+
+// TestEventsPreLoopCancel checks that cancellation before the loop returns the unified problem and logs at INFO.
+func TestEventsPreLoopCancel(t *testing.T) {
+	env, capture := newEventsCaptureTestEnv(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const callbackName = "test:126-events-pre-loop-cancel"
+	queries := 0
+	env.db.Callback().Query().After("gorm:query").Register(callbackName, func(queryDB *gorm.DB) {
+		if _, ok := queryDB.Statement.ConnPool.(*sql.Tx); ok {
+			return
+		}
+		queries++
+		if queries == 3 {
+			cancel()
+		}
+	})
+	t.Cleanup(func() { env.db.Callback().Query().Remove(callbackName) })
+
+	resp, err := env.svc.Events(ctx, EventsRequest{Target: "main", Wait: "30"})
+	if len(resp.Events) != 0 || resp.NextCursor != 0 || resp.HasMore {
+		t.Errorf("Events response = %+v, want empty", resp)
+	}
+	requireEventsServerProblem(t, err)
+	if queries != 3 {
+		t.Fatalf("queries = %d, want 3 before cancellation took effect", queries)
+	}
+	requireReadOnlyContextLog(t, capture, slog.LevelInfo, "train request canceled by caller", "context canceled")
+	requireEventsNoErrorOrStatementFailedLogs(t, capture)
 }
 
 // TestEventsWaitTargetInvalid checks that a target becoming invalid ends a wait with not-found.

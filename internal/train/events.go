@@ -75,7 +75,7 @@ func (s *Service) Events(ctx context.Context, in EventsRequest) (EventsResponse,
 	actorStopped := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return EventsResponse{}, err
+			return EventsResponse{}, contextProblem(s, err)
 		}
 		var (
 			loopLatest int64
@@ -134,7 +134,7 @@ func (s *Service) Events(ctx context.Context, in EventsRequest) (EventsResponse,
 		case <-timeoutCh:
 			timedOut = true
 		case <-ctx.Done():
-			return EventsResponse{}, ctx.Err()
+			return EventsResponse{}, contextProblem(s, ctx.Err())
 		case <-actor.done:
 			actorStopped = true
 		}
