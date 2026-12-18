@@ -13,6 +13,7 @@ import (
 )
 
 var checkTestBase = time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+var checkTestBranch = "train/main/seg"
 
 func checkTestAt(minutes int) time.Time {
 	return checkTestBase.Add(time.Duration(minutes) * time.Minute)
@@ -62,6 +63,35 @@ func checkTestContexts(statuses []github.CommitStatus) []string {
 		contexts[i] = status.Context
 	}
 	return contexts
+}
+
+func checkTestLatestRunsByIdentity(runs []github.CheckRun, checks []github.RequiredCheck) []github.CheckRun {
+	seen := make(map[github.RequiredCheck]bool, len(checks))
+	var out []github.CheckRun
+	for _, identity := range checks {
+		if seen[identity] {
+			continue
+		}
+		seen[identity] = true
+		var best github.CheckRun
+		found := false
+		for _, run := range runs {
+			if run.Name != identity.Context {
+				continue
+			}
+			if identity.AppID != 0 && run.AppID != identity.AppID {
+				continue
+			}
+			if !found || checkRunLater(run, best) {
+				best = run
+				found = true
+			}
+		}
+		if found {
+			out = append(out, best)
+		}
+	}
+	return out
 }
 
 func checkTestAssertFailedCheck(t *testing.T, got, want failedCheck) {
@@ -134,7 +164,11 @@ func (s *checkStubGitHub) CheckRuns(ctx context.Context, sha string, filter gith
 	if s.checkRunsErr != nil {
 		return nil, s.checkRunsErr
 	}
-	return append([]github.CheckRun(nil), s.checkRunsData...), nil
+	runs := append([]github.CheckRun(nil), s.checkRunsData...)
+	if len(filter.Checks) == 0 {
+		return runs, nil
+	}
+	return checkTestLatestRunsByIdentity(runs, filter.Checks), nil
 }
 
 func (s *checkStubGitHub) CommitStatuses(ctx context.Context, sha string, contexts []string) ([]github.CommitStatus, error) {
@@ -201,6 +235,10 @@ func checkStubCallsByKind(calls []checkStubCall, kind string) []checkStubCall {
 		}
 	}
 	return out
+}
+
+func checkStubCountKind(calls []checkStubCall, kind string) int {
+	return len(checkStubCallsByKind(calls, kind))
 }
 
 func checkStubRunJobIDs(calls []checkStubCall) []int64 {
@@ -459,7 +497,7 @@ func TestRequiredChecksIdentityMatching(t *testing.T) {
 				statusesData:     tc.statuses,
 				workflowRunsData: tc.workflowRuns,
 			}
-			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", 7)
+			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", 7, checkTestBranch)
 			if err != nil {
 				t.Fatalf("evaluateSegmentChecks() error = %v", err)
 			}
@@ -734,7 +772,7 @@ func TestEvaluateSegmentChecks(t *testing.T) {
 				workflowRunsData: tc.workflowRuns,
 				jobsData:         tc.jobs,
 			}
-			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", tc.pr)
+			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", tc.pr, checkTestBranch)
 			if err != nil {
 				t.Fatalf("evaluateSegmentChecks() error = %v", err)
 			}
@@ -758,13 +796,13 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 				{Context: "deploy", State: "success", CreatedAt: t0},
 			},
 			workflowRunsData: []github.WorkflowRun{
-				{ID: 100, Event: "pull_request", Status: "completed", CheckSuiteID: 10, PullRequests: []int{42}},
-				{ID: 101, Event: "pull_request", Status: "completed", CheckSuiteID: 11, PullRequests: []int{42}},
+				{ID: 100, Event: "pull_request", Status: "completed", HeadBranch: checkTestBranch, CheckSuiteID: 10, PullRequests: []int{42}},
+				{ID: 101, Event: "pull_request", Status: "completed", HeadBranch: checkTestBranch, CheckSuiteID: 11, PullRequests: []int{42}},
 				{ID: 102, Event: "pull_request", Status: "completed", CheckSuiteID: 10, PullRequests: []int{99}},
-				{ID: 103, Event: "pull_request", Status: "completed", CheckSuiteID: 12, PullRequests: []int{42}},
+				{ID: 103, Event: "pull_request", Status: "completed", HeadBranch: "feature/other", CheckSuiteID: 12, PullRequests: []int{42}},
 			},
 		}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, github.RequiredChecks{All: true}, "sha-head", 42); err != nil {
+		if _, err := evaluateSegmentChecks(context.Background(), stub, github.RequiredChecks{All: true}, "sha-head", 42, checkTestBranch); err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
 		}
 		calls := stub.calls()
@@ -780,15 +818,18 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 			t.Fatalf("CommitStatuses call = %+v, want sha-head and empty contexts", statusCall)
 		}
 		runCall := checkStubCallsByKind(calls, "workflow_runs")[0]
-		if runCall.sha != "sha-head" || !slices.Equal(runCall.filter.PullRequests, []int{42}) || !slices.Equal(runCall.filter.CheckSuites, []int64{10, 11}) || len(runCall.filter.Events) != 0 {
-			t.Fatalf("WorkflowRuns call = %+v, want PR 42 and suites 10,11", runCall)
+		if runCall.sha != "sha-head" || len(runCall.filter.PullRequests) != 0 || !slices.Equal(runCall.filter.CheckSuites, []int64{10, 11}) || len(runCall.filter.Events) != 0 {
+			t.Fatalf("WorkflowRuns call = %+v, want no PR filter and suites 10,11", runCall)
 		}
 		if got := checkStubRunJobIDs(calls); !slices.Equal(got, []int64{100, 101}) {
 			t.Fatalf("RunJobs IDs = %v, want [100 101]", got)
 		}
+		if checkStubCountKind(calls, "check_runs") != 1 || checkStubCountKind(calls, "workflow_runs") != 1 || checkStubCountKind(calls, "run_jobs") != 2 {
+			t.Fatalf("query counts = check_runs %d workflow_runs %d run_jobs %d, want 1/1/2", checkStubCountKind(calls, "check_runs"), checkStubCountKind(calls, "workflow_runs"), checkStubCountKind(calls, "run_jobs"))
+		}
 	})
 
-	t.Run("declared bound checks skip commit statuses and query required identities", func(t *testing.T) {
+	t.Run("declared bound checks read all check-runs and keep required identities", func(t *testing.T) {
 		stub := &checkStubGitHub{
 			checkRunsData: []github.CheckRun{
 				checkTestRun(1, "unit", 7, 10, "completed", "success", t0),
@@ -796,28 +837,35 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 				checkTestRun(3, "unit", 9, 12, "completed", "success", t0),
 			},
 			workflowRunsData: []github.WorkflowRun{
-				{ID: 200, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{42}},
-				{ID: 201, Event: "pull_request", CheckSuiteID: 11, PullRequests: []int{42}},
+				{ID: 200, Event: "pull_request", HeadBranch: checkTestBranch, CheckSuiteID: 10, PullRequests: []int{42}},
+				{ID: 201, Event: "pull_request", HeadBranch: checkTestBranch, CheckSuiteID: 11, PullRequests: []int{42}},
 			},
 		}
 		required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}, {Context: "e2e", AppID: 8}}}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42); err != nil {
+		ev, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch)
+		if err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
+		}
+		if got := checkTestInt64sFromRuns(ev.CheckRuns); !slices.Equal(got, []int64{1, 2}) {
+			t.Fatalf("CheckRuns IDs = %v, want [1 2]", got)
 		}
 		calls := stub.calls()
 		if got, want := checkStubKinds(calls), []string{"check_runs", "workflow_runs", "run_jobs", "run_jobs"}; !slices.Equal(got, want) {
 			t.Fatalf("call kinds = %v, want %v", got, want)
 		}
 		checkCall := checkStubCallsByKind(calls, "check_runs")[0]
-		if !slices.Equal(checkCall.checks, required.Checks) {
-			t.Fatalf("CheckRuns filter = %+v, want %+v", checkCall.checks, required.Checks)
+		if len(checkCall.checks) != 0 {
+			t.Fatalf("CheckRuns filter = %+v, want empty", checkCall.checks)
 		}
 		runCall := checkStubCallsByKind(calls, "workflow_runs")[0]
-		if !slices.Equal(runCall.filter.PullRequests, []int{42}) || !slices.Equal(runCall.filter.CheckSuites, []int64{10, 11}) || len(runCall.filter.Events) != 0 {
-			t.Fatalf("WorkflowRuns call = %+v, want PR 42 and suites 10,11", runCall)
+		if len(runCall.filter.PullRequests) != 0 || !slices.Equal(runCall.filter.CheckSuites, []int64{10, 11}) || len(runCall.filter.Events) != 0 {
+			t.Fatalf("WorkflowRuns call = %+v, want no PR filter and suites 10,11", runCall)
 		}
 		if got := checkStubRunJobIDs(calls); !slices.Equal(got, []int64{200, 201}) {
 			t.Fatalf("RunJobs IDs = %v, want [200 201]", got)
+		}
+		if checkStubCountKind(calls, "check_runs") != 1 || checkStubCountKind(calls, "workflow_runs") != 1 || checkStubCountKind(calls, "run_jobs") != 2 {
+			t.Fatalf("query counts = check_runs %d workflow_runs %d run_jobs %d, want 1/1/2", checkStubCountKind(calls, "check_runs"), checkStubCountKind(calls, "workflow_runs"), checkStubCountKind(calls, "run_jobs"))
 		}
 	})
 
@@ -832,7 +880,7 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 				{Context: "other", State: "success", CreatedAt: t0},
 			},
 			workflowRunsData: []github.WorkflowRun{
-				{ID: 300, Event: "pull_request", CheckSuiteID: 10, PullRequests: []int{42}},
+				{ID: 300, Event: "pull_request", HeadBranch: checkTestBranch, CheckSuiteID: 10, PullRequests: []int{42}},
 			},
 		}
 		required := github.RequiredChecks{Checks: []github.RequiredCheck{
@@ -841,7 +889,7 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 			{Context: "docs"},
 			{Context: "lint"},
 		}}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42); err != nil {
+		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch); err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
 		}
 		calls := stub.calls()
@@ -849,17 +897,16 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 			t.Fatalf("call kinds = %v, want %v", got, want)
 		}
 		checkCall := checkStubCallsByKind(calls, "check_runs")[0]
-		wantChecks := []github.RequiredCheck{{Context: "unit", AppID: 7}, {Context: "lint"}, {Context: "docs"}}
-		if !slices.Equal(checkCall.checks, wantChecks) {
-			t.Fatalf("CheckRuns filter = %+v, want %+v", checkCall.checks, wantChecks)
+		if len(checkCall.checks) != 0 {
+			t.Fatalf("CheckRuns filter = %+v, want empty", checkCall.checks)
 		}
 		statusCall := checkStubCallsByKind(calls, "commit_statuses")[0]
 		if !slices.Equal(statusCall.contexts, []string{"lint", "docs"}) {
 			t.Fatalf("CommitStatuses contexts = %v, want [lint docs]", statusCall.contexts)
 		}
 		runCall := checkStubCallsByKind(calls, "workflow_runs")[0]
-		if !slices.Equal(runCall.filter.PullRequests, []int{42}) || !slices.Equal(runCall.filter.CheckSuites, []int64{10}) {
-			t.Fatalf("WorkflowRuns call = %+v, want PR 42 and suite 10", runCall)
+		if len(runCall.filter.PullRequests) != 0 || !slices.Equal(runCall.filter.CheckSuites, []int64{10}) {
+			t.Fatalf("WorkflowRuns call = %+v, want no PR filter and suite 10", runCall)
 		}
 	})
 
@@ -870,7 +917,7 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 			},
 		}
 		required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "lint"}}}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42); err != nil {
+		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch); err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
 		}
 		calls := stub.calls()
@@ -880,21 +927,29 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 		if got := checkStubCallsByKind(calls, "commit_statuses")[0].contexts; !slices.Equal(got, []string{"lint"}) {
 			t.Fatalf("CommitStatuses contexts = %v, want [lint]", got)
 		}
+		checkCall := checkStubCallsByKind(calls, "check_runs")[0]
+		if len(checkCall.checks) != 0 {
+			t.Fatalf("CheckRuns filter = %+v, want empty", checkCall.checks)
+		}
 	})
 
 	t.Run("missing bound check skips commit statuses and workflow runs", func(t *testing.T) {
 		stub := &checkStubGitHub{}
 		required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42); err != nil {
+		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch); err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
 		}
 		calls := stub.calls()
 		if got, want := checkStubKinds(calls), []string{"check_runs"}; !slices.Equal(got, want) {
 			t.Fatalf("call kinds = %v, want %v", got, want)
 		}
+		checkCall := checkStubCallsByKind(calls, "check_runs")[0]
+		if len(checkCall.checks) != 0 {
+			t.Fatalf("CheckRuns filter = %+v, want empty", checkCall.checks)
+		}
 	})
 
-	t.Run("newer commit status skips workflow runs", func(t *testing.T) {
+	t.Run("newer commit status still reads workflow runs for branch filtering", func(t *testing.T) {
 		stub := &checkStubGitHub{
 			checkRunsData: []github.CheckRun{
 				checkTestRun(1, "lint", 1, 10, "completed", "success", t0),
@@ -904,12 +959,50 @@ func TestEvaluateSegmentChecksQueries(t *testing.T) {
 			},
 		}
 		required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "lint"}}}
-		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42); err != nil {
+		if _, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch); err != nil {
 			t.Fatalf("evaluateSegmentChecks() error = %v", err)
 		}
 		calls := stub.calls()
-		if got, want := checkStubKinds(calls), []string{"check_runs", "commit_statuses"}; !slices.Equal(got, want) {
+		if got, want := checkStubKinds(calls), []string{"check_runs", "commit_statuses", "workflow_runs"}; !slices.Equal(got, want) {
 			t.Fatalf("call kinds = %v, want %v", got, want)
+		}
+		checkCall := checkStubCallsByKind(calls, "check_runs")[0]
+		if len(checkCall.checks) != 0 {
+			t.Fatalf("CheckRuns filter = %+v, want empty", checkCall.checks)
+		}
+		runCall := checkStubCallsByKind(calls, "workflow_runs")[0]
+		if !slices.Equal(runCall.filter.CheckSuites, []int64{10}) {
+			t.Fatalf("WorkflowRuns call = %+v, want suite 10", runCall)
+		}
+		if checkStubCountKind(calls, "check_runs") != 1 || checkStubCountKind(calls, "workflow_runs") != 1 || checkStubCountKind(calls, "run_jobs") != 0 {
+			t.Fatalf("query counts = check_runs %d workflow_runs %d run_jobs %d, want 1/1/0", checkStubCountKind(calls, "check_runs"), checkStubCountKind(calls, "workflow_runs"), checkStubCountKind(calls, "run_jobs"))
+		}
+	})
+
+	t.Run("same branch run without current PR is kept and observed", func(t *testing.T) {
+		stub := &checkStubGitHub{
+			checkRunsData: []github.CheckRun{
+				checkTestRun(1, "unit", 7, 10, "completed", "success", t0),
+			},
+			workflowRunsData: []github.WorkflowRun{
+				{ID: 250, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: checkTestBranch, CheckSuiteID: 10, PullRequests: []int{999}},
+			},
+		}
+		required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}}
+		ev, err := evaluateSegmentChecks(context.Background(), stub, required, "sha-head", 42, checkTestBranch)
+		if err != nil {
+			t.Fatalf("evaluateSegmentChecks() error = %v", err)
+		}
+		checkTestAssertEvaluation(t, ev, checkStatePassed, nil, nil, []int64{1}, nil, []int64{250})
+		calls := stub.calls()
+		if got, want := checkStubKinds(calls), []string{"check_runs", "workflow_runs", "run_jobs"}; !slices.Equal(got, want) {
+			t.Fatalf("call kinds = %v, want %v", got, want)
+		}
+		if got := checkStubRunJobIDs(calls); !slices.Equal(got, []int64{250}) {
+			t.Fatalf("RunJobs IDs = %v, want [250]", got)
+		}
+		if checkStubCountKind(calls, "check_runs") != 1 || checkStubCountKind(calls, "workflow_runs") != 1 || checkStubCountKind(calls, "run_jobs") != 1 {
+			t.Fatalf("query counts = check_runs %d workflow_runs %d run_jobs %d, want 1/1/1", checkStubCountKind(calls, "check_runs"), checkStubCountKind(calls, "workflow_runs"), checkStubCountKind(calls, "run_jobs"))
 		}
 	})
 }
@@ -962,7 +1055,7 @@ func TestEvaluateSegmentChecksErrors(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ev, err := evaluateSegmentChecks(context.Background(), tc.stub, tc.required, "sha-head", 42)
+			ev, err := evaluateSegmentChecks(context.Background(), tc.stub, tc.required, "sha-head", 42, checkTestBranch)
 			if !errors.Is(err, stopErr) {
 				t.Fatalf("evaluateSegmentChecks() error = %v, want %v", err, stopErr)
 			}
@@ -971,6 +1064,435 @@ func TestEvaluateSegmentChecksErrors(t *testing.T) {
 			}
 			if got := checkStubKinds(tc.stub.calls()); !slices.Equal(got, tc.wantKinds) {
 				t.Fatalf("call kinds = %v, want %v", got, tc.wantKinds)
+			}
+		})
+	}
+}
+
+// TestEvaluateSegmentChecksIgnoresOtherBranchCheckRuns checks segment evaluation ignores another branch's successful check on the same head.
+func TestEvaluateSegmentChecksIgnoresOtherBranchCheckRuns(t *testing.T) {
+	t0 := checkTestAt(0)
+	stub := &checkStubGitHub{
+		checkRunsData: []github.CheckRun{
+			checkTestRun(601, "check", 7, 10, "completed", "success", t0),
+		},
+		workflowRunsData: []github.WorkflowRun{
+			{ID: 900, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+		},
+	}
+	required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "check", AppID: 7}}}
+	ev, err := evaluateSegmentChecks(context.Background(), stub, required, "head-sha", 7, checkTestBranch)
+	if err != nil {
+		t.Fatalf("evaluateSegmentChecks() error = %v", err)
+	}
+	if ev.State != checkStateChecking || !slices.Equal(ev.PendingNames, []string{"check"}) {
+		t.Fatalf("evaluation = %+v, want checking pending [check]", ev)
+	}
+	if len(ev.CheckRuns) != 0 || len(ev.Runs) != 0 {
+		t.Fatalf("evaluation check-runs = %v runs = %v, want none", checkTestInt64sFromRuns(ev.CheckRuns), checkTestInt64sFromObservations(ev.Runs))
+	}
+}
+
+// TestEvaluateSegmentChecksFiltersCheckRequestBranch checks segment evaluation keeps only check-runs from the check request branch or without a branch.
+func TestEvaluateSegmentChecksFiltersCheckRequestBranch(t *testing.T) {
+	t0 := checkTestAt(0)
+	t1 := checkTestAt(1)
+	t2 := checkTestAt(2)
+
+	cases := []struct {
+		name            string
+		required        github.RequiredChecks
+		checkRuns       []github.CheckRun
+		workflowRuns    []github.WorkflowRun
+		jobs            map[int64][]github.Job
+		wantState       string
+		wantPending     []string
+		wantFailures    []failedCheck
+		wantCheckRunIDs []int64
+		wantRunIDs      []int64
+	}{
+		{
+			name:     "declared check uses own branch failure evidence",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 7, 10, "completed", "failure", t2),
+				checkTestRun(602, "unit", 7, 20, "completed", "failure", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}, URL: "https://example.test/runs/900"},
+				{ID: 901, Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}, URL: "https://example.test/runs/901"},
+			},
+			jobs: map[int64][]github.Job{
+				900: {{ID: 9001, Name: "unit", URL: "https://example.test/jobs/9001"}},
+				901: {{ID: 9011, Name: "unit", URL: "https://example.test/jobs/9011"}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         7,
+				CheckRunID:    602,
+				SuiteID:       20,
+				WorkflowRunID: 901,
+				Conclusion:    "failure",
+				URL:           "https://example.test/jobs/9011",
+				JobName:       "unit",
+				JobID:         9011,
+			}},
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{901},
+		},
+		{
+			name:     "declared check passes on own branch success despite other branch failure",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 7, 10, "completed", "failure", t2),
+				checkTestRun(602, "unit", 7, 20, "completed", "success", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 901, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{901},
+		},
+		{
+			name:     "declared check stays pending while own branch check is running",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 7, 10, "completed", "success", t2),
+				checkTestRun(602, "unit", 7, 20, "in_progress", "", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 901, Event: "pull_request", Status: "in_progress", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"unit"},
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{901},
+		},
+		{
+			name:     "all true waits for own branch running check and workflow run",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 1, 10, "completed", "success", t0),
+				checkTestRun(602, "check", 1, 20, "in_progress", "", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 901, Name: "ci", Event: "pull_request", Status: "in_progress", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"check", "ci"},
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{901},
+		},
+		{
+			name:     "all true stays checking when own branch check is absent",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 1, 10, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			wantState: checkStateChecking,
+		},
+		{
+			name:     "all true ignores other branch unfinished run when own branch completed",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(601, "unit", 1, 10, "completed", "success", t0),
+				checkTestRun(602, "check", 1, 20, "completed", "success", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Name: "other", Event: "pull_request", Status: "in_progress", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 901, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{901},
+		},
+		{
+			name:     "all true own branch failure beats newer other branch success",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(611, "unit", 1, 10, "completed", "success", t1),
+				checkTestRun(612, "unit", 1, 20, "completed", "failure", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 910, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 911, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         1,
+				CheckRunID:    612,
+				SuiteID:       20,
+				WorkflowRunID: 911,
+				Conclusion:    "failure",
+				URL:           "https://example.test/checks/612",
+			}},
+			wantCheckRunIDs: []int64{612},
+			wantRunIDs:      []int64{911},
+		},
+		{
+			name:     "all true own branch queued check stays checking",
+			required: github.RequiredChecks{All: true},
+			checkRuns: []github.CheckRun{
+				checkTestRun(621, "unit", 1, 10, "completed", "success", t1),
+				checkTestRun(622, "unit", 1, 20, "queued", "", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 920, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"unit"},
+			wantCheckRunIDs: []int64{622},
+		},
+		{
+			name:     "check-run without workflow run keeps participating",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(602, "unit", 7, 30, "completed", "success", t0),
+			},
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{602},
+		},
+		{
+			name:     "empty workflow run head branch keeps existing rules",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}},
+			checkRuns: []github.CheckRun{
+				checkTestRun(602, "unit", 7, 40, "completed", "failure", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 900, Event: "pull_request", Status: "completed", Conclusion: "failure", CheckSuiteID: 40, PullRequests: []int{7}, URL: "https://example.test/runs/900"},
+			},
+			jobs: map[int64][]github.Job{
+				900: {{ID: 9001, Name: "unit", URL: "https://example.test/jobs/9001"}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         7,
+				CheckRunID:    602,
+				SuiteID:       40,
+				WorkflowRunID: 900,
+				Conclusion:    "failure",
+				URL:           "https://example.test/jobs/9001",
+				JobName:       "unit",
+				JobID:         9001,
+			}},
+			wantCheckRunIDs: []int64{602},
+			wantRunIDs:      []int64{900},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &checkStubGitHub{
+				checkRunsData:    tc.checkRuns,
+				workflowRunsData: tc.workflowRuns,
+				jobsData:         tc.jobs,
+			}
+			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", 7, checkTestBranch)
+			if err != nil {
+				t.Fatalf("evaluateSegmentChecks() error = %v", err)
+			}
+			checkTestAssertEvaluation(t, ev, tc.wantState, tc.wantPending, tc.wantFailures, tc.wantCheckRunIDs, nil, tc.wantRunIDs)
+		})
+	}
+}
+
+// TestEvaluateSegmentChecksDeclaredBranchDiscrimination checks declared segment evaluation selects only the check request branch's latest check-runs.
+func TestEvaluateSegmentChecksDeclaredBranchDiscrimination(t *testing.T) {
+	t0 := checkTestAt(0)
+	t1 := checkTestAt(1)
+
+	cases := []struct {
+		name            string
+		checkRuns       []github.CheckRun
+		workflowRuns    []github.WorkflowRun
+		wantState       string
+		wantPending     []string
+		wantFailures    []failedCheck
+		wantCheckRunIDs []int64
+		wantRunIDs      []int64
+	}{
+		{
+			name: "own older failure fails despite newer other branch success",
+			checkRuns: []github.CheckRun{
+				checkTestRun(701, "unit", 7, 10, "completed", "success", t1),
+				checkTestRun(702, "unit", 7, 20, "completed", "failure", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 901, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+				{ID: 902, Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+			},
+			wantState: checkStateFailed,
+			wantFailures: []failedCheck{{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         7,
+				CheckRunID:    702,
+				SuiteID:       20,
+				WorkflowRunID: 902,
+				Conclusion:    "failure",
+				URL:           "https://example.test/checks/702",
+			}},
+			wantCheckRunIDs: []int64{702},
+			wantRunIDs:      []int64{902},
+		},
+		{
+			name: "own older success passes despite newer other branch success",
+			checkRuns: []github.CheckRun{
+				checkTestRun(703, "unit", 7, 11, "completed", "success", t1),
+				checkTestRun(704, "unit", 7, 21, "completed", "success", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 903, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 11, PullRequests: []int{7}},
+				{ID: 904, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: checkTestBranch, CheckSuiteID: 21, PullRequests: []int{7}},
+			},
+			wantState:       checkStatePassed,
+			wantCheckRunIDs: []int64{704},
+			wantRunIDs:      []int64{904},
+		},
+		{
+			name: "own branch missing stays checking despite other branch success",
+			checkRuns: []github.CheckRun{
+				checkTestRun(705, "unit", 7, 12, "completed", "success", t1),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 905, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 12, PullRequests: []int{7}},
+			},
+			wantState:   checkStateChecking,
+			wantPending: []string{"unit"},
+		},
+		{
+			name: "own branch in_progress stays checking despite other branch success",
+			checkRuns: []github.CheckRun{
+				checkTestRun(706, "unit", 7, 13, "completed", "success", t1),
+				checkTestRun(707, "unit", 7, 23, "in_progress", "", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 906, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 13, PullRequests: []int{7}},
+				{ID: 907, Event: "pull_request", Status: "in_progress", HeadBranch: checkTestBranch, CheckSuiteID: 23, PullRequests: []int{7}},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"unit"},
+			wantCheckRunIDs: []int64{707},
+			wantRunIDs:      []int64{907},
+		},
+		{
+			name: "own branch queued stays checking despite other branch success",
+			checkRuns: []github.CheckRun{
+				checkTestRun(708, "unit", 7, 14, "completed", "success", t1),
+				checkTestRun(709, "unit", 7, 24, "queued", "", t0),
+			},
+			workflowRuns: []github.WorkflowRun{
+				{ID: 908, Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 14, PullRequests: []int{7}},
+				{ID: 909, Event: "pull_request", Status: "queued", HeadBranch: checkTestBranch, CheckSuiteID: 24, PullRequests: []int{7}},
+			},
+			wantState:       checkStateChecking,
+			wantPending:     []string{"unit"},
+			wantCheckRunIDs: []int64{709},
+			wantRunIDs:      []int64{909},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &checkStubGitHub{
+				checkRunsData:    tc.checkRuns,
+				workflowRunsData: tc.workflowRuns,
+			}
+			required := github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit", AppID: 7}}}
+			ev, err := evaluateSegmentChecks(context.Background(), stub, required, "head-sha", 7, checkTestBranch)
+			if err != nil {
+				t.Fatalf("evaluateSegmentChecks() error = %v", err)
+			}
+			checkTestAssertEvaluation(t, ev, tc.wantState, tc.wantPending, tc.wantFailures, tc.wantCheckRunIDs, nil, tc.wantRunIDs)
+		})
+	}
+}
+
+// TestEvaluateSegmentChecksStatusOverrideAfterBranchFilter checks commit status comparison uses only the check request branch's retained check-run.
+func TestEvaluateSegmentChecksStatusOverrideAfterBranchFilter(t *testing.T) {
+	t0 := checkTestAt(0)
+	t1 := checkTestAt(1)
+	t2 := checkTestAt(2)
+	t5 := checkTestAt(5)
+	t10 := checkTestAt(10)
+
+	ownFailure := func(appID int64) github.CheckRun {
+		run := checkTestRun(802, "unit", appID, 20, "completed", "failure", t0)
+		run.CompletedAt = t10
+		return run
+	}
+	otherSuccess := func(appID int64) github.CheckRun {
+		run := checkTestRun(801, "unit", appID, 10, "completed", "success", t1)
+		run.CompletedAt = t2
+		return run
+	}
+
+	cases := []struct {
+		name     string
+		required github.RequiredChecks
+		otherApp int64
+		ownApp   int64
+	}{
+		{
+			name:     "all true",
+			required: github.RequiredChecks{All: true},
+			otherApp: 1,
+			ownApp:   1,
+		},
+		{
+			name:     "unbound declared",
+			required: github.RequiredChecks{Checks: []github.RequiredCheck{{Context: "unit"}}},
+			otherApp: 1,
+			ownApp:   2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &checkStubGitHub{
+				checkRunsData: []github.CheckRun{
+					otherSuccess(tc.otherApp),
+					ownFailure(tc.ownApp),
+				},
+				statusesData: []github.CommitStatus{
+					{Context: "unit", State: "success", CreatedAt: t5},
+				},
+				workflowRunsData: []github.WorkflowRun{
+					{ID: 901, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", HeadBranch: "feature/other", CheckSuiteID: 10, PullRequests: []int{7}},
+					{ID: 902, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadBranch: checkTestBranch, CheckSuiteID: 20, PullRequests: []int{7}},
+				},
+			}
+			ev, err := evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", 7, checkTestBranch)
+			if err != nil {
+				t.Fatalf("evaluateSegmentChecks() error = %v", err)
+			}
+			wantFailure := failedCheck{
+				Source:        "check_run",
+				CheckName:     "unit",
+				AppID:         tc.ownApp,
+				CheckRunID:    802,
+				SuiteID:       20,
+				WorkflowRunID: 902,
+				Conclusion:    "failure",
+				URL:           "https://example.test/checks/802",
+			}
+			checkTestAssertEvaluation(t, ev, checkStateFailed, nil, []failedCheck{wantFailure}, []int64{802}, nil, []int64{902})
+			calls := stub.calls()
+			if got, want := checkStubKinds(calls), []string{"check_runs", "commit_statuses", "workflow_runs", "run_jobs"}; !slices.Equal(got, want) {
+				t.Fatalf("call kinds = %v, want %v", got, want)
 			}
 		})
 	}
@@ -1719,7 +2241,7 @@ func TestAllChecksWaitForIncompleteWorkflowRuns(t *testing.T) {
 			if tc.target {
 				ev, err = evaluateTargetChecks(context.Background(), stub, tc.required, "head-sha")
 			} else {
-				ev, err = evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", tc.pr)
+				ev, err = evaluateSegmentChecks(context.Background(), stub, tc.required, "head-sha", tc.pr, checkTestBranch)
 			}
 			if err != nil {
 				t.Fatalf("evaluation error = %v", err)

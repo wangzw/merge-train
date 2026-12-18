@@ -21,11 +21,14 @@ import (
 type checkLifecycleFakeGitHub struct {
 	*fakeGitHub
 
-	mu             sync.Mutex
-	ensureErr      error
-	ensureCalls    int
-	ensureRequests []github.CheckRequest
-	ensureHook     func(context.Context, github.CheckRequest, github.CheckRequestRef)
+	mu               sync.Mutex
+	ensureErr        error
+	ensureCalls      int
+	ensureRequests   []github.CheckRequest
+	ensureHook       func(context.Context, github.CheckRequest, github.CheckRequestRef)
+	checkRunCalls    atomic.Int64
+	workflowRunCalls atomic.Int64
+	runJobCalls      atomic.Int64
 }
 
 var _ github.Client = (*checkLifecycleFakeGitHub)(nil)
@@ -50,6 +53,37 @@ func (f *checkLifecycleFakeGitHub) ensureSnapshot() (int, []github.CheckRequest)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.ensureCalls, append([]github.CheckRequest(nil), f.ensureRequests...)
+}
+
+func (f *checkLifecycleFakeGitHub) CheckRuns(ctx context.Context, sha string, filter github.CheckFilter) ([]github.CheckRun, error) {
+	f.checkRunCalls.Add(1)
+	runs, err := f.fakeGitHub.CheckRuns(ctx, sha, filter)
+	if err != nil || len(filter.Checks) == 0 {
+		return runs, err
+	}
+	return checkTestLatestRunsByIdentity(runs, filter.Checks), nil
+}
+
+func (f *checkLifecycleFakeGitHub) checkRunCallCount() int64 {
+	return f.checkRunCalls.Load()
+}
+
+func (f *checkLifecycleFakeGitHub) WorkflowRuns(ctx context.Context, sha string, filter github.RunFilter) ([]github.WorkflowRun, error) {
+	f.workflowRunCalls.Add(1)
+	return f.fakeGitHub.WorkflowRuns(ctx, sha, filter)
+}
+
+func (f *checkLifecycleFakeGitHub) workflowRunCallCount() int64 {
+	return f.workflowRunCalls.Load()
+}
+
+func (f *checkLifecycleFakeGitHub) RunJobs(ctx context.Context, runID int64) ([]github.Job, error) {
+	f.runJobCalls.Add(1)
+	return f.fakeGitHub.RunJobs(ctx, runID)
+}
+
+func (f *checkLifecycleFakeGitHub) runJobCallCount() int64 {
+	return f.runJobCalls.Load()
 }
 
 func (f *checkLifecycleFakeGitHub) EnsureCheckRequest(ctx context.Context, req github.CheckRequest) (github.CheckRequestRef, error) {
@@ -258,6 +292,15 @@ func (e *checkLifecycleEnv) allRuns() []runRow {
 	}
 	for i := range rows {
 		rows[i] = canonicalRun(rows[i])
+	}
+	return rows
+}
+
+func (e *checkLifecycleEnv) allCheckRuns() []checkRunRow {
+	e.t.Helper()
+	var rows []checkRunRow
+	if err := e.db.Table("check_runs").Order("id ASC").Find(&rows).Error; err != nil {
+		e.t.Fatalf("reading check_runs: %v", err)
 	}
 	return rows
 }
@@ -1200,6 +1243,258 @@ func TestPollChecksIncompleteKeepsChecking(t *testing.T) {
 	}
 	if failures := env.failures(seg.ID); len(failures) != 0 {
 		t.Fatalf("failures len=%d, want 0", len(failures))
+	}
+}
+
+// TestPollChecksIgnoresOtherBranchCheckRuns checks a segment stays checking when only another branch's check succeeded on its head.
+func TestPollChecksIgnoresOtherBranchCheckRuns(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 140
+	seg := env.seedSegment("train/main/branch-filter", "head-branch-filter", "segment", "checking", &pr, nil)
+	env.rebuildHostedReservation(seg.ID, 1)
+	env.requireChecks(github.RequiredCheck{Context: "check", AppID: 7})
+	started := supportTestTime.Add(-2 * time.Minute)
+	ended := supportTestTime.Add(-time.Minute)
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 601, Name: "check", AppID: 7, Status: "completed", Conclusion: "success",
+		CheckSuiteID: 800, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+	})
+	run := github.WorkflowRun{
+		ID: 980, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success",
+		HeadSHA: seg.Head, HeadBranch: "feature/other", CheckSuiteID: 800, RunAttempt: 1,
+		StartedAt: started, UpdatedAt: ended, URL: "https://example.test/runs/980", PullRequests: []int{pr},
+	}
+	env.gh.setWorkflowRuns(run)
+	env.gh.setJobs(run.ID, github.Job{ID: 601, RunID: run.ID, Name: "check", Status: "completed", Conclusion: "success"})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("stagePollChecks() error = %v", err)
+	}
+	got := env.segment(seg.ID)
+	if got.State != "checking" {
+		t.Fatalf("segment state = %q, want checking", got.State)
+	}
+	if got.CheckWaitCount != 1 || got.CheckWaitNames != `["check"]` {
+		t.Fatalf("check wait = %d %s, want 1 [\"check\"]", got.CheckWaitCount, got.CheckWaitNames)
+	}
+	if failures := env.failures(seg.ID); len(failures) != 0 {
+		t.Fatalf("failures len=%d, want 0", len(failures))
+	}
+	if runs := env.allRuns(); len(runs) != 0 {
+		t.Fatalf("runs len=%d, want 0", len(runs))
+	}
+	if calls := env.gh.workflowRunCallCount(); calls != 1 {
+		t.Fatalf("WorkflowRuns calls = %d, want 1", calls)
+	}
+}
+
+// TestPollChecksCheckRequestBranchEvidence checks failed checks and recorded runs come only from the check request branch.
+func TestPollChecksCheckRequestBranchEvidence(t *testing.T) {
+	repo := newTestGitRepo(t)
+	base := repo.Commit("base", map[string]string{"base.txt": "base\n"})
+	head := repo.Commit("head", map[string]string{"change.txt": "change\n"})
+	env := newCheckLifecycleEnv(t, nil)
+	env.svc.repoRoot = repo.Dir()
+	env.seedTarget(nil)
+	pr := 141
+	seg := env.seedSegment("train/main/own-branch", head, "segment", "checking", &pr, func(row *segmentRow) {
+		row.Base = base
+		row.Head = head
+	})
+	env.requireChecks(github.RequiredCheck{Context: "unit", AppID: 9})
+	startedOwn := supportTestTime.Add(-2 * time.Minute)
+	endedOwn := supportTestTime.Add(-time.Minute)
+	startedOther := supportTestTime.Add(-time.Minute)
+	endedOther := supportTestTime
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{ID: 611, Name: "unit", AppID: 9, Status: "completed", Conclusion: "failure", CheckSuiteID: 811, HeadSHA: seg.Head, StartedAt: startedOwn, CompletedAt: endedOwn, DetailsURL: "https://example.test/check/611"},
+		github.CheckRun{ID: 612, Name: "unit", AppID: 9, Status: "completed", Conclusion: "failure", CheckSuiteID: 810, HeadSHA: seg.Head, StartedAt: startedOther, CompletedAt: endedOther, DetailsURL: "https://example.test/check/612"},
+	)
+	otherRun := github.WorkflowRun{
+		ID: 981, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadSHA: seg.Head, HeadBranch: "feature/other",
+		CheckSuiteID: 810, RunAttempt: 1, StartedAt: startedOther, UpdatedAt: endedOther, URL: "https://example.test/runs/981", PullRequests: []int{999},
+	}
+	ownRun := github.WorkflowRun{
+		ID: 982, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "failure", HeadSHA: seg.Head, HeadBranch: seg.Branch,
+		CheckSuiteID: 811, RunAttempt: 1, StartedAt: startedOwn, UpdatedAt: endedOwn, URL: "https://example.test/runs/982", PullRequests: []int{pr},
+	}
+	env.gh.setWorkflowRuns(otherRun, ownRun)
+	env.gh.setJobs(otherRun.ID, github.Job{ID: 6111, RunID: otherRun.ID, Name: "unit-other", Status: "completed", Conclusion: "failure", URL: "https://example.test/jobs/6111", Labels: []string{"ubuntu-latest"}})
+	env.gh.setJobs(ownRun.ID, github.Job{ID: 6121, RunID: ownRun.ID, Name: "unit", Status: "completed", Conclusion: "failure", URL: "https://example.test/jobs/6121", Labels: []string{"ubuntu-latest"}})
+	env.gh.setJobLog(6111, "--- FAIL: TestOtherBranch\n")
+	env.gh.setJobLog(6121, "--- FAIL: TestOwnBranch\n")
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("stagePollChecks() error = %v", err)
+	}
+	got := env.segment(seg.ID)
+	if got.State != "failed" {
+		t.Fatalf("segment state = %q, want failed", got.State)
+	}
+	runs := env.allRuns()
+	if len(runs) != 1 || runs[0].GitHubRunID != ownRun.ID || runs[0].FailedTests != `["TestOwnBranch"]` {
+		t.Fatalf("recorded runs = %+v, want only own branch run with own test", runs)
+	}
+	rows := env.failures(seg.ID)
+	if len(rows) != 1 || rows[0].CheckName != "unit" || rows[0].LogURL != "https://example.test/jobs/6121" || rows[0].Job != "unit" {
+		t.Fatalf("failures = %+v, want own branch check failure only", rows)
+	}
+	var evidence FailureCheck
+	decodeCheckLifecycleJSON(t, rows[0].Evidence, &evidence)
+	if len(evidence.Tests) != 1 || evidence.Tests[0] != "TestOwnBranch" {
+		t.Fatalf("failure evidence = %+v, want TestOwnBranch only", evidence)
+	}
+	checkRuns := env.allCheckRuns()
+	if len(checkRuns) != 1 || checkRuns[0].CheckRunID != 611 || checkRuns[0].Name != "unit" || checkRuns[0].AppID != 9 || checkRuns[0].Conclusion != "failure" {
+		t.Fatalf("check_runs = %+v, want own branch check-run 611 only", checkRuns)
+	}
+	events := env.events()
+	if types := checkLifecycleEventTypes(events); !checkLifecycleEqualStrings(types, []string{"run_started", "run_finished", "segment_failed"}) {
+		t.Fatalf("event types = %v, want run_started, run_finished, segment_failed", types)
+	}
+	if len(events[2].RunIDs) != 1 || events[2].RunIDs[0] != ownRun.ID {
+		t.Fatalf("segment_failed run_ids = %v, want [%d]", events[2].RunIDs, ownRun.ID)
+	}
+	if calls := env.gh.workflowRunCallCount(); calls != 1 {
+		t.Fatalf("WorkflowRuns calls = %d, want 1", calls)
+	}
+	if calls := env.gh.checkRunCallCount(); calls != 1 {
+		t.Fatalf("CheckRuns calls = %d, want 1", calls)
+	}
+	if calls := env.gh.runJobCallCount(); calls != 1 {
+		t.Fatalf("RunJobs calls = %d, want 1", calls)
+	}
+}
+
+// TestPollChecksAllChecksCheckRequestBranch checks All=true waits for the check request branch's unfinished run and check-run.
+func TestPollChecksAllChecksCheckRequestBranch(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 142
+	seg := env.seedSegment("train/main/all-branch", "head-all-branch", "segment", "checking", &pr, nil)
+	env.rebuildHostedReservation(seg.ID, 1)
+	started := supportTestTime.Add(-2 * time.Minute)
+	ended := supportTestTime.Add(-time.Minute)
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{ID: 621, Name: "other", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 820, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended},
+		github.CheckRun{ID: 622, Name: "check", AppID: 1, Status: "in_progress", CheckSuiteID: 821, HeadSHA: seg.Head, StartedAt: started},
+	)
+	otherRun := github.WorkflowRun{
+		ID: 991, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadSHA: seg.Head, HeadBranch: "feature/other",
+		CheckSuiteID: 820, RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: "https://example.test/runs/991", PullRequests: []int{999},
+	}
+	ownRun := github.WorkflowRun{
+		ID: 992, Name: "ci", Event: "pull_request", Status: "in_progress", HeadSHA: seg.Head, HeadBranch: seg.Branch,
+		CheckSuiteID: 821, RunAttempt: 1, StartedAt: started, URL: "https://example.test/runs/992", PullRequests: []int{pr},
+	}
+	env.gh.setWorkflowRuns(otherRun, ownRun)
+	env.gh.setJobs(otherRun.ID, github.Job{ID: 6211, RunID: otherRun.ID, Name: "other", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	env.gh.setJobs(ownRun.ID, github.Job{ID: 6221, RunID: ownRun.ID, Name: "check", Status: "in_progress", Labels: []string{"ubuntu-latest"}})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("stagePollChecks() error = %v", err)
+	}
+	got := env.segment(seg.ID)
+	if got.State != "checking" || got.CheckWaitCount != 2 || got.CheckWaitNames != `["check","ci"]` {
+		t.Fatalf("segment while own run in progress = %+v, wait %d %s; want checking [check ci]", got, got.CheckWaitCount, got.CheckWaitNames)
+	}
+	runs := env.allRuns()
+	if len(runs) != 1 || runs[0].GitHubRunID != ownRun.ID || runs[0].Ended != nil {
+		t.Fatalf("recorded runs = %+v, want only unfinished own branch run", runs)
+	}
+
+	ownRun.Status = "completed"
+	ownRun.Conclusion = "success"
+	ownRun.UpdatedAt = ended
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{ID: 621, Name: "other", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 820, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended},
+		github.CheckRun{ID: 622, Name: "check", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 821, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended},
+	)
+	env.gh.setWorkflowRuns(otherRun, ownRun)
+	env.gh.setJobs(ownRun.ID, github.Job{ID: 6221, RunID: ownRun.ID, Name: "check", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("second stagePollChecks() error = %v", err)
+	}
+	if got := env.segment(seg.ID); got.State != "passed" {
+		t.Fatalf("segment after own branch completed = %+v, want passed", got)
+	}
+	if calls := env.gh.workflowRunCallCount(); calls != 2 {
+		t.Fatalf("WorkflowRuns calls = %d, want 2 for two polls", calls)
+	}
+}
+
+// TestPollChecksAllChecksIgnoresOtherBranchCompletedCheck checks All=true stays checking until the check request branch's check completes.
+func TestPollChecksAllChecksIgnoresOtherBranchCompletedCheck(t *testing.T) {
+	env := newCheckLifecycleEnv(t, nil)
+	env.seedTarget(nil)
+	pr := 143
+	seg := env.seedSegment("train/main/all-other-branch", "head-all-other-branch", "segment", "checking", &pr, nil)
+	env.rebuildHostedReservation(seg.ID, 1)
+	env.requireChecks()
+	started := supportTestTime.Add(-2 * time.Minute)
+	ended := supportTestTime.Add(-time.Minute)
+	otherRun := github.WorkflowRun{
+		ID: 995, Name: "other", Event: "pull_request", Status: "completed", Conclusion: "success", HeadSHA: seg.Head, HeadBranch: "feature/other",
+		CheckSuiteID: 830, RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: "https://example.test/runs/995", PullRequests: []int{999},
+	}
+	env.gh.setCheckRuns(seg.Head, github.CheckRun{
+		ID: 631, Name: "check", AppID: 1, Status: "completed", Conclusion: "success",
+		CheckSuiteID: 830, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended,
+	})
+	env.gh.setWorkflowRuns(otherRun)
+	env.gh.setJobs(otherRun.ID, github.Job{ID: 6311, RunID: otherRun.ID, Name: "check", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("first stagePollChecks() error = %v", err)
+	}
+	if got := env.segment(seg.ID); got.State != "checking" {
+		t.Fatalf("segment after other branch completed = %q, want checking", got.State)
+	}
+	if runs := env.allRuns(); len(runs) != 0 {
+		t.Fatalf("runs after other branch completed = %+v, want none", runs)
+	}
+	if checks := env.allCheckRuns(); len(checks) != 0 {
+		t.Fatalf("check_runs after other branch completed = %+v, want none", checks)
+	}
+	if calls := env.gh.checkRunCallCount(); calls != 1 {
+		t.Fatalf("CheckRuns calls after first poll = %d, want 1", calls)
+	}
+	if calls := env.gh.workflowRunCallCount(); calls != 1 {
+		t.Fatalf("WorkflowRuns calls after first poll = %d, want 1", calls)
+	}
+	if calls := env.gh.runJobCallCount(); calls != 0 {
+		t.Fatalf("RunJobs calls after first poll = %d, want 0", calls)
+	}
+
+	ownRun := github.WorkflowRun{
+		ID: 996, Name: "ci", Event: "pull_request", Status: "completed", Conclusion: "success", HeadSHA: seg.Head, HeadBranch: seg.Branch,
+		CheckSuiteID: 831, RunAttempt: 1, StartedAt: started, UpdatedAt: ended, URL: "https://example.test/runs/996", PullRequests: []int{pr},
+	}
+	env.gh.setCheckRuns(seg.Head,
+		github.CheckRun{ID: 631, Name: "check", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 830, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended},
+		github.CheckRun{ID: 632, Name: "check", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 831, HeadSHA: seg.Head, StartedAt: started, CompletedAt: ended},
+	)
+	env.gh.setWorkflowRuns(otherRun, ownRun)
+	env.gh.setJobs(ownRun.ID, github.Job{ID: 6321, RunID: ownRun.ID, Name: "check", Status: "completed", Conclusion: "success", Labels: []string{"ubuntu-latest"}})
+	if err := env.pollChecks(); err != nil {
+		t.Fatalf("second stagePollChecks() error = %v", err)
+	}
+	if got := env.segment(seg.ID); got.State != "passed" {
+		t.Fatalf("segment after own branch completed = %q, want passed", got.State)
+	}
+	runs := env.allRuns()
+	if len(runs) != 1 || runs[0].GitHubRunID != ownRun.ID {
+		t.Fatalf("runs after own branch completed = %+v, want own run only", runs)
+	}
+	checks := env.allCheckRuns()
+	if len(checks) != 1 || checks[0].CheckRunID != 632 || checks[0].Name != "check" {
+		t.Fatalf("check_runs after own branch completed = %+v, want own check-run 632 only", checks)
+	}
+	if calls := env.gh.checkRunCallCount(); calls != 2 {
+		t.Fatalf("CheckRuns calls = %d, want 2", calls)
+	}
+	if calls := env.gh.workflowRunCallCount(); calls != 2 {
+		t.Fatalf("WorkflowRuns calls = %d, want 2", calls)
+	}
+	if calls := env.gh.runJobCallCount(); calls != 1 {
+		t.Fatalf("RunJobs calls = %d, want 1", calls)
 	}
 }
 

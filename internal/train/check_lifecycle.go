@@ -114,7 +114,7 @@ func pollCheckingSegment(ctx context.Context, s *Service, arb *arbiter, act *act
 	if seg.CheckPR != nil {
 		pr = *seg.CheckPR
 	}
-	eval, err := evaluateSegmentChecks(ctx, gh, required, seg.Head, pr)
+	eval, err := evaluateSegmentChecks(ctx, gh, required, seg.Head, pr, seg.Branch)
 	if err != nil {
 		return err
 	}

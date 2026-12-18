@@ -813,12 +813,12 @@ func TestGitHubFaultsRequiredChecksRunnersAndRerun(t *testing.T) {
 	if len(jobs) == 0 || jobs[0].Status != http.StatusOK {
 		t.Fatalf("job requests = %+v, want a 200", jobs)
 	}
-	filtered := ghFaultRequests(h.GitHub(), func(req testkit.Request) bool {
+	unfiltered := ghFaultRequests(h.GitHub(), func(req testkit.Request) bool {
 		return req.Method == http.MethodGet && req.Path == "/repos/example/project/commits/"+head+"/check-runs" &&
-			req.Query.Get("check_name") == "unit" && req.Query.Get("app_id") == "1" && req.Query.Get("filter") == "latest"
+			req.Query.Get("check_name") == "" && req.Query.Get("app_id") == "" && req.Query.Get("filter") == ""
 	})
-	if len(filtered) == 0 {
-		t.Fatal("no required check-run request with check_name, app_id and filter=latest")
+	if len(unfiltered) == 0 {
+		t.Fatal("no unfiltered segment check-run request")
 	}
 
 	rerunPath := "/repos/example/project/actions/runs/900/rerun-failed-jobs"

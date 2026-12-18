@@ -115,21 +115,18 @@ func checksSourcesRequireLanded(t *testing.T, h *testkit.Harness, ctx context.Co
 	}
 }
 
-func checksSourcesCheckRunQuery(t *testing.T, h *testkit.Harness, head, name, appID string) testkit.Request {
+func checksSourcesCheckRunQuery(t *testing.T, h *testkit.Harness, head string) testkit.Request {
 	t.Helper()
 	for _, req := range h.GitHub().Requests() {
 		if req.Method != "GET" || !strings.HasSuffix(req.Path, "/commits/"+head+"/check-runs") {
 			continue
 		}
-		if req.Query.Get("check_name") != name || req.Query.Get("filter") != "latest" {
-			continue
-		}
-		if req.Query.Get("app_id") != appID {
+		if req.Query.Get("check_name") != "" || req.Query.Get("app_id") != "" || req.Query.Get("filter") != "" {
 			continue
 		}
 		return req
 	}
-	t.Fatalf("no check-runs query for head %s name %q app_id %q; requests: %s", head, name, appID, checksSourcesRequestSummary(h))
+	t.Fatalf("no unfiltered check-runs query for head %s; requests: %s", head, checksSourcesRequestSummary(h))
 	return testkit.Request{}
 }
 
@@ -336,7 +333,7 @@ func TestChecksSourcesUnionAndSingleSources(t *testing.T) {
 		})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireChecking(t, h, ctx, id)
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
+		checksSourcesCheckRunQuery(t, h, head)
 		checksSourcesAssertNoStatusRequests(t, h, head)
 
 		h.GitHub().SetChecks(head, testkit.CheckRun{
@@ -355,7 +352,7 @@ func TestChecksSourcesUnionAndSingleSources(t *testing.T) {
 		})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireChecking(t, h, ctx, id)
-		checksSourcesCheckRunQuery(t, h, head, "lint", "")
+		checksSourcesCheckRunQuery(t, h, head)
 		checksSourcesRequireStatusRequest(t, h, head)
 
 		h.GitHub().SetChecks(head, testkit.CheckRun{
@@ -376,8 +373,7 @@ func TestChecksSourcesUnionAndSingleSources(t *testing.T) {
 		)
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireChecking(t, h, ctx, id)
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
-		checksSourcesCheckRunQuery(t, h, head, "lint", "")
+		checksSourcesCheckRunQuery(t, h, head)
 
 		h.GitHub().SetCommitStatuses(head, testkit.Status{ID: 1, Context: "lint", State: "success"})
 		checksSourcesTick(t, h, ctx)
@@ -395,8 +391,7 @@ func TestChecksSourcesUnionAndSingleSources(t *testing.T) {
 		})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireChecking(t, h, ctx, id)
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
-		checksSourcesCheckRunQuery(t, h, head, "lint", "")
+		checksSourcesCheckRunQuery(t, h, head)
 
 		h.GitHub().SetChecks(head, testkit.CheckRun{
 			ID: 1702, Name: "unit", AppID: 1, Status: "completed", Conclusion: "success", CheckSuiteID: 1802,
@@ -419,7 +414,7 @@ func TestChecksBindingAndCommitStatusIdentity(t *testing.T) {
 		h.GitHub().SetCommitStatuses(head, testkit.Status{ID: 1, Context: "unit", State: "success"})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireChecking(t, h, ctx, id)
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
+		checksSourcesCheckRunQuery(t, h, head)
 		checksSourcesAssertNoStatusRequests(t, h, head)
 
 		h.GitHub().SetChecks(head, testkit.CheckRun{
@@ -438,7 +433,7 @@ func TestChecksBindingAndCommitStatusIdentity(t *testing.T) {
 		})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireLanded(t, h, ctx, id, head)
-		checksSourcesCheckRunQuery(t, h, head, "lint", "")
+		checksSourcesCheckRunQuery(t, h, head)
 	})
 
 	t.Run("unbound check can be satisfied by commit status", func(t *testing.T) {
@@ -451,12 +446,12 @@ func TestChecksBindingAndCommitStatusIdentity(t *testing.T) {
 		h.GitHub().SetCommitStatuses(head, testkit.Status{ID: 2, Context: "lint", State: "success", Description: "ok"})
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireLanded(t, h, ctx, id, head)
-		checksSourcesCheckRunQuery(t, h, head, "lint", "")
+		checksSourcesCheckRunQuery(t, h, head)
 		checksSourcesRequireStatusRequest(t, h, head)
 	})
 }
 
-// TestChecksQueryFilterUsesLatest checks that latest check-run selection uses started time and filter parameters.
+// TestChecksQueryFilterUsesLatest checks that latest check-run selection uses started time.
 func TestChecksQueryFilterUsesLatest(t *testing.T) {
 	t.Run("newer success overrides older failure", func(t *testing.T) {
 		h, ctx, base := checksSourcesStart(t)
@@ -475,7 +470,7 @@ func TestChecksQueryFilterUsesLatest(t *testing.T) {
 		)
 		checksSourcesTick(t, h, ctx)
 		checksSourcesRequireLanded(t, h, ctx, id, head)
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
+		checksSourcesCheckRunQuery(t, h, head)
 	})
 
 	t.Run("newer failure overrides older success", func(t *testing.T) {
@@ -495,6 +490,6 @@ func TestChecksQueryFilterUsesLatest(t *testing.T) {
 		)
 		checksSourcesTick(t, h, ctx)
 		testkit.RequireSegmentState(t, h, int(id), "failed")
-		checksSourcesCheckRunQuery(t, h, head, "unit", "1")
+		checksSourcesCheckRunQuery(t, h, head)
 	})
 }

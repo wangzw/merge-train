@@ -261,7 +261,7 @@ stateDiagram-v2
 |---|---|---|
 | `CheckRun` | `ID`、`Name`、`Status`、`Conclusion`、`AppID`、`CheckSuiteID`、`HeadSHA`、`StartedAt`、`CompletedAt`、`DetailsURL`、`Output{Title, Summary}` | 一个 check-run；`Status` 与 `Conclusion` 原样返回，不做通过判断；`CheckSuiteID` 用于关联 workflow run |
 | `CommitStatus` | `Context`、`State`、`Description`、`TargetURL`、`CreatedAt` | 提交上的一个 commit status |
-| `WorkflowRun` | `ID`、`Name`、`Event`、`Status`、`Conclusion`、`HeadSHA`、`HeadBranch`、`CheckSuiteID`、`RunAttempt`、`StartedAt`、`UpdatedAt`、`URL`、`PullRequests []int` | 一次 Actions 运行；`CheckSuiteID` 与 `CheckRun.CheckSuiteID` 相同，`PullRequests` 把 run 关联到 check request，`HeadBranch` 是触发这个 run 的分支名、GitHub 没有给出时为空，`StartedAt` 取 GitHub 的 `run_started_at`，`UpdatedAt` 用于完成时间 |
+| `WorkflowRun` | `ID`、`Name`、`Event`、`Status`、`Conclusion`、`HeadSHA`、`HeadBranch`、`CheckSuiteID`、`RunAttempt`、`StartedAt`、`UpdatedAt`、`URL`、`PullRequests []int` | 一次 Actions 运行；`CheckSuiteID` 与 `CheckRun.CheckSuiteID` 相同，`HeadBranch` 是触发这个 run 的分支名、GitHub 没有给出时为空，`PullRequests` 只在 `HeadBranch` 为空时把 run 关联到 check request，`StartedAt` 取 GitHub 的 `run_started_at`，`UpdatedAt` 用于完成时间 |
 | `Job` | `ID`、`RunID`、`Name`、`Status`、`Conclusion`、`Labels []string`、`Steps []Step`、`URL` | run 内的执行单元；`Step` 含 `Name`、`Status`、`Conclusion` |
 | `RequiredChecks` | `All bool`、`Checks []RequiredCheck`、`Sources []string` | `All=true` 表示没有声明，请求上的全部检查都算必须通过；`Sources` 为 `branch_protection`、`ruleset` |
 | `RequiredCheck` | `Context string`、`AppID int64` | `AppID` 为 0 表示不绑定 app |
@@ -316,11 +316,11 @@ stateDiagram-v2
 | `WorkflowRuns` | `PullRequests`、`Events`、`CheckSuites` 中非空的条件同时成立 | 固定带 `head_sha`；`Events` 只有一个值时带 `event`，其余条件在解码后按 `PullRequests`、`Event` 与 `CheckSuiteID` 过滤。`CheckSuites` 为空不限制；调用方需要空集合时跳过调用。只返回 `head_sha` 等于该提交的 run |
 | `RunJobs` | 返回 run 的全部 job | job 列表用于资源 demand；失败证据只取与 required check 对应的失败 job，同 run 的其他 job 不写入证据 |
 
-检查请求的 run 过滤按 PR 关联与 check suite 完成，不只看事件名，但 run 的 `HeadSHA` 必须等于检查请求 head；`pull_request_target` 等在 base 上下文产生、head 不同的 run 不由本接口按 head 查询，项目的 required check 必须由在检查请求 head 上产生的检查满足。target head 的断枝只取 `Events` 为 `push` 的 run。项目没有声明 required checks，或保护规则存在但没有 `required_status_checks` 声明时，`RequiredChecks.All=true`，`CheckRuns` 与 `CommitStatuses` 的空过滤返回提交上的全部条目；这是唯一返回全量检查的情况。
+检查请求的 run 过滤按 check suite 与 `HeadBranch` 归属完成，不只看事件名：train 用候选 check-run 的 `CheckSuiteID` 查询 run，不传 `PullRequests` 过滤；run 的 `HeadBranch` 等于检查请求分支时保留并观察，即使 `PullRequests` 不含当前检查请求；`HeadBranch` 为空时才按 `PullRequests` 回退过滤；`HeadBranch` 为其他分支时剔除。run 的 `HeadSHA` 必须等于检查请求 head；`pull_request_target` 等在 base 上下文产生、head 不同的 run 不由本接口按 head 查询，项目的 required check 必须由在检查请求 head 上产生的检查满足。target head 的断枝只取 `Events` 为 `push` 的 run。项目没有声明 required checks，或保护规则存在但没有 `required_status_checks` 声明时，`RequiredChecks.All=true`，`CheckRuns` 与 `CommitStatuses` 的空过滤返回提交上的全部条目；合并段声明了 required checks 时 train 也以空过滤调用 `CheckRuns` 再按 required 身份与检查请求分支筛选，target head 的声明式判定仍按身份调用 `CheckRuns` 查询 `filter=latest`。
 
 ### run 与 job 的映射
 
-check-run 是判定单位，workflow run 是运行容器，job 是证据来源。关联键是 check suite：`CheckRun.CheckSuiteID` 等于 `WorkflowRun.CheckSuiteID`，`Job.RunID` 指回 run，`WorkflowRun.PullRequests` 把 run 关联到检查请求。train 先按 required check 身份取出 check-run，再用其 `CheckSuiteID` 过滤 run，最后只在所属 run 内按名称把 check-run 映射到 job 与日志链接。名称不跨 run 匹配，因此不会把无关 workflow 中同名的 job 当成该检查的 job。一个 required check 对应多个同名 check-run 时，取 `filter=latest` 返回的最新一条。
+check-run 是判定单位，workflow run 是运行容器，job 是证据来源。关联键是 check suite：`CheckRun.CheckSuiteID` 等于 `WorkflowRun.CheckSuiteID`，`Job.RunID` 指回 run。检查请求的 run 归属以 `WorkflowRun.HeadBranch` 为准，`WorkflowRun.PullRequests` 只在 `HeadBranch` 为空时把 run 关联到检查请求。合并段的 train 先读取 head 上的全部 check-run 候选，按 required check 身份保留候选，用候选的 `CheckSuiteID` 读取 workflow run 并完成检查请求分支过滤，再取每个身份最新一条与比较 commit status，最后只在所属 run 内按名称把 check-run 映射到 job 与日志链接。target head 的声明式判定按 required check 身份查询 `filter=latest`。名称不跨 run 匹配，因此不会把无关 workflow 中同名的 job 当成该检查的 job。一个 required check 对应多个同名 check-run 时，取 `StartedAt` 最晚、时间相同按 `ID` 大者。
 
 ### required checks 的来源
 
@@ -337,10 +337,10 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 初始状态：target `main` 的合并段 S 处于 `checking`，head 为 `H`；ETag 缓存为空；限流门正常，`Remaining=4999`；本 tick 预算 64。
 
 1. train 调用 `RequiredChecks("main")`，缓存未命中，发条件 GET，得到 200 与 ETag `E1`，required checks 为 `unit`、`lint`，写入缓存；预算剩 63。
-2. train 调用 `CheckRuns("H", filter)`，`filter` 含 `unit` 与 `lint`；缓存未命中，发条件 GET，得到 200 与 ETag `E2`，返回的匹配项中 `unit` 已成功、`lint` 在运行；写入缓存；预算剩 62。判定所需检查未全部完成，train 保持 S 为 `checking`。
-3. 下一个 tick，`RequiredChecks("main")` 带 `If-None-Match: E1` 得到 304，复用缓存，不消耗主配额；`CheckRuns("H", filter)` 带 `If-None-Match: E2` 得到 200，`lint` 已完成且成功，ETag 更新为 `E3`；train 把 S 置为 `passed`。
+2. train 调用 `CheckRuns("H", 空过滤)`，一次读取 head 上的全部 check-run；缓存未命中，发条件 GET，得到 200 与 ETag `E2`；train 按 `unit`、`lint` 身份与检查请求分支筛选后，`unit` 已成功、`lint` 在运行；写入缓存；预算剩 62。判定所需检查未全部完成，train 保持 S 为 `checking`。
+3. 下一个 tick，`RequiredChecks("main")` 带 `If-None-Match: E1` 得到 304，复用缓存，不消耗主配额；`CheckRuns("H", 空过滤)` 带 `If-None-Match: E2` 得到 200，`lint` 已完成且成功，ETag 更新为 `E3`；train 把 S 置为 `passed`。
 4. train 调用 `UpdateRef("main", H)`，发 `PATCH` 且 `force=false`，得到 200；S 置为 `landed`，缓存与门保持不变。
-5. 另一个 tick，`CheckRuns("H2", filter)` 收到 403、`x-ratelimit-remaining: 0`、`x-ratelimit-reset` 在 30 秒后。门进入主限流等待，方法返回 `*Error{Kind: rate-limited, ResetAt: ...}`；train 不改变 S2 的状态，等窗口打开后由条件 GET 继续，缓存内容未受影响。
+5. 另一个 tick，`CheckRuns("H2", 空过滤)` 收到 403、`x-ratelimit-remaining: 0`、`x-ratelimit-reset` 在 30 秒后。门进入主限流等待，方法返回 `*Error{Kind: rate-limited, ResetAt: ...}`；train 不改变 S2 的状态，等窗口打开后由条件 GET 继续，缓存内容未受影响。
 
 走查中的持久状态只有 train 的 SQLite 与模块的进程内缓存、限流门。模块不写项目状态；缓存与门在重启后重建。
 

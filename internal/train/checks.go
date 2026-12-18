@@ -55,25 +55,29 @@ type checkOutcome struct {
 	hasStatus   bool
 }
 
-func evaluateSegmentChecks(ctx context.Context, gh github.Client, required github.RequiredChecks, sha string, pr int) (checkEvaluation, error) {
-	return evaluateChecks(ctx, gh, required, sha, false, pr)
+func evaluateSegmentChecks(ctx context.Context, gh github.Client, required github.RequiredChecks, sha string, pr int, branch string) (checkEvaluation, error) {
+	return evaluateChecks(ctx, gh, required, sha, false, pr, branch)
 }
 
 func evaluateTargetChecks(ctx context.Context, gh github.Client, required github.RequiredChecks, sha string) (checkEvaluation, error) {
-	return evaluateChecks(ctx, gh, required, sha, true, 0)
+	return evaluateChecks(ctx, gh, required, sha, true, 0, "")
 }
 
-func evaluateChecks(ctx context.Context, gh github.Client, required github.RequiredChecks, sha string, target bool, pr int) (checkEvaluation, error) {
+func evaluateChecks(ctx context.Context, gh github.Client, required github.RequiredChecks, sha string, target bool, pr int, branch string) (checkEvaluation, error) {
 	reqs := uniqueRequiredChecks(required.Checks)
 	all := required.All || len(reqs) == 0
 
+	segmentDeclared := !target && !all && branch != ""
 	var checkFilter github.CheckFilter
-	if !all {
+	if !all && !segmentDeclared {
 		checkFilter.Checks = reqs
 	}
 	rawCheckRuns, err := gh.CheckRuns(ctx, sha, checkFilter)
 	if err != nil {
 		return checkEvaluation{}, err
+	}
+	if segmentDeclared {
+		rawCheckRuns = retainRequiredCheckRuns(rawCheckRuns, reqs)
 	}
 
 	var rawStatuses []github.CommitStatus
@@ -89,13 +93,26 @@ func evaluateChecks(ctx context.Context, gh github.Client, required github.Requi
 		}
 	}
 
-	if all {
-		return evaluateAllChecks(ctx, gh, rawCheckRuns, rawStatuses, sha, target, pr)
+	var segmentRuns []github.WorkflowRun
+	if !target && len(rawCheckRuns) > 0 {
+		rawSuites := uniqueCheckSuites(rawCheckRuns)
+		runs, err := gh.WorkflowRuns(ctx, sha, github.RunFilter{CheckSuites: rawSuites})
+		if err != nil {
+			return checkEvaluation{}, err
+		}
+		segmentRuns = runs
+		if branch != "" {
+			rawCheckRuns = filterCheckRunsForBranch(rawCheckRuns, segmentRuns, branch)
+		}
 	}
-	return evaluateDeclaredChecks(ctx, gh, reqs, rawCheckRuns, rawStatuses, sha, target, pr)
+
+	if all {
+		return evaluateAllChecks(ctx, gh, rawCheckRuns, rawStatuses, sha, target, pr, branch, segmentRuns)
+	}
+	return evaluateDeclaredChecks(ctx, gh, reqs, rawCheckRuns, rawStatuses, sha, target, pr, branch, segmentRuns)
 }
 
-func evaluateDeclaredChecks(ctx context.Context, gh github.Client, reqs []github.RequiredCheck, rawCheckRuns []github.CheckRun, rawStatuses []github.CommitStatus, sha string, target bool, pr int) (checkEvaluation, error) {
+func evaluateDeclaredChecks(ctx context.Context, gh github.Client, reqs []github.RequiredCheck, rawCheckRuns []github.CheckRun, rawStatuses []github.CommitStatus, sha string, target bool, pr int, branch string, segmentRuns []github.WorkflowRun) (checkEvaluation, error) {
 	unboundSet := make(map[string]bool)
 	for _, contextName := range unboundRequiredContexts(reqs) {
 		unboundSet[contextName] = true
@@ -136,7 +153,13 @@ func evaluateDeclaredChecks(ctx context.Context, gh github.Client, reqs []github
 		}
 	}
 
-	observations, err := observeCheckRuns(ctx, gh, selectedRuns, sha, target, pr)
+	var observations []runObservation
+	var err error
+	if target {
+		observations, err = observeCheckRuns(ctx, gh, selectedRuns, sha, target, pr)
+	} else {
+		observations, err = observeSegmentRuns(ctx, gh, selectedRuns, segmentRuns, pr, branch)
+	}
 	if err != nil {
 		return checkEvaluation{}, err
 	}
@@ -149,7 +172,7 @@ func evaluateDeclaredChecks(ctx context.Context, gh github.Client, reqs []github
 	return ev, nil
 }
 
-func evaluateAllChecks(ctx context.Context, gh github.Client, rawCheckRuns []github.CheckRun, rawStatuses []github.CommitStatus, sha string, target bool, pr int) (checkEvaluation, error) {
+func evaluateAllChecks(ctx context.Context, gh github.Client, rawCheckRuns []github.CheckRun, rawStatuses []github.CommitStatus, sha string, target bool, pr int, branch string, segmentRuns []github.WorkflowRun) (checkEvaluation, error) {
 	var pushRuns []github.WorkflowRun
 	if target {
 		allCheckRuns := rawCheckRuns
@@ -224,7 +247,7 @@ func evaluateAllChecks(ctx context.Context, gh github.Client, rawCheckRuns []git
 			return run.Event == "push" && selectedSuites[run.CheckSuiteID]
 		})
 	} else {
-		observations, err = observeCheckRuns(ctx, gh, selectedRuns, sha, false, pr)
+		observations, err = observeSegmentRuns(ctx, gh, selectedRuns, segmentRuns, pr, branch)
 	}
 	if err != nil {
 		return checkEvaluation{}, err
@@ -299,6 +322,66 @@ func evaluateOutcomes(ev *checkEvaluation, outcomes []checkOutcome, observations
 	default:
 		ev.State = checkStatePassed
 	}
+}
+
+func retainRequiredCheckRuns(runs []github.CheckRun, reqs []github.RequiredCheck) []github.CheckRun {
+	retained := make([]github.CheckRun, 0, len(runs))
+	for _, run := range runs {
+		for _, req := range reqs {
+			if run.Name != req.Context {
+				continue
+			}
+			if req.AppID != 0 && run.AppID != req.AppID {
+				continue
+			}
+			retained = append(retained, run)
+			break
+		}
+	}
+	return retained
+}
+
+func filterCheckRunsForBranch(checkRuns []github.CheckRun, runs []github.WorkflowRun, branch string) []github.CheckRun {
+	excluded := make(map[int64]bool)
+	for _, run := range runs {
+		if run.HeadBranch == "" || run.HeadBranch == branch {
+			continue
+		}
+		excluded[run.CheckSuiteID] = true
+	}
+	if len(excluded) == 0 {
+		return checkRuns
+	}
+	filtered := make([]github.CheckRun, 0, len(checkRuns))
+	for _, checkRun := range checkRuns {
+		if excluded[checkRun.CheckSuiteID] {
+			continue
+		}
+		filtered = append(filtered, checkRun)
+	}
+	return filtered
+}
+
+func observeSegmentRuns(ctx context.Context, gh github.Client, checkRuns []github.CheckRun, runs []github.WorkflowRun, pr int, branch string) ([]runObservation, error) {
+	if len(checkRuns) == 0 {
+		return nil, nil
+	}
+	allowedSuites := make(map[int64]bool)
+	for _, id := range uniqueCheckSuites(checkRuns) {
+		allowedSuites[id] = true
+	}
+	return observeRuns(ctx, gh, runs, func(run github.WorkflowRun) bool {
+		if !allowedSuites[run.CheckSuiteID] {
+			return false
+		}
+		if branch != "" && run.HeadBranch != "" && run.HeadBranch != branch {
+			return false
+		}
+		if pr > 0 && !(branch != "" && run.HeadBranch == branch) && !workflowRunHasPullRequest(run, pr) {
+			return false
+		}
+		return true
+	})
 }
 
 func observeCheckRuns(ctx context.Context, gh github.Client, checkRuns []github.CheckRun, sha string, target bool, pr int) ([]runObservation, error) {
