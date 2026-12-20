@@ -293,6 +293,36 @@ func TestClassifyProtectionMarkers(t *testing.T) {
 			BranchProtected,
 		},
 		{
+			"422 required status check failing",
+			http.StatusUnprocessableEntity,
+			`{"message":"Required status check \"check\" is failing."}`,
+			BranchProtected,
+		},
+		{
+			"422 required status check expected",
+			http.StatusUnprocessableEntity,
+			`{"message":"Required status check \"check\" is expected."}`,
+			BranchProtected,
+		},
+		{
+			"422 required status check queued",
+			http.StatusUnprocessableEntity,
+			`{"message":"Required status check \"check\" is queued."}`,
+			BranchProtected,
+		},
+		{
+			"422 required status checks must pass",
+			http.StatusUnprocessableEntity,
+			`{"message":"Required status checks must pass"}`,
+			BranchProtected,
+		},
+		{
+			"422 required status check case and whitespace insensitive",
+			http.StatusUnprocessableEntity,
+			`{"message":"  required   STATUS check \"check\"   IS   FAILING.  "}`,
+			BranchProtected,
+		},
+		{
 			"422 protection resource precedes non-fast-forward message",
 			http.StatusUnprocessableEntity,
 			`{"message":"Update is not a fast forward","errors":[{"resource":"ProtectedBranch","code":"custom"}]}`,

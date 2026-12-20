@@ -486,6 +486,8 @@ Content-Type: application/json
 
 `accept` 是调用方对失败的显式接受。`train.accept` 只用于调用方决定带着这次失败落地、不要求一次通过的运行，例如已登记的间歇性失败。服务不判断测试是否间歇，也不要求 issue 号；调用方把理由写进 `reason`，由 workflow 自己维护关联记录。
 
+`train.accept` 把合并段置为 `passed`，不改变 GitHub 上的检查结果，也不绕过分支保护。target 强制要求的必需检查失败、缺失或排队时，落地推送仍被 GitHub 拒绝：合并段保持 `passed`，`train.status` 显示 `blocked_by=branch_protected`，`blocked_detail` 给出 GitHub 的消息；规则修复或检查通过后，下一 tick 重试。
+
 `train.cancel` 也可以用于失败合并段：作废该段与所有后续合并段，返回 `voided_segments` 与 `next_base`。
 
 ### `train.events`
@@ -1172,10 +1174,12 @@ fits(segment) = 对每个需要的 pool，demand <= available
    | 结果未知 | 不提交，意图保持 pending，写一条 WARN | 无错误 |
    | 冲突，读到的 head 既不是 base 也不是合并段 head | `failed`，`error_kind=conflict`，记录 `conflict_head` | 无错误 |
    | 冲突，读到的 head 等于 base 或没有读到 | `failed`，`error_kind=github-error` | 无错误，写 WARN |
-   | 分支保护、凭据、不存在 | `failed`，`error_kind` 依次为 `branch-protected`、`auth-error`、`not-found`；此前有结果未知的尝试时意图保持 pending | 依次返回 `branch-protected`、`auth-error`、`not-found` 问题；此前有结果未知的尝试时无错误 |
+   | 分支保护（含必需检查保护拒绝）、凭据、不存在 | `failed`，`error_kind` 依次为 `branch-protected`、`auth-error`、`not-found`；此前有结果未知的尝试时意图保持 pending | 依次返回 `branch-protected`、`auth-error`、`not-found` 问题；此前有结果未知的尝试时无错误 |
    | 限流应答 | `failed`，`error_kind=rate-limited` | 无错误，写 WARN |
    | 其他小于 500 的应答 | `failed`，`error_kind=github-error` | 无错误，写 WARN |
    | 没有发出 | `failed`，`error_kind=not-sent` | 无错误，写 WARN |
+
+分支保护拒绝包括权限或规则未获准与必需检查保护拒绝（`Required status check "<name>" is failing.`、`is expected.`、`is queued.` 等消息），两者都写 `error_kind=branch-protected`。`train.accept` 接受的失败不绕过 GitHub 分支保护：强制要求的必需检查失败时落地仍被拒，状态保持 `blocked_by=branch_protected`，规则修复或检查通过后下一 tick 重试。
 
 推送失败后不唤醒动作执行器，由下一个 tick 重试。落地结果未定时，取消和 urgent 提交都不得作废该合并段；tick 按“一个 tick”一节的规则核实 target head。target 分支不存在导致作废时，作废事务同时把该意图记为 `failed`、`error_kind=segment-ended`。
 
@@ -1231,7 +1235,7 @@ target head 上按 required checks 身份过滤后的 completed checks 出现失
 | `timeout` | 手动对账在 30 秒内未完成 | 504，客户端可以重试；`train.sync` 立即应答，已经开始的 tick 继续执行，可能已经写入部分结果，到期时仍在等锁或登记的这一轮不再执行，调用方用 `train.status` 确认 |
 | `auth-error` | 凭据无效或权限不足 | 502，不重试，要求修复凭据 |
 | `rate-limited` | GitHub 返回 429、剩余配额为零，或提交等待限流窗口超过 60 秒 | 503，按重置时间等待；提交等待超过 60 秒时 `Retry-After` 为到窗口打开的剩余秒数，向上取整，不写日志 |
-| `branch-protected` | 落地时 target 受保护且未获准 | 409；合并段保持 `passed`，`train.status` 的 `blocked_by=branch_protected`、`blocked_detail` 给规则名；`train.sync` 返回该错误，权限修复后重试 |
+| `branch-protected` | 落地时 target 受保护或 GitHub 的必需检查保护拒绝更新；`train.accept` 不绕过分支保护 | 409；合并段保持 `passed`，`train.status` 的 `blocked_by=branch_protected`、`blocked_detail` 给规则名或 GitHub 消息；`train.sync` 返回该错误，权限或规则修复或必需检查通过后下一 tick 重试 |
 | `config-error` | 配置无效 | 500，指出键路径与原值 |
 
 GitHub 的 5xx 与网络错误按指数退避重试，退避上限取 `min(train.poll-interval, 20s)`；4xx 除 422 的快进冲突外都不自动重试。落地推送不由动作执行器重试，遇到临时错误后等下一个 tick；`submit` 对同一 target、branch 与 head 的未落地合并段幂等；`cancel` 对已作废合并段返回 `invalid-state`。`RerunFailedJobs` 不套用通用重试：结果未知时先按 run attempt 与 `actions` 记录对账，确认未生效才补发，避免同一 job 重跑两次。

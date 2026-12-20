@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/wangzw/merge-train/internal/github"
+	"github.com/wangzw/merge-train/internal/problem"
 )
 
 type landingRefCall struct {
@@ -945,6 +948,80 @@ func TestLandingBranchProtected(t *testing.T) {
 	}
 	if attempts := env.gh.updateRefAttempts(); len(attempts) != 2 {
 		t.Errorf("UpdateRef attempts = %d, want 2", len(attempts))
+	}
+	env.waitIdle(t)
+}
+
+// TestLandingRequiredStatusCheckProtected checks a required status check 422 is classified as branch protection during landing.
+func TestLandingRequiredStatusCheckProtected(t *testing.T) {
+	const message = `Required status check "check" is failing.`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = w.Write([]byte(`{"message":"Required status check \"check\" is failing."}`))
+	}))
+	t.Cleanup(server.Close)
+
+	env := newLandingTestEnv(t, nil)
+	env.gh.setBranch("main", "base-0")
+	env.seedTarget(t, "main", "base-0", nil)
+	seg := env.seedSegment(t, "main", "train/main/1", "base-0", "head-1", "passed", "segment", nil, env.now)
+	factory, err := github.New(github.Config{
+		Owner:   env.cfg.GitHub.Owner,
+		Repo:    env.cfg.GitHub.Repo,
+		BaseURL: server.URL,
+		Token:   "test-token",
+		Now:     env.clk.Now,
+		After:   env.clk.After,
+	})
+	if err != nil {
+		t.Fatalf("creating real GitHub client: %v", err)
+	}
+	view := factory.View("main")
+	env.gh.setUpdateRefFn(func(ctx context.Context, branch, sha string) error {
+		return view.UpdateRef(ctx, branch, sha)
+	})
+
+	err = env.svc.TickNow(context.Background(), "main")
+	if err == nil {
+		t.Fatal("TickNow returned nil, want branch-protected problem")
+	}
+	code, status, _ := problemCode(t, err)
+	if code != "urn:merge-train:branch-protected" || status != 409 {
+		t.Errorf("problem = %s/%d, want urn:merge-train:branch-protected 409", code, status)
+	}
+	var perr *problem.Error
+	if !errors.As(err, &perr) || perr == nil {
+		t.Fatalf("error %v is not *problem.Error", err)
+	}
+	if !strings.Contains(perr.Detail, message) {
+		t.Errorf("problem detail = %q, want it to contain %q", perr.Detail, message)
+	}
+	if got := env.loadSegment(t, seg.ID); got.State != "passed" || got.Ended != nil {
+		t.Errorf("segment after rejection = state %q ended %v, want passed", got.State, got.Ended)
+	}
+	target := env.loadTarget(t, "main")
+	if target.TargetHead != "base-0" || target.LastLandedHead != "base-0" {
+		t.Errorf("target after rejection = %+v, want unchanged", target)
+	}
+	lands := landingActionsByKind(env.actionRows(t, "main"), "land")
+	if len(lands) != 1 || lands[0].Status != string(actionFailed) {
+		t.Fatalf("land actions after rejection = %+v, want one failed", lands)
+	}
+	result := landingActionResult(t, lands[0])
+	if result.ErrorKind != "branch-protected" || !strings.Contains(result.Error, message) {
+		t.Errorf("land result = %+v, want branch-protected with GitHub message", result)
+	}
+	statusResp, statusErr := env.svc.Status(context.Background(), StatusRequest{Target: "main"})
+	if statusErr != nil {
+		t.Fatalf("Status: %v", statusErr)
+	}
+	if len(statusResp.Segments) != 1 {
+		t.Fatalf("status segments = %+v, want one", statusResp.Segments)
+	}
+	blocked := statusResp.Segments[0]
+	if blocked.BlockedBy != "branch_protected" || blocked.BlockedDetail == nil || !strings.Contains(*blocked.BlockedDetail, message) {
+		t.Errorf("status block = %s/%v, want branch_protected with message", blocked.BlockedBy, blocked.BlockedDetail)
 	}
 	env.waitIdle(t)
 }

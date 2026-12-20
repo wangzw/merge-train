@@ -339,6 +339,31 @@ func mentionsProtectedBranch(text string) bool {
 			return true
 		}
 	}
+	return mentionsRequiredStatusCheckProtection(text)
+}
+
+func mentionsRequiredStatusCheckProtection(text string) bool {
+	normalized := normalizeForMatch(text)
+	if !strings.Contains(normalized, "required status check") {
+		return false
+	}
+	for _, marker := range []string{
+		"is failing",
+		"is expected",
+		"is queued",
+		"is pending",
+		"is not complete",
+		"must pass",
+		"must succeed",
+		"has not passed",
+		"have not passed",
+		"not passing",
+		"not passed",
+	} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
 	return false
 }
 

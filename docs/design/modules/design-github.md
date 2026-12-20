@@ -394,7 +394,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 7. 429 归 `rate-limited`。
 8. 其余 5xx 归 `github-error`。
 
-保护标记的判定看状态与响应体：422 的 `errors[].resource` 为 `ProtectedBranch` 或 `RepositoryRule`，或 `errors[].code` 为 `protected` 或 `rule_violation`；403 的消息含 protected branch 或 Repository rule violations 的语义。非快进标记看 422 的消息是否表示不是 fast forward。两者都用响应体中的结构化字段与消息判断，不依赖固定的完整文案。
+保护标记的判定看状态与响应体：422 的 `errors[].resource` 为 `ProtectedBranch` 或 `RepositoryRule`，或 `errors[].code` 为 `protected` 或 `rule_violation`；403 的消息含 protected branch 或 Repository rule violations 的语义；422 的消息表示必需检查保护拒绝，包括 `Required status check "<name>" is failing.`、`Required status check "<name>" is expected.`、`Required status check "<name>" is queued.` 与 `Required status checks must pass` 等语义相同的措辞，匹配忽略大小写与空白差异。非快进标记看 422 的消息是否表示不是 fast forward，保护标记先于非快进标记判定。两者都用响应体中的结构化字段与消息判断，不依赖固定的完整文案。
 
 ### 重跑粒度
 
@@ -411,7 +411,7 @@ commit status 只对未绑定 app 的 required check 生效：context 相同且 
 | `auth` | 401；403 且非限流、非保护（`RequiredChecks` 读取中精确匹配套餐不可用文案的 403 视为该来源未声明） | 返回 `auth-error`，要求修复凭据或权限 | 否 |
 | `not-found` | 404 | 返回 `not-found`；分支、pull request 或 run 不存在 | 否 |
 | `conflict` | 409；422 非快进 | 返回 `conflict`，带当前 head；train 重新对账 | 否 |
-| `branch-protected` | 422 或 403 带保护标记 | 返回 `branch-protected`；train 置 `blocked_by=branch_protected` 并给出规则消息 | 否 |
+| `branch-protected` | 422 或 403 带保护标记，包括 422 的必需检查保护拒绝消息 | 返回 `branch-protected`；train 置 `blocked_by=branch_protected` 并给出规则消息 | 否 |
 | `rate-limited` | 429；403 且剩余为 0 或带 retry-after；服务自己的时限在等待限流窗口时到达上下文截止时间 | 返回 `rate-limited`，带 `ResetAt` 或 `RetryAfter`；train 等待窗口，提交等待超过 60 秒时返回 503 与剩余等待秒数 | 等窗口后 |
 | `github-error` | 5xx、网络、请求超时、调用方自己的截止时间、解码失败、其他 4xx 与 422 | 返回 `github-error`，带状态码；train 保持状态 | 读与幂等写按退避；落地更新在最后一次结果未知时复核 head，仍不能确认时带 `MayHaveSucceeded=true`；重跑否，结果未知带 `MayHaveSucceeded=true` |
 
